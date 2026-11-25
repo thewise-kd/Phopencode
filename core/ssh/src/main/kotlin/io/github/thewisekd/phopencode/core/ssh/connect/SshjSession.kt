@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
 import kotlin.concurrent.thread
 import kotlin.time.Duration
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,12 +21,15 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import net.schmizz.concurrent.Promise
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.SSHPacket
@@ -86,6 +90,60 @@ internal class SshjSession(
     override fun openLoopbackTunnel(port: Int): SshSession.LoopbackTunnel {
         require(port in PORTS) { "Port is out of range" }
         return features.openLoopbackTunnel(this, port)
+    }
+
+    /**
+     * Sends `keepalive@openssh.com` with a reply requested, as [keepAlive] does, and waits for the
+     * reply on real time. An answer is a reply either way, success or failure: a server that
+     * refuses the request still answered.
+     *
+     * The verdict is the session's, not the caller's: the send, the wait and the decision run in
+     * the session's own scope on IO threads, since a send blocks on a peer that reads nothing and
+     * the caller may be the main thread. They end within [timeout] whatever the caller does: no
+     * answer by then counts the session as lost, which releases it, and that release closes the
+     * socket under a send still blocked. A caller that goes away only stops waiting for the
+     * verdict; a session that answers stays up.
+     */
+    override suspend fun checkAlive(timeout: Duration): Boolean {
+        if (closed.get() || !state.value) return false
+        val verdict = scope.async { judge(timeout) }
+        return try {
+            verdict.await()
+        } catch (cancelled: CancellationException) {
+            // The caller's own cancellation passes and leaves the verdict running; the session's
+            // scope ending under it means the session was closed or lost.
+            currentCoroutineContext().ensureActive()
+            false
+        }
+    }
+
+    /** Runs in [scope]: true when the server answered within [timeout]; otherwise the session is lost. */
+    private suspend fun judge(timeout: Duration): Boolean {
+        // Not a child of this coroutine: a send blocked for good would hold the verdict back.
+        val reply = scope.async { probe(timeout) }
+        // On IO, a dispatcher without a clock of its own, so the timeout runs on real time.
+        val answered = withTimeoutOrNull(timeout) { reply.await() } == true
+        if (answered && !closed.get() && state.value) return true
+        reply.cancel()
+        lost()
+        return false
+    }
+
+    /** True when the server replied to a keep-alive within [timeout]; blocks its thread. */
+    private fun probe(timeout: Duration): Boolean {
+        val promise = try {
+            client.connection.sendGlobalRequest(KEEP_ALIVE_REQUEST, true, ByteArray(0))
+        } catch (_: Exception) {
+            // The transport is gone.
+            return false
+        }
+        return try {
+            promise.tryRetrieve(timeout.inWholeMilliseconds.coerceAtLeast(1), TimeUnit.MILLISECONDS) != null
+        } catch (failure: ConnectionException) {
+            // sshj delivers the server's refusal as this message, with no cause; the end of the
+            // transport arrives as some other failure.
+            failure.cause == null && failure.message?.startsWith(REFUSED_PREFIX) == true
+        }
     }
 
     /** @throws SshException.Disconnected once the session is closed or lost. */
@@ -212,6 +270,9 @@ internal class SshjSession(
 
     private companion object {
         const val KEEP_ALIVE_REQUEST = "keepalive@openssh.com"
+
+        /** How sshj words a global request the server answered with a failure. */
+        const val REFUSED_PREFIX = "Global request ["
         const val DISCONNECT_GRACE_MILLIS = 500L
 
         /** Above a process close's own bound (RemoteProcess: 5 s and three short interrupts). */

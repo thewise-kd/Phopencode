@@ -27,6 +27,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
+import kotlin.time.Duration
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -198,6 +199,28 @@ class FakeSshSession(
     }
 
     override val connected: StateFlow<Boolean> = isConnected.asStateFlow()
+
+    private val probeList = mutableListOf<Duration>()
+
+    /**
+     * Answers [checkAlive] while the session is connected; by default the server answers. It may
+     * suspend, as a probe that waits for its reply does. A false answer changes nothing by itself,
+     * as for a connection that died while it still shows connected: a test that wants the session
+     * lost, as the real one is after a failed probe, calls [loseConnection] in it.
+     */
+    @Volatile
+    var probeAnswer: suspend (timeout: Duration) -> Boolean = { true }
+
+    /** The timeout of each [checkAlive] call, oldest first, closed sessions included. */
+    val probes: List<Duration>
+        get() = synchronized(probeList) { probeList.toList() }
+
+    /** False at once once the session is closed or lost; else [probeAnswer]. */
+    override suspend fun checkAlive(timeout: Duration): Boolean {
+        synchronized(probeList) { probeList += timeout }
+        if (!isConnected.value) return false
+        return probeAnswer(timeout)
+    }
 
     /** The address of each tunnel opened, oldest first: one `direct-tcpip` channel each. */
     val tunnels: List<Pair<String, Int>>

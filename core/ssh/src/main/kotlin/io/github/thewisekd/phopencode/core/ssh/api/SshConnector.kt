@@ -112,6 +112,17 @@ interface SshSession : AutoCloseable {
     val exec: RemoteExec
 
     /**
+     * Asks the server for an answer now, to tell a connection that still shows [connected] but
+     * died while nothing was sent, as after the phone slept. True when the server answered within
+     * [timeout], on real time; false when it did not, and the session then counts as lost:
+     * [connected] turns false and it releases itself. False at once once closed or lost. Writes
+     * nothing on the caller's thread, which may be the main thread.
+     *
+     * The default only reports [connected], so an implementation without a probe compiles unchanged.
+     */
+    suspend fun checkAlive(timeout: Duration): Boolean = connected.value
+
+    /**
      * Opens an SFTP channel confined to [root]; see [SftpClient] for what that means.
      *
      * @throws SshException.Sftp

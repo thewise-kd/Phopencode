@@ -55,6 +55,15 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * How long a probe of a connection that stood while the app was away may wait for the server's
+ * answer: well above a mobile network's round trip, even a slow one waking from sleep, and well
+ * below the 45 s an event stream may stay silent before the manager counts the server as lost, so
+ * a dead connection is noticed first by the probe.
+ */
+internal val FOREGROUND_PROBE_TIMEOUT: Duration = 10.seconds
 
 /**
  * Connects the app to one server: SSH, host key approval, `opencode serve` discovery or startup,
@@ -86,8 +95,9 @@ import kotlin.time.Duration
  * failed after the network went away. The network coming back, a switch to another network, or the
  * foreground ends a wait at once. A switch to another network while connected drops the connection
  * once, as [reconnect] does; losing the network while connected changes nothing by itself, since the
- * SSH keep-alive and the event stream notice a real drop. Coming to the foreground after the
- * attempts of a run in which a connection stood ran out reconnects once more, the same profile with
+ * SSH keep-alive and the event stream notice a real drop. Its return on the same network, and the
+ * foreground, probe a standing connection, which a failed probe drops (see [appForegrounded]).
+ * Coming to the foreground after the attempts of a run in which a connection stood ran out reconnects once more, the same profile with
  * a fresh count, and so does [resume], for a screen's button; nothing else that ended in
  * [ConnectionState.Error] is tried again: not an error that needs the user, a host key decision, a
  * stray cancellation, a first connect that never stood, nor anything after [disconnect] or [close].
@@ -361,7 +371,8 @@ class ConnectionManager(
     /**
      * A first network is only noted. A switch to another network ends a wait on the timer at once
      * and drops a standing connection once, as [reconnect] does; a network that comes back after a
-     * loss ends any reconnect wait at once. The same network again changes nothing.
+     * loss ends any reconnect wait at once, and probes a standing connection, as [appForegrounded]
+     * does. The same network again, with no loss between, changes nothing.
      */
     override fun networkAvailable(network: Any) {
         val kicked = synchronized(lock) {
@@ -372,10 +383,17 @@ class ConnectionManager(
             val switched = previous != null && previous != network
             // A return after a loss, or a switch, is a new value even when no waiter saw the loss.
             if (!before.online || switched) signals.value = SignalStatus(online = true, wakeups = before.wakeups + 1)
-            // A reconnect wait follows [signals] by itself; only a standing connection needs the kick.
-            current?.takeIf { switched && mutableState.value is ConnectionState.Connected }
+            val standing = current?.takeIf { mutableState.value is ConnectionState.Connected }
+            // A reconnect wait follows [signals] by itself; only a standing connection needs the
+            // kick, or, back on the same network after a loss, a probe: it may have died meanwhile.
+            when {
+                standing == null -> null
+                switched -> standing.kicks
+                !before.online -> standing.probes
+                else -> null
+            }
         }
-        kicked?.kicks?.trySend(Unit)
+        kicked?.trySend(Unit)
     }
 
     /** From now on no reconnect attempt is made until a network is available again. */
@@ -393,9 +411,18 @@ class ConnectionManager(
      * of [resume]: after the attempts of a connection that stood ran out, and while [state] still
      * shows that very error, reconnects the same profile with a fresh attempt count. Anything else,
      * a second signal during that reconnect included, does nothing more.
+     *
+     * While [ConnectionState.Connected], it probes the connection instead (see
+     * [SshSession.checkAlive]), within [FOREGROUND_PROBE_TIMEOUT]: one that slept may have died
+     * without a sign, and the keep-alive and the event stream time on a clock that stopped during
+     * the sleep. A probe that fails drops the connection as [ConnectionError.Disconnected], as
+     * [reconnect] does; one that answers changes nothing. The probe runs in the connection's own
+     * job, never on this thread, and one at a time: signals during a probe are answered by it. A
+     * [disconnect], [connect] or [close] during the probe wins, and no drop follows it.
      */
     override fun appForegrounded() {
-        revive(wake = true)
+        if (revive(wake = true)) return
+        synchronized(lock) { current?.takeIf { mutableState.value is ConnectionState.Connected } }?.probes?.trySend(Unit)
     }
 
     /**
@@ -829,6 +856,9 @@ class ConnectionManager(
 
         val kicks = Channel<Unit>(Channel.CONFLATED)
 
+        /** Asks the drop watch to probe the standing connection; see [appForegrounded]. */
+        val probes = Channel<Unit>(Channel.CONFLATED)
+
         /** The known-host write under way when this run was made; the run starts after it ends. */
         private val after: CompletableDeferred<Unit>?
 
@@ -1157,6 +1187,7 @@ class ConnectionManager(
                     // A request made before this connection stood is about an older one. Dropped
                     // before the state is published, so a request answering that state counts.
                     while (kicks.tryReceive().isSuccess) Unit
+                    while (probes.tryReceive().isSuccess) Unit
                     publishConnected(live, nextGeneration())
                     val dropped = awaitDrop(live)
                     endLive(live)
@@ -1296,6 +1327,7 @@ class ConnectionManager(
                 coroutineScope {
                     val sshDropped = async { live.session.connected.first { !it } }
                     val serverDropped = async { watchServer(live.client) { stood.set(true) } }
+                    val probeFailed = async { awaitFailedProbe(live.session) }
                     fun disconnected(why: String) = ServerEnd(
                         ConnectionError.Disconnected,
                         if (traced) ConnectionEndTrace("dropped: Disconnected; $why") else null,
@@ -1304,9 +1336,11 @@ class ConnectionManager(
                         sshDropped.onAwait { disconnected("the SSH session reported it is no longer connected") }
                         serverDropped.onAwait { it }
                         kicks.onReceive { disconnected("reconnect() asked for a new connection") }
+                        probeFailed.onAwait { disconnected("the connection did not answer a probe") }
                     }
                     sshDropped.cancel()
                     serverDropped.cancel()
+                    probeFailed.cancel()
                     end
                 }
             } catch (cancelled: CancellationException) {
@@ -1327,6 +1361,29 @@ class ConnectionManager(
                 else -> end.failure ?: ConnectionEndTrace("dropped: ${cause.javaClass.simpleName}")
             }
             return Drop(cause, stood.get(), trace)
+        }
+
+        /**
+         * Probes [session] on each request in [probes], one at a time, and returns once a probe
+         * failed: the session did not answer within [FOREGROUND_PROBE_TIMEOUT], or the probe threw.
+         * Requests that came during a probe are answered by it. A stop, or the end of the watch,
+         * cancels the probe, whose result then no longer matters.
+         */
+        private suspend fun awaitFailedProbe(session: SshSession) {
+            while (true) {
+                probes.receive()
+                val alive = try {
+                    session.checkAlive(FOREGROUND_PROBE_TIMEOUT)
+                } catch (cancelled: CancellationException) {
+                    // A stray, such as a timeout leaking from the session, is a probe that failed.
+                    if (stopping()) throw cancelled
+                    false
+                } catch (_: Exception) {
+                    false
+                }
+                while (probes.tryReceive().isSuccess) Unit
+                if (!alive) return
+            }
         }
 
         /**

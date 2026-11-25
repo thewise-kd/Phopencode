@@ -1005,6 +1005,193 @@ class ConnectionSignalsTest {
         runCurrent()
         assertEquals(first, fx.manager.state.value)
         assertEquals(1, fx.connector.attempts.size)
+        // P15.15: it was probed, and answered.
+        assertEquals(listOf(FOREGROUND_PROBE_TIMEOUT), fx.connector.sessions.single().probes)
+    }
+
+    // P15.15: a connection that still shows as connected after a sleep is probed at once.
+
+    @Test
+    fun `the foreground probe waits 10 s, and runs nothing before the signal returns`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        val session = fx.connector.sessions.single()
+
+        fx.manager.appForegrounded()
+        assertEquals(emptyList(), session.probes, "probed on the signal's own call")
+        runCurrent()
+        assertEquals(listOf(10.seconds), session.probes)
+        assertEquals(10.seconds, FOREGROUND_PROBE_TIMEOUT)
+    }
+
+    @Test
+    fun `a failed foreground probe drops the connection as Disconnected and reconnects as reconnect does`() = runTest {
+        val fx = Fixture(this)
+        val first = connected(fx)
+        val session = fx.connector.sessions.single()
+        session.probeAnswer = { false }
+
+        fx.manager.appForegrounded()
+        runCurrent()
+        assertEquals(ConnectionState.Reconnecting(1, 1.seconds, ConnectionError.Disconnected), fx.manager.state.value)
+        assertFalse(session.connected.value, "the dead session must be released")
+
+        advanceTimeBy(1.seconds + 1.milliseconds)
+        runCurrent()
+        val second = assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(first.generation + 1, second.generation)
+        assertEquals(2, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `a probe that throws counts as failed`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        fx.connector.sessions.single().probeAnswer = { throw java.io.IOException("probe failed") }
+
+        fx.manager.appForegrounded()
+        runCurrent()
+        assertEquals(ConnectionState.Reconnecting(1, 1.seconds, ConnectionError.Disconnected), fx.manager.state.value)
+    }
+
+    @Test
+    fun `repeated foreground signals run one probe at a time`() = runTest {
+        val fx = Fixture(this)
+        val first = connected(fx)
+        val session = fx.connector.sessions.single()
+        val answer = CompletableDeferred<Boolean>()
+        session.probeAnswer = { answer.await() }
+
+        repeat(3) {
+            fx.manager.appForegrounded()
+            runCurrent()
+        }
+        assertEquals(1, session.probes.size, "a second probe started while one was under way")
+
+        answer.complete(true)
+        runCurrent()
+        assertEquals(1, session.probes.size, "signals during a probe are answered by that probe")
+        assertEquals(first, fx.manager.state.value)
+
+        fx.manager.appForegrounded()
+        runCurrent()
+        assertEquals(2, session.probes.size, "a signal after the probe probes again")
+        assertEquals(first, fx.manager.state.value)
+    }
+
+    @Test
+    fun `a probe never runs on the signal's thread`() = runTest(timeout = 10.seconds) {
+        val threads = ConcurrentLinkedQueue<String>()
+        val managerScope = CoroutineScope(Dispatchers.Default + Job())
+        val fx = Fixture(this, managerScope = managerScope)
+        val mainThread = Executors.newSingleThreadExecutor { task -> Thread(task, MAIN_THREAD).apply { isDaemon = true } }
+        val main = mainThread.asCoroutineDispatcher()
+        val probed = CompletableDeferred<Unit>()
+        try {
+            fx.seedSecrets()
+            fx.trustServerKey()
+            fx.manager.connect(profile())
+            awaitState(fx) { it is ConnectionState.Connected }
+            fx.connector.sessions.single().probeAnswer = {
+                threads += Thread.currentThread().name
+                probed.complete(Unit)
+                true
+            }
+
+            withContext(main) { fx.manager.appForegrounded() }
+            withContext(Dispatchers.Default) { withTimeout(5.seconds) { probed.await() } }
+
+            assertEquals(1, threads.size, "probes: $threads")
+            assertTrue(MAIN_THREAD !in threads, "probed on the main thread: $threads")
+        } finally {
+            managerScope.cancel()
+            main.close()
+        }
+    }
+
+    @Test
+    fun `a disconnect during the probe wins and no drop follows`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        val answer = CompletableDeferred<Boolean>()
+        fx.connector.sessions.single().probeAnswer = { answer.await() }
+        fx.manager.appForegrounded()
+        runCurrent()
+
+        fx.manager.disconnect()
+        answer.complete(false)
+        runCurrent()
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(ConnectionState.Idle, fx.manager.state.value)
+        assertEquals(0, fx.states.count { it is ConnectionState.Reconnecting })
+        assertEquals(1, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `a connect during the probe wins and no drop follows`() = runTest {
+        val fx = Fixture(this)
+        val first = connected(fx)
+        val answer = CompletableDeferred<Boolean>()
+        fx.connector.sessions.single().probeAnswer = { answer.await() }
+        fx.manager.appForegrounded()
+        runCurrent()
+
+        fx.manager.connect(profile())
+        runCurrent()
+        val second = assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        answer.complete(false)
+        runCurrent()
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(second, fx.manager.state.value)
+        assertTrue(second.generation > first.generation)
+        assertEquals(0, fx.states.count { it is ConnectionState.Reconnecting })
+        assertEquals(2, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `a close during the probe wins and no drop follows`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        val answer = CompletableDeferred<Boolean>()
+        fx.connector.sessions.single().probeAnswer = { answer.await() }
+        fx.manager.appForegrounded()
+        runCurrent()
+
+        fx.manager.close()
+        answer.complete(false)
+        runCurrent()
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(ConnectionState.Closed, fx.manager.state.value)
+        assertEquals(0, fx.states.count { it is ConnectionState.Reconnecting })
+        assertEquals(1, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `the same network back after a loss while connected probes, and a failed probe reconnects`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        val session = fx.connector.sessions.single()
+        fx.manager.networkAvailable(wifi)
+        fx.manager.networkAvailable(wifi)
+        runCurrent()
+        assertEquals(emptyList(), session.probes, "a network that never went away is no reason to probe")
+        session.probeAnswer = { false }
+
+        fx.manager.networkLost(wifi)
+        runCurrent()
+        assertEquals(emptyList(), session.probes, "the loss alone probes nothing")
+        fx.manager.networkAvailable(wifi)
+        runCurrent()
+
+        assertEquals(listOf(FOREGROUND_PROBE_TIMEOUT), session.probes)
+        assertEquals(ConnectionState.Reconnecting(1, 1.seconds, ConnectionError.Disconnected), fx.manager.state.value)
+        assertFalse(session.connected.value)
     }
 
     @Test
@@ -1056,6 +1243,8 @@ class ConnectionSignalsTest {
         fx.manager.networkAvailable(wifi)
         runCurrent()
         assertEquals(first, fx.manager.state.value)
+        // P15.15: the return was probed, and the probe answered.
+        assertEquals(listOf(FOREGROUND_PROBE_TIMEOUT), fx.connector.sessions.single().probes)
     }
 
     @Test

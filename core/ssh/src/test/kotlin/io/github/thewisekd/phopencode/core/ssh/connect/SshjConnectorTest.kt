@@ -8,7 +8,11 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshCredential
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
+import io.github.thewisekd.phopencode.core.ssh.tunnel.OneWayFreezeProxy
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
@@ -459,6 +463,125 @@ class SshjConnectorTest {
         eventually("a lost session releases its threads") { sshjThreads().isEmpty() }
     }
 
+    // Probing (P15.15)
+
+    private suspend fun probed(proxy: OneWayFreezeProxy, connector: SshjConnector = this.connector): SshjSession =
+        connector.connect(proxy.target, password(), ACCEPT, SshConnectOptions(keepAliveInterval = null)).closeLater() as SshjSession
+
+    @Test
+    fun `a probe of an answering server is true within the timeout and leaves the session up`() = test {
+        val proxy = OneWayFreezeProxy(server().port).closeLater()
+        val session = probed(proxy)
+        val started = TimeSource.Monotonic.markNow()
+
+        assertTrue(session.checkAlive(PROBE_TIMEOUT))
+
+        assertTrue(started.elapsedNow() < PROBE_TIMEOUT, "Took ${started.elapsedNow()}")
+        assertTrue(session.connected.value)
+        // And again: a probe leaves nothing behind that a second one trips over.
+        assertTrue(session.checkAlive(PROBE_TIMEOUT))
+    }
+
+    @Test
+    fun `a probe of a frozen server is false within the timeout plus a second, and the session counts as lost`() = test {
+        val proxy = OneWayFreezeProxy(server().port).closeLater()
+        val session = probed(proxy)
+        val timeout = 1.seconds
+        proxy.freezeUpstream()
+        val started = TimeSource.Monotonic.markNow()
+
+        assertFalse(session.checkAlive(timeout))
+
+        assertTrue(started.elapsedNow() < timeout + 1.seconds, "Took ${started.elapsedNow()}")
+        assertFalse(session.connected.value, "A failed probe must count the session as lost")
+        assertFailsWith<SshException.Disconnected> { session.openSftp("/") }
+        eventually("a lost session releases its threads") { sshjThreads().isEmpty() }
+    }
+
+    @Test
+    fun `a probe whose caller went away still counts an unanswering session as lost, on its own`() = test {
+        val proxy = OneWayFreezeProxy(server().port).closeLater()
+        // No keep-alive: only the probe's own verdict can find the session lost.
+        val session = probed(proxy)
+        val timeout = 1.seconds
+        proxy.freezeUpstream()
+        val started = TimeSource.Monotonic.markNow()
+        withContext(Dispatchers.Default) {
+            val caller = async { session.checkAlive(timeout) }
+            delay(200.milliseconds)
+            caller.cancel()
+            assertFailsWith<CancellationException> { caller.await() }
+        }
+
+        eventually("the session counted as lost", within = timeout + 2.seconds) { !session.connected.value }
+        assertTrue(started.elapsedNow() < timeout + 2.seconds, "Took ${started.elapsedNow()}")
+        eventually("a lost session releases its threads") { sshjThreads().isEmpty() }
+    }
+
+    @Test
+    fun `a probe whose caller went away leaves an answering session up`() = test {
+        val proxy = OneWayFreezeProxy(server().port).closeLater()
+        val session = probed(proxy)
+        withContext(Dispatchers.Default) {
+            val caller = async { session.checkAlive(PROBE_TIMEOUT) }
+            caller.cancel()
+            runCatching { caller.await() }
+        }
+        delay(1.seconds)
+        assertTrue(session.connected.value, "a caller's cancellation must not count the session as lost")
+        assertTrue(session.checkAlive(PROBE_TIMEOUT))
+    }
+
+    @Test
+    fun `a probe once the session is closed or lost is false at once`() = test {
+        val proxy = OneWayFreezeProxy(server().port).closeLater()
+        val closed = probed(proxy)
+        closed.close()
+        val started = TimeSource.Monotonic.markNow()
+        assertFalse(closed.checkAlive(PROBE_TIMEOUT))
+        assertTrue(started.elapsedNow() < 1.seconds, "Took ${started.elapsedNow()}")
+
+        val server = server()
+        val lost = connect(server.target, password(), options = SshConnectOptions(keepAliveInterval = null))
+        server.dropAll()
+        eventually("connection lost") { !lost.connected.value }
+        val again = TimeSource.Monotonic.markNow()
+        assertFalse(lost.checkAlive(PROBE_TIMEOUT))
+        assertTrue(again.elapsedNow() < 1.seconds, "Took ${again.elapsedNow()}")
+    }
+
+    @Test
+    fun `a probe times out on real time even under a test dispatcher`() = runTest {
+        val proxy = OneWayFreezeProxy(server().port).closeLater()
+        val session = probed(proxy)
+        // Virtual time would run any timeout out at once while the probe waits on the network.
+        assertTrue(session.checkAlive(PROBE_TIMEOUT))
+    }
+
+    @Test
+    fun `a probe from the main-thread stand-in writes nothing from that thread`() = test {
+        val mainWrites = AtomicInteger()
+        val trapped = SshjConnector(SshjSessionFeatures, beforeSocketWrite = {
+            if (Thread.currentThread().name == MAIN_THREAD) {
+                mainWrites.incrementAndGet()
+                throw IllegalStateException("Network on the main thread (test)")
+            }
+        })
+        val proxy = OneWayFreezeProxy(server().port).closeLater()
+        val session = probed(proxy, trapped)
+        val main = Executors.newSingleThreadExecutor { task -> Thread(task, MAIN_THREAD).apply { isDaemon = true } }
+        try {
+            val answered = withContext(Dispatchers.IO) {
+                main.submit<Boolean> { runBlocking { session.checkAlive(PROBE_TIMEOUT) } }.get(20, TimeUnit.SECONDS)
+            }
+            assertEquals(0, mainWrites.get(), "the probe wrote from the main thread")
+            assertTrue(answered)
+            assertTrue(session.connected.value)
+        } finally {
+            main.shutdownNow()
+        }
+    }
+
     // Closing and cancelling
 
     @Test
@@ -619,6 +742,10 @@ class SshjConnectorTest {
 
     private companion object {
         val TEST_TIMEOUT = 30.seconds
+
+        /** Long enough for a loaded machine to answer a local server. */
+        val PROBE_TIMEOUT = 10.seconds
+        const val MAIN_THREAD = "test-main"
         val SHORT_TIMEOUT = 200.milliseconds
         const val REFUSAL_ROUNDS = 5
 
