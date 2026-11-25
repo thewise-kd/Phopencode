@@ -9,7 +9,9 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshCredential
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
+import java.io.EOFException
 import java.net.InetAddress
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
@@ -31,6 +33,7 @@ import net.schmizz.sshj.Config
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.DisconnectReason
+import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.userauth.UserAuthException
 
@@ -191,8 +194,9 @@ class SshjConnector internal constructor(
                 SshException.ConnectionFailed(RedactedFailure.of(failure))
             }
 
+        /** See [loginRefused]. A login the network cut is a connection failure, which a reconnect may try again. */
         private fun loginFailure(failure: Throwable): SshException =
-            if (failure is UserAuthException) {
+            if (loginRefused(failure)) {
                 SshException.AuthenticationFailed(RedactedFailure.of(failure))
             } else {
                 networkFailure(failure)
@@ -227,3 +231,30 @@ class SshjConnector internal constructor(
             generateSequence(this) { it.cause }.take(16).any { it is T }
     }
 }
+
+/**
+ * Whether [failure], from sshj's `auth`, is the server refusing the login. The decision rests on
+ * the exception alone, never on whether the transport still runs.
+ *
+ * sshj reports a connection that ends during the login as a [UserAuthException] too, with the
+ * transport's death in its cause chain (a [TransportException], or the socket's failure): that is
+ * no refusal. A plain refusal is a [UserAuthException] with no such cause. But a server that refuses
+ * and then disconnects at once (a limit of tries) may have its disconnect overwrite the refusal
+ * sshj had already received, since sshj's promise lets a later error replace a delivered result;
+ * the failure then carries the server's disconnect, whose reason still says the login was refused
+ * ([REFUSAL_REASONS]), and that counts as a refusal.
+ */
+internal fun loginRefused(failure: Throwable): Boolean {
+    if (failure !is UserAuthException) return false
+    val chain = generateSequence<Throwable>(failure) { it.cause }.take(16).toList()
+    if (chain.any { it is TransportException && it.disconnectReason in REFUSAL_REASONS }) return true
+    return chain.none {
+        it is TransportException || it is ConnectionException || it is SocketException || it is EOFException
+    }
+}
+
+/** The reasons of a server's disconnect that mean it refused the login. */
+private val REFUSAL_REASONS = setOf(
+    DisconnectReason.NO_MORE_AUTH_METHODS_AVAILABLE,
+    DisconnectReason.ILLEGAL_USER_NAME,
+)

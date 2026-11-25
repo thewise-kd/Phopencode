@@ -5,7 +5,10 @@ import io.github.thewisekd.phopencode.core.api.ServerEvent
 import io.github.thewisekd.phopencode.core.model.SecretRef
 import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.model.SshAuth
+import io.github.thewisekd.phopencode.core.remote.detect.BinaryLookup
+import io.github.thewisekd.phopencode.core.remote.detect.DetectFailure
 import io.github.thewisekd.phopencode.core.remote.detect.ServerLookup
+import io.github.thewisekd.phopencode.core.remote.start.ServerStartException
 import io.github.thewisekd.phopencode.core.remote.detect.ServerSource
 import io.github.thewisekd.phopencode.core.ssh.api.ExecRequest
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
@@ -789,6 +792,205 @@ class ConnectionManagerTest {
         assertEquals(ConnectionState.Error(ConnectionError.Api(ApiError.Unauthorized)), fx.manager.state.value)
         advanceTimeBy(60.seconds)
         assertEquals(2, fx.connector.attempts.size)
+    }
+
+    /**
+     * A failure the user cannot fix, made [times] times in a row by [arrange], and [clear], which
+     * lets the next attempt succeed again.
+     */
+    private class Passing(
+        val error: ConnectionError,
+        val arrange: suspend Fixture.(times: Int) -> Unit,
+        val clear: suspend Fixture.() -> Unit = {},
+    )
+
+    private val passingFailures = listOf(
+        Passing(
+            ConnectionError.ServerDetectionFailed(DetectFailure.ToolsUnavailable),
+            { tools.server = ServerLookup.Failed(DetectFailure.ToolsUnavailable) },
+            { tools.server = ServerLookup.Running("127.0.0.1", 4096, 100, ServerSource.ProcessScan) },
+        ),
+        Passing(
+            ConnectionError.ServerStartFailed(ServerStartFailure.Exited),
+            {
+                tools.server = ServerLookup.NotRunning()
+                tools.startResult = { throw ServerStartException.Exited() }
+            },
+            { tools.server = ServerLookup.Running("127.0.0.1", 4096, 100, ServerSource.ProcessScan) },
+        ),
+        Passing(ConnectionError.Api(ApiError.NotFound), { times -> repeat(times) { clients.failures += ApiError.NotFound } }),
+        Passing(ConnectionError.Api(ApiError.MalformedResponse), { times -> repeat(times) { clients.failures += ApiError.MalformedResponse } }),
+        Passing(ConnectionError.StorageUnavailable, { knownHosts.unavailable = true }, { knownHosts.unavailable = false }),
+        Passing(
+            ConnectionError.Unexpected(),
+            { times -> repeat(times) { connector.failNext(SshException.OutputLimitExceeded(1)) } },
+        ),
+    )
+
+    private val userFailures = listOf(
+        Passing(ConnectionError.AuthenticationFailed, { connector.failNext(SshException.AuthenticationFailed()) }),
+        Passing(ConnectionError.Api(ApiError.Forbidden), { clients.failures += ApiError.Forbidden }),
+        Passing(
+            ConnectionError.OpencodeMissing,
+            {
+                tools.server = ServerLookup.NotRunning()
+                tools.binary = BinaryLookup.Missing
+            },
+        ),
+        Passing(ConnectionError.SecretMissing, { secrets.delete(SSH_SECRET_REF) }),
+    )
+
+    @Test
+    fun `a reconnect failure the user cannot fix is retried within the attempts, then ends exhausted`() = runTest {
+        passingFailures.forEach { failure ->
+            val fx = Fixture(this)
+            connected(fx)
+            failure.arrange(fx, 3)
+
+            fx.connector.sessions.single().loseConnection()
+            runCurrent()
+            advanceTimeBy(1.seconds + 1.milliseconds)
+            runCurrent()
+            assertEquals(ConnectionState.Reconnecting(2, 2.seconds, failure.error), fx.manager.state.value, "${failure.error}")
+
+            advanceTimeBy(60.seconds)
+            runCurrent()
+            assertEquals(ConnectionState.Error(failure.error), fx.manager.state.value, "${failure.error}")
+            assertEquals(4, fx.connector.attempts.size, "${failure.error}")
+            fx.assertNothingOpen()
+            fx.manager.close()
+        }
+    }
+
+    @Test
+    fun `a reconnect failure the user cannot fix that passes connects again`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        repeat(2) { fx.connector.failNext(SshException.OutputLimitExceeded(1)) }
+
+        fx.connector.sessions.single().loseConnection()
+        runCurrent()
+        advanceTimeBy(60.seconds)
+        runCurrent()
+
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(4, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `a reconnect failure that needs the user still ends at once`() = runTest {
+        userFailures.forEach { failure ->
+            val fx = Fixture(this)
+            connected(fx)
+            failure.arrange(fx, 1)
+
+            fx.connector.sessions.single().loseConnection()
+            runCurrent()
+            advanceTimeBy(1.seconds + 1.milliseconds)
+            runCurrent()
+
+            assertEquals(ConnectionState.Error(failure.error), fx.manager.state.value, "${failure.error}")
+            // A missing secret fails before the SSH connect is even made.
+            val attempts = fx.connector.attempts.size
+            advanceTimeBy(60.seconds)
+            runCurrent()
+            assertEquals(ConnectionState.Error(failure.error), fx.manager.state.value, "${failure.error}")
+            assertEquals(attempts, fx.connector.attempts.size, "${failure.error}")
+            fx.manager.close()
+        }
+    }
+
+    @Test
+    fun `a stray cancellation during a reconnect still ends at once`() = runTest {
+        var calls = 0
+        var stray = false
+        val fx = Fixture(this, wrapConnector = { real -> StrayConnector(real, { stray }) { calls++ } })
+        connected(fx)
+        stray = true
+
+        fx.connector.sessions.single().loseConnection()
+        runCurrent()
+        advanceTimeBy(1.seconds + 1.milliseconds)
+        runCurrent()
+
+        assertEquals(ConnectionState.Error(ConnectionError.Unexpected()), fx.manager.state.value)
+        advanceTimeBy(60.seconds)
+        runCurrent()
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun `a host key approval during a reconnect still ends at once`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        fx.knownHosts.delete(HostEndpoint(HOST, SSH_PORT))
+
+        fx.connector.sessions.single().loseConnection()
+        runCurrent()
+        advanceTimeBy(1.seconds + 1.milliseconds)
+        runCurrent()
+        val asking = assertIs<ConnectionState.HostApproval>(fx.manager.state.value)
+        fx.knownHosts.unavailable = true
+        assertFalse(fx.manager.approveHostKey(asking))
+        runCurrent()
+
+        assertEquals(ConnectionState.Error(ConnectionError.StorageUnavailable), fx.manager.state.value)
+        fx.knownHosts.unavailable = false
+        advanceTimeBy(60.seconds)
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.StorageUnavailable), fx.manager.state.value)
+        assertEquals(2, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `a first connect still ends on its first failure the user cannot fix`() = runTest {
+        passingFailures.forEach { failure ->
+            val fx = Fixture(this)
+            fx.seedSecrets()
+            fx.trustServerKey()
+            failure.arrange(fx, 3)
+            fx.manager.connect(profile())
+            runCurrent()
+
+            assertEquals(ConnectionState.Error(failure.error), fx.manager.state.value, "${failure.error}")
+            advanceTimeBy(60.seconds)
+            runCurrent()
+            assertEquals(1, fx.connector.attempts.size, "${failure.error}")
+            fx.manager.close()
+        }
+    }
+
+    @Test
+    fun `a failure the user cannot fix ends at once when the event stream never opened`() = runTest {
+        val fx = Fixture(this)
+        fx.clients.events = kotlinx.coroutines.flow.flow { throw IllegalStateException("broken") }
+        fx.seedSecrets()
+        fx.trustServerKey()
+        fx.manager.connect(profile())
+        runCurrent()
+
+        assertEquals(ConnectionState.Error(ConnectionError.Unexpected()), fx.manager.state.value)
+        advanceTimeBy(60.seconds)
+        runCurrent()
+        assertEquals(1, fx.connector.attempts.size)
+    }
+
+    /** Throws a stray cancellation, one that no stop caused, from each connect while [stray] says so. */
+    private class StrayConnector(
+        private val real: SshConnector,
+        private val stray: () -> Boolean,
+        private val called: () -> Unit,
+    ) : SshConnector {
+        override suspend fun connect(
+            target: SshTarget,
+            credential: SshCredential,
+            hostKeyVerifier: HostKeyVerifier,
+            options: SshConnectOptions,
+        ): SshSession {
+            called()
+            if (stray()) throw CancellationException("stray")
+            return real.connect(target, credential, hostKeyVerifier, options)
+        }
     }
 
     @Test

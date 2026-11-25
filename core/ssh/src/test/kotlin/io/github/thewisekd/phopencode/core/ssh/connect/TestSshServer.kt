@@ -13,7 +13,14 @@ import org.apache.sshd.common.config.keys.KeyUtils
 import org.apache.sshd.common.config.keys.PublicKeyEntry
 import org.apache.sshd.common.config.keys.writer.openssh.OpenSSHKeyEncryptionContext
 import org.apache.sshd.common.config.keys.writer.openssh.OpenSSHKeyPairResourceWriter
+import org.apache.sshd.common.Service
+import org.apache.sshd.common.SshConstants
 import org.apache.sshd.common.keyprovider.KeyPairProvider
+import org.apache.sshd.common.session.Session
+import org.apache.sshd.common.util.buffer.Buffer
+import org.apache.sshd.server.session.ServerConnectionServiceFactory
+import org.apache.sshd.server.session.ServerUserAuthService
+import org.apache.sshd.server.session.ServerUserAuthServiceFactory
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
 import org.apache.sshd.server.auth.pubkey.PublickeyAuthenticator
@@ -58,10 +65,17 @@ internal object TestKeys {
 /**
  * An embedded MINA server on 127.0.0.1 and a random port. It accepts [TestSecrets.PASSWORD] and the
  * public keys in [authorizedKeys], and counts every credential it receives.
+ *
+ * @param dropDuringLogin When true, the server closes the connection inside its login check, for a
+ *   password and for a key alike, as a network that fails mid-login would.
+ * @param disconnectAfterRefusal When true, the server sends a disconnect right after each refusal
+ *   of a login, as a server at its limit of tries (OpenSSH's `MaxAuthTries`, fail2ban) may do.
  */
 internal class TestSshServer(
     val hostKeyPair: KeyPair = TestKeys.ed25519(),
     val authorizedKeys: List<PublicKey> = emptyList(),
+    private val dropDuringLogin: Boolean = false,
+    private val disconnectAfterRefusal: Boolean = false,
 ) : AutoCloseable {
     private val credentials = AtomicInteger()
 
@@ -69,12 +83,24 @@ internal class TestSshServer(
         host = "127.0.0.1"
         port = 0
         keyPairProvider = KeyPairProvider.wrap(hostKeyPair)
-        passwordAuthenticator = PasswordAuthenticator { user, password, _ ->
+        if (disconnectAfterRefusal) {
+            // MINA's defaults, with the login service replaced.
+            serviceFactories = listOf(DisconnectAfterRefusal, ServerConnectionServiceFactory.INSTANCE)
+        }
+        passwordAuthenticator = PasswordAuthenticator { user, password, session ->
             credentials.incrementAndGet()
+            if (dropDuringLogin) {
+                session.close(true)
+                return@PasswordAuthenticator false
+            }
             user == TestSecrets.USER && password == TestSecrets.PASSWORD
         }
-        publickeyAuthenticator = PublickeyAuthenticator { user, key, _ ->
+        publickeyAuthenticator = PublickeyAuthenticator { user, key, session ->
             credentials.incrementAndGet()
+            if (dropDuringLogin) {
+                session.close(true)
+                return@PublickeyAuthenticator false
+            }
             user == TestSecrets.USER && authorizedKeys.any { KeyUtils.compareKeys(it, key) }
         }
         keyboardInteractiveAuthenticator = null
@@ -98,6 +124,16 @@ internal class TestSshServer(
 
     override fun close() {
         server.stop(true)
+    }
+}
+
+/** Writes the refusal first, then the disconnect, so the client always gets them in that order. */
+private object DisconnectAfterRefusal : ServerUserAuthServiceFactory() {
+    override fun create(session: Session): Service = object : ServerUserAuthService(session) {
+        override fun handleAuthenticationFailure(cmd: Int, buffer: Buffer) {
+            super.handleAuthenticationFailure(cmd, buffer)
+            session.disconnect(SshConstants.SSH2_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE, "Too many authentication failures")
+        }
     }
 }
 

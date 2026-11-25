@@ -67,9 +67,17 @@ import kotlin.time.Duration
  * connection's client, and that stream dropping or ending is the sign. Either way the manager
  * releases the client and session and tries again after [ReconnectPolicy]'s delays, through every
  * step, the server step included, so a server that is gone is found missing and started again.
- * Only [ConnectionError.retryable] failures are tried again, up to [ReconnectPolicy.maxAttempts];
- * any other failure, and every failure of a first connect, ends in [ConnectionState.Error], since
- * those need the user. A [disconnect], [close] or new [connect] is never taken for a drop.
+ * [ConnectionError.retryable] failures are tried again, up to [ReconnectPolicy.maxAttempts], and
+ * so, once a connection of the run has stood (its event stream opened), are the failures the user
+ * cannot fix and that may pass: [ConnectionError.Unexpected] other than a stray cancellation,
+ * [ConnectionError.StorageUnavailable], every [ConnectionError.ServerStartFailed] and
+ * [ConnectionError.ServerDetectionFailed], and [ConnectionError.Api] other than `Unauthorized`,
+ * `Forbidden` and `VersionTooOld`. Once the attempts run out the run ends in
+ * [ConnectionState.Error], exhausted. Every failure of a first connect, the errors that need the
+ * user (a refused login, a host key rejected or changed, a bad profile, a missing or unreadable
+ * secret, an unknown server password, no opencode, and the API errors named above), an attempt
+ * that asked the user to approve a host key, and a stray cancellation end in [ConnectionState.Error]
+ * at once. A [disconnect], [close] or new [connect] is never taken for a drop.
  *
  * Signals ([ConnectionSignals]): the app tells the manager when the default network comes and goes
  * and when the app comes to the foreground; until told otherwise the network counts as available.
@@ -79,8 +87,10 @@ import kotlin.time.Duration
  * foreground ends a wait at once. A switch to another network while connected drops the connection
  * once, as [reconnect] does; losing the network while connected changes nothing by itself, since the
  * SSH keep-alive and the event stream notice a real drop. Coming to the foreground after the
- * attempts of a connection that stood ran out on a retryable error reconnects once more, the same
- * profile with a fresh count; nothing else that ended in [ConnectionState.Error] is tried again.
+ * attempts of a run in which a connection stood ran out reconnects once more, the same profile with
+ * a fresh count, and so does [resume], for a screen's button; nothing else that ended in
+ * [ConnectionState.Error] is tried again: not an error that needs the user, a host key decision, a
+ * stray cancellation, a first connect that never stood, nor anything after [disconnect] or [close].
  *
  * What a drop may do on the server: nothing but what a first connect does. The manager never stops,
  * kills or replaces a process, an `opencode serve` that runs but does not answer included, whoever
@@ -107,7 +117,7 @@ import kotlin.time.Duration
  * works. It is not retried; see [ConnectionError.Unexpected].
  *
  * Threads: nothing is ever closed on the thread that calls [connect], [disconnect], [close],
- * [acceptChangedHostKey] or [openSftp], which may be the main thread: closing an SSH resource
+ * [acceptChangedHostKey], [resume] or [openSftp], which may be the main thread: closing an SSH resource
  * writes to the network. A connection's cleanup runs in its own job on [scope] and, once stopped,
  * also on [Dispatchers.IO]. [connect] returns without waiting for the connection it replaces to
  * finish closing; [disconnect] and [close] still wait, as above. A caller's own close of an
@@ -379,24 +389,48 @@ class ConnectionManager(
     }
 
     /**
-     * Ends a wait on the timer at once; a wait for the network goes on. After the attempts of a
-     * connection that stood ran out on a retryable error, and while [state] still shows that very
-     * error, reconnects the same profile with a fresh attempt count: at once or, without a network,
-     * once it is back. Anything else, a second signal during that reconnect included, does nothing.
+     * Ends a wait on the timer at once; a wait for the network goes on. Then makes the decision
+     * of [resume]: after the attempts of a connection that stood ran out, and while [state] still
+     * shows that very error, reconnects the same profile with a fresh attempt count. Anything else,
+     * a second signal during that reconnect included, does nothing more.
      */
     override fun appForegrounded() {
+        revive(wake = true)
+    }
+
+    /**
+     * Reconnects the connection that last stood, for a screen's button: true when it started a
+     * reconnect. That is only while [state] is the [ConnectionState.Error] that ended a run in which
+     * a connection stood, after its attempts ran out: on a retryable error, or on one the user cannot
+     * fix but that may pass (see the class comment). It then reconnects the same profile with a fresh
+     * attempt count, at once or, without a network, once it is back, as [appForegrounded] does.
+     *
+     * False, and nothing happens, otherwise: while idle, connecting, connected or waiting to
+     * reconnect; after [disconnect] or [close]; after an error that needs the user (a refused login,
+     * a host key rejected or changed, a missing or unreadable secret, a bad profile, no opencode, an
+     * unknown server password, an API that refuses the login or the action, or one too old); after a
+     * host key approval; after a stray cancellation; and after a first connect that never stood. A
+     * second call during the reconnect it started is false.
+     *
+     * Never runs anything on the caller's thread that writes to the network: the reconnect runs in
+     * its own job on the manager's scope, and the ended run's release on [Dispatchers.IO].
+     */
+    fun resume(): Boolean = revive(wake = false)
+
+    /** See [resume]; [wake] also ends a wait on the timer, as [appForegrounded] does. */
+    private fun revive(wake: Boolean): Boolean {
         val run: Run
         val previous = synchronized(lock) {
-            if (closed) return
+            if (closed) return false
             // A wait on the timer ends at once, also one that is about to start; a wait for the
             // network only follows [online].
-            signals.value = signals.value.let { it.copy(wakeups = it.wakeups + 1) }
-            val last = current ?: return
+            if (wake) signals.value = signals.value.let { it.copy(wakeups = it.wakeups + 1) }
+            val last = current ?: return false
             val now = mutableState.value
-            if (now !is ConnectionState.Error || now !== last.shown || !last.exhausted) return
+            if (now !is ConnectionState.Error || now !== last.shown || !last.exhausted) return false
             run = Run(last.profile, resumeAfter = now.error)
             // As in [connect]: a scope that ended just now cancels the job at once.
-            if (closed) return
+            if (closed) return false
             current = run
             // What the run publishes first, so that a second signal already finds the error gone.
             mutableState.value = run.firstWait(online) ?: ConnectionState.Ssh(RESUMED_ATTEMPT)
@@ -404,6 +438,7 @@ class ConnectionManager(
         }
         previous.stop()
         run.start()
+        return true
     }
 
     /**
@@ -778,12 +813,16 @@ class ConnectionManager(
 
         /**
          * Guarded by [lock]: the run ended because the attempts of a connection that stood ran out
-         * on a retryable error; [shown] is that error.
+         * on an error a reconnect tries again (see [triesAgain]); [shown] is that error.
          */
         var exhausted = false
 
         @Volatile
         var pending: PendingApproval? = null
+
+        /** Set when the attempt under way asked the user to approve a host key. */
+        @Volatile
+        private var approvalAsked = false
 
         /** Guarded by [lock]: the connection published as [ConnectionState.Connected], while it stands. */
         var live: Live? = null
@@ -1105,10 +1144,13 @@ class ConnectionManager(
             val policy = options.reconnect
             var attempt = if (resumeAfter != null) RESUMED_ATTEMPT else 0
             var everConnected = resumeAfter != null
+            // Whether a connection of this run stood: its event stream opened. A resumed run did.
+            var everStood = resumeAfter != null
             val start = signals.value
             firstWait(start.online)?.let { awaitNextAttempt(it, start, trace = null) }
             while (true) {
                 var failure: Throwable? = null
+                approvalAsked = false
                 val error = try {
                     val live = establish(profile, attempt)
                     everConnected = true
@@ -1123,7 +1165,10 @@ class ConnectionManager(
                     // Only a connection that really stood starts the attempts over. One whose event
                     // stream never opened counts as a failed attempt, or a server that answers its
                     // info call but nothing else would be retried forever.
-                    if (dropped.stood) attempt = 0
+                    if (dropped.stood) {
+                        attempt = 0
+                        everStood = true
+                    }
                     failure = dropped.trace
                     dropped.cause
                 } catch (thrown: ConnectionException) {
@@ -1140,7 +1185,7 @@ class ConnectionManager(
                 val seen = signals.value
                 val ended = failure
                 val trace = { ended ?: ConnectionEndTrace("ended: ${error.javaClass.simpleName}") }
-                if (!everConnected || !error.retryable) {
+                if (!triesAgain(error, everConnected, everStood)) {
                     publishEnd(ConnectionState.Error(error), trace)
                     return
                 }
@@ -1149,13 +1194,28 @@ class ConnectionManager(
                 if (attempt == 0 || seen.online) attempt++
                 val limit = policy.maxAttempts
                 if (limit != null && attempt > limit) {
-                    synchronized(lock) { exhausted = true }
+                    // Only a run in which a connection stood is revived later; one whose event
+                    // stream never opened ends for good, like a first connect.
+                    synchronized(lock) { exhausted = everStood }
                     publishEnd(ConnectionState.Error(error), trace)
                     return
                 }
                 val wait = policy.delayBefore(attempt)
                 awaitNextAttempt(ConnectionState.Reconnecting(attempt, wait, error, waitingForNetwork = !seen.online), seen, trace)
             }
+        }
+
+        /**
+         * Whether the run waits and tries again after [error] rather than ending in it. A first
+         * connect that never published a connection ends on any failure. After that a
+         * [ConnectionError.retryable] failure is tried again; once a connection of the run has stood,
+         * so too is one the user cannot fix but that may pass ([mayPass]), unless the attempt asked
+         * the user to approve a host key: that decision was the user's, and its end stays.
+         */
+        private fun triesAgain(error: ConnectionError, everConnected: Boolean, everStood: Boolean): Boolean = when {
+            !everConnected -> false
+            error.retryable -> true
+            else -> everStood && !approvalAsked && error.mayPass()
         }
 
         /**
@@ -1439,6 +1499,7 @@ class ConnectionManager(
                 key: HostKey,
             ): HostKeyDecision {
                 pending = waiting
+                approvalAsked = true
                 val approved = try {
                     publish(ConnectionState.HostApproval(key, attempt, server)) { waiting.shown = it }
                     waiting.decision.await()
@@ -1535,6 +1596,24 @@ class ConnectionManager(
             } catch (_: Exception) {
                 // Closing is best effort; there is nothing left to do with a failure.
             }
+        }
+
+        /**
+         * A failure that is not [ConnectionError.retryable] but that the user cannot fix either, so
+         * it may pass: a reconnect of a connection that stood tries again after it. Not a stray
+         * cancellation (P9.24), and none of the errors that need the user: a refused login, a host
+         * key rejected or changed, a bad profile, a missing or unreadable secret, an unknown server
+         * password, no opencode, or an API that refuses the login or the action, or is too old.
+         */
+        fun ConnectionError.mayPass(): Boolean = when (this) {
+            is ConnectionError.Unexpected -> cause !is CancellationException
+            ConnectionError.StorageUnavailable,
+            is ConnectionError.ServerStartFailed,
+            is ConnectionError.ServerDetectionFailed,
+            -> true
+            is ConnectionError.Api ->
+                error != ApiError.Unauthorized && error != ApiError.Forbidden && error !is ApiError.VersionTooOld
+            else -> retryable
         }
 
         fun sshError(failure: SshException): ConnectionError = when (failure) {

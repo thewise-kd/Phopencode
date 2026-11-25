@@ -15,6 +15,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -32,6 +33,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import net.schmizz.sshj.DefaultConfig
+import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import org.junit.jupiter.api.Timeout
 
 // A blocked sshj thread ignores coroutine cancellation; this ends such a test instead of the build.
@@ -50,7 +54,9 @@ class SshjConnectorTest {
     private fun server(
         hostKeyPair: java.security.KeyPair = TestKeys.ed25519(),
         authorizedKeys: List<java.security.PublicKey> = emptyList(),
-    ) = TestSshServer(hostKeyPair, authorizedKeys).closeLater()
+        dropDuringLogin: Boolean = false,
+        disconnectAfterRefusal: Boolean = false,
+    ) = TestSshServer(hostKeyPair, authorizedKeys, dropDuringLogin, disconnectAfterRefusal).closeLater()
 
     private fun test(body: suspend () -> Unit) = runBlocking { withTimeout(TEST_TIMEOUT) { body() } }
 
@@ -138,6 +144,104 @@ class SshjConnectorTest {
         val credential = SshCredential.PrivateKey("not a key".toCharArray())
         assertFailsWith<SshException.AuthenticationFailed> { connect(server.target, credential) }
         assertEquals(0, server.credentialsReceived())
+    }
+
+    @Test
+    fun `a connection dropped during a password login fails as a connection failure and leaves nothing open`() = test {
+        val server = server(dropDuringLogin = true)
+        val failure = assertFailsWith<SshException> { connect(server.target, password()) }
+        assertDroppedLogin(failure)
+        assertTrue(server.credentialsReceived() > 0, "Precondition: the drop happened inside the login check")
+        eventually("server sessions closed") { server.openSessions() == 0 }
+        eventually("sshj threads ended") { sshjThreads().isEmpty() }
+    }
+
+    @Test
+    fun `a connection dropped during a key login fails as a connection failure and leaves nothing open`() = test {
+        val key = TestKeys.ed25519()
+        val server = server(authorizedKeys = listOf(key.public), dropDuringLogin = true)
+        val failure = assertFailsWith<SshException> { connect(server.target, privateKey(key)) }
+        assertDroppedLogin(failure)
+        assertTrue(server.credentialsReceived() > 0, "Precondition: the drop happened inside the login check")
+        eventually("server sessions closed") { server.openSessions() == 0 }
+        eventually("sshj threads ended") { sshjThreads().isEmpty() }
+    }
+
+    @Test
+    fun `a password refused just before the server disconnects still fails with AuthenticationFailed`() = test {
+        val server = server(disconnectAfterRefusal = true)
+        // Several times: whether the disconnect has arrived when the failure is mapped must not matter.
+        repeat(REFUSAL_ROUNDS) {
+            assertFailsWith<SshException.AuthenticationFailed> { connect(server.target, password(TestSecrets.WRONG_PASSWORD)) }
+        }
+        eventually("server sessions closed") { server.openSessions() == 0 }
+        eventually("sshj threads ended") { sshjThreads().isEmpty() }
+    }
+
+    @Test
+    fun `a key refused just before the server disconnects still fails with AuthenticationFailed`() = test {
+        val server = server(authorizedKeys = listOf(TestKeys.ed25519().public), disconnectAfterRefusal = true)
+        val key = TestKeys.ed25519()
+        repeat(REFUSAL_ROUNDS) {
+            assertFailsWith<SshException.AuthenticationFailed> { connect(server.target, privateKey(key)) }
+        }
+        eventually("server sessions closed") { server.openSessions() == 0 }
+        eventually("sshj threads ended") { sshjThreads().isEmpty() }
+    }
+
+    // What sshj reports, classified only once its transport is gone, so no race decides it.
+
+    @Test
+    fun `a refused password is a refusal even once the server has disconnected`() = test {
+        val server = server(disconnectAfterRefusal = true)
+        val failure = rawLoginFailure(server) { authPassword(TestSecrets.USER, TestSecrets.WRONG_PASSWORD) }
+        assertTrue(loginRefused(failure), "Classified as a network failure:\n${failure.stackTraceToString()}")
+    }
+
+    @Test
+    fun `a refused key is a refusal even once the server has disconnected`() = test {
+        val server = server(authorizedKeys = listOf(TestKeys.ed25519().public), disconnectAfterRefusal = true)
+        val keyText = TestKeys.openSsh(TestKeys.ed25519())
+        val failure = rawLoginFailure(server) { authPublickey(TestSecrets.USER, loadKeys(keyText, null, null)) }
+        assertTrue(loginRefused(failure), "Classified as a network failure:\n${failure.stackTraceToString()}")
+    }
+
+    @Test
+    fun `a password login the server dropped is no refusal`() = test {
+        val server = server(dropDuringLogin = true)
+        val failure = rawLoginFailure(server) { authPassword(TestSecrets.USER, TestSecrets.PASSWORD) }
+        assertFalse(loginRefused(failure), "Classified as a refusal:\n${failure.stackTraceToString()}")
+    }
+
+    @Test
+    fun `a key login the server dropped is no refusal`() = test {
+        val key = TestKeys.ed25519()
+        val server = server(authorizedKeys = listOf(key.public), dropDuringLogin = true)
+        val keyText = TestKeys.openSsh(key)
+        val failure = rawLoginFailure(server) { authPublickey(TestSecrets.USER, loadKeys(keyText, null, null)) }
+        assertFalse(loginRefused(failure), "Classified as a refusal:\n${failure.stackTraceToString()}")
+    }
+
+    /** Logs in with plain sshj, and returns its failure once the transport has ended. */
+    private suspend fun rawLoginFailure(server: TestSshServer, login: SSHClient.() -> Unit): Throwable =
+        withContext(Dispatchers.IO) {
+            val client = SSHClient(DefaultConfig()).apply { addHostKeyVerifier(PromiscuousVerifier()) }
+            try {
+                client.connect(server.target.host, server.port)
+                // A drop may also surface before the login request, as a plain transport failure.
+                val failure = assertFails { client.login() }
+                eventually("transport ended") { !client.transport.isRunning }
+                failure
+            } finally {
+                runCatching { client.close() }
+            }
+        }
+
+    private fun assertDroppedLogin(failure: SshException) {
+        assertTrue(
+            failure is SshException.ConnectionFailed || failure is SshException.Disconnected,
+            "A login the network cut must be a connection failure, not $failure",
+        )
     }
 
     @Test
@@ -516,6 +620,7 @@ class SshjConnectorTest {
     private companion object {
         val TEST_TIMEOUT = 30.seconds
         val SHORT_TIMEOUT = 200.milliseconds
+        const val REFUSAL_ROUNDS = 5
 
         /**
          * The connect timeout of the verifier timing tests. It only has to cover the real network

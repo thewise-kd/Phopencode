@@ -1,6 +1,10 @@
 package io.github.thewisekd.phopencode.core.remote.connection
 
 import io.github.thewisekd.phopencode.core.api.ApiError
+import io.github.thewisekd.phopencode.core.api.ServerEvent
+import io.github.thewisekd.phopencode.core.remote.detect.DetectFailure
+import io.github.thewisekd.phopencode.core.remote.detect.ServerLookup
+import io.github.thewisekd.phopencode.core.remote.detect.ServerSource
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
 import io.github.thewisekd.phopencode.core.ssh.api.SshConnectOptions
 import io.github.thewisekd.phopencode.core.ssh.api.SshConnector
@@ -8,6 +12,10 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshCredential
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
+import io.github.thewisekd.phopencode.core.storage_api.HostEndpoint
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -17,6 +25,16 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -84,6 +102,12 @@ class ConnectionSignalsTest {
         cause,
         waitingForNetwork = true,
     )
+
+    private companion object {
+        const val MAIN_THREAD = "test-main"
+        val UNFIXABLE = ConnectionError.ServerDetectionFailed(DetectFailure.ToolsUnavailable)
+        val RUNNING = ServerLookup.Running("127.0.0.1", 4096, 100, ServerSource.ProcessScan)
+    }
 
     private val options = ConnectionOptions(
         reconnect = ReconnectPolicy(delays = listOf(1.seconds, 2.seconds, 4.seconds), maxAttempts = 3),
@@ -599,6 +623,377 @@ class ConnectionSignalsTest {
         runCurrent()
         assertEquals(ConnectionState.Closed, fx.manager.state.value)
         assertEquals(4, fx.connector.attempts.size)
+    }
+
+    /** Connected, then dropped with every retry failing on a server step the user cannot fix. */
+    private suspend fun TestScope.exhaustedUnfixable(fx: Fixture) {
+        connected(fx)
+        fx.tools.server = ServerLookup.Failed(DetectFailure.ToolsUnavailable)
+        fx.connector.sessions.single().loseConnection()
+        runCurrent()
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(ConnectionState.Error(UNFIXABLE), fx.manager.state.value)
+        assertEquals(4, fx.connector.attempts.size)
+        fx.tools.server = RUNNING
+    }
+
+    @Test
+    fun `the foreground reconnects after the attempts ran out on a failure the user cannot fix`() = runTest {
+        val fx = Fixture(this)
+        exhaustedUnfixable(fx)
+
+        fx.manager.appForegrounded()
+        runCurrent()
+
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(5, fx.connector.attempts.size)
+        assertEquals(ConnectionState.Ssh(reconnectAttempt = 1), fx.states.takeLast(4).first())
+    }
+
+    @Test
+    fun `repeated foreground signals after a failure the user cannot fix start one reconnect`() = runTest {
+        lateinit var gated: GatedConnector
+        val fx = Fixture(this, options = options, wrapConnector = { GatedConnector(it).also { gated = it } })
+        exhaustedUnfixable(fx)
+        // Each failed attempt reached the server step, so each made a session.
+        val sessions = fx.connector.sessions.size
+        gated.hold()
+
+        repeat(3) {
+            fx.manager.appForegrounded()
+            runCurrent()
+        }
+        assertEquals(ConnectionState.Ssh(reconnectAttempt = 1), fx.manager.state.value)
+
+        gated.release()
+        runCurrent()
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(5, fx.connector.attempts.size)
+        assertEquals(sessions + 1, fx.connector.sessions.size, "one session from the foreground")
+    }
+
+    @Test
+    fun `the foreground after a failure the user cannot fix waits for a network that is gone`() = runTest {
+        val fx = Fixture(this)
+        exhaustedUnfixable(fx)
+        fx.manager.networkAvailable(wifi)
+        fx.manager.networkLost(wifi)
+
+        fx.manager.appForegrounded()
+        runCurrent()
+        assertEquals(waitingForNetwork(1, UNFIXABLE), fx.manager.state.value)
+        assertEquals(4, fx.connector.attempts.size)
+
+        fx.manager.networkAvailable(wifi)
+        runCurrent()
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(5, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `the foreground never retries a login refused during a reconnect`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        fx.connector.failNext(SshException.AuthenticationFailed())
+        fx.connector.sessions.single().loseConnection()
+        runCurrent()
+        advanceTimeBy(1.seconds + 1.milliseconds)
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.AuthenticationFailed), fx.manager.state.value)
+
+        fx.manager.appForegrounded()
+        fx.manager.networkAvailable(wifi)
+        runCurrent()
+        advanceTimeBy(10.minutes)
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.AuthenticationFailed), fx.manager.state.value)
+        assertEquals(2, fx.connector.attempts.size)
+        assertFalse(fx.manager.resume())
+    }
+
+    @Test
+    fun `the foreground never retries a stray cancellation`() = runTest {
+        var stray = false
+        val fx = Fixture(this, wrapConnector = { real -> StrayConnector(real) { stray } })
+        connected(fx)
+        stray = true
+        fx.connector.sessions.single().loseConnection()
+        runCurrent()
+        advanceTimeBy(1.seconds + 1.milliseconds)
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.Unexpected()), fx.manager.state.value)
+        stray = false
+
+        fx.manager.appForegrounded()
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.Unexpected()), fx.manager.state.value)
+        assertEquals(1, fx.connector.attempts.size)
+        assertFalse(fx.manager.resume())
+    }
+
+    @Test
+    fun `the foreground never retries a host key approval made during a reconnect`() = runTest {
+        val fx = Fixture(this)
+        connected(fx)
+        fx.knownHosts.delete(HostEndpoint(HOST, SSH_PORT))
+        fx.connector.sessions.single().loseConnection()
+        runCurrent()
+        advanceTimeBy(1.seconds + 1.milliseconds)
+        runCurrent()
+        val asking = assertIs<ConnectionState.HostApproval>(fx.manager.state.value)
+        fx.knownHosts.unavailable = true
+        assertFalse(fx.manager.approveHostKey(asking))
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.StorageUnavailable), fx.manager.state.value)
+        fx.knownHosts.unavailable = false
+
+        fx.manager.appForegrounded()
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.StorageUnavailable), fx.manager.state.value)
+        assertEquals(2, fx.connector.attempts.size)
+        assertFalse(fx.manager.resume())
+    }
+
+    @Test
+    fun `neither the foreground nor resume revives a run whose event stream never opened`() = runTest {
+        val fx = Fixture(this)
+        // The info call answers every time, so each attempt publishes Connected, but no stream opens.
+        fx.clients.refuseEvents = ApiError.Network
+        fx.seedSecrets()
+        fx.trustServerKey()
+        fx.manager.connect(profile())
+        runCurrent()
+        assertTrue(fx.states.any { it is ConnectionState.Connected }, "the info call answered")
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        val ended = ConnectionState.Error(ConnectionError.Api(ApiError.Network))
+        assertEquals(ended, fx.manager.state.value)
+        assertEquals(4, fx.connector.attempts.size)
+        fx.clients.refuseEvents = null
+
+        assertFalse(fx.manager.resume())
+        fx.manager.appForegrounded()
+        runCurrent()
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(ended, fx.manager.state.value)
+        assertEquals(4, fx.connector.attempts.size)
+    }
+
+    // resume()
+
+    @Test
+    fun `resume reconnects after the attempts ran out, and runs nothing before it returns`() = runTest {
+        val fx = Fixture(this)
+        exhausted(fx)
+        val sessionsClosed = fx.connector.sessions.count { !it.connected.value }
+
+        assertTrue(fx.manager.resume())
+        assertEquals(ConnectionState.Ssh(reconnectAttempt = 1), fx.manager.state.value)
+        assertEquals(4, fx.connector.attempts.size, "no attempt on the caller's thread")
+        assertEquals(sessionsClosed, fx.connector.sessions.count { !it.connected.value })
+
+        runCurrent()
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(5, fx.connector.attempts.size)
+        assertFalse(fx.manager.resume(), "a standing connection is left alone")
+        runCurrent()
+        assertEquals(5, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `resume reconnects after a failure the user cannot fix`() = runTest {
+        val fx = Fixture(this)
+        exhaustedUnfixable(fx)
+
+        assertTrue(fx.manager.resume())
+        runCurrent()
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(5, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `repeated resume calls start one reconnect`() = runTest {
+        lateinit var gated: GatedConnector
+        val fx = Fixture(this, options = options, wrapConnector = { GatedConnector(it).also { gated = it } })
+        exhausted(fx)
+        gated.hold()
+
+        assertTrue(fx.manager.resume())
+        runCurrent()
+        assertFalse(fx.manager.resume())
+        fx.manager.appForegrounded()
+        runCurrent()
+        assertEquals(ConnectionState.Ssh(reconnectAttempt = 1), fx.manager.state.value)
+
+        gated.release()
+        runCurrent()
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(5, fx.connector.attempts.size)
+        assertEquals(2, fx.connector.sessions.size)
+    }
+
+    @Test
+    fun `resume without a network waits for it`() = runTest {
+        val fx = Fixture(this)
+        exhausted(fx)
+        fx.manager.networkAvailable(wifi)
+        fx.manager.networkLost(wifi)
+
+        assertTrue(fx.manager.resume())
+        runCurrent()
+        assertEquals(waitingForNetwork(1, ConnectionError.Unreachable), fx.manager.state.value)
+        assertEquals(4, fx.connector.attempts.size)
+
+        fx.manager.networkAvailable(wifi)
+        runCurrent()
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+    }
+
+    @Test
+    fun `resume starts nothing while idle, connected, reconnecting or after a disconnect`() = runTest {
+        val fx = Fixture(this)
+        assertFalse(fx.manager.resume())
+        assertEquals(ConnectionState.Idle, fx.manager.state.value)
+
+        connected(fx)
+        assertFalse(fx.manager.resume())
+
+        fx.connector.failNext(SshException.ConnectionFailed())
+        fx.connector.sessions.single().loseConnection()
+        runCurrent()
+        val waiting = assertIs<ConnectionState.Reconnecting>(fx.manager.state.value)
+        assertFalse(fx.manager.resume())
+        assertEquals(waiting, fx.manager.state.value)
+
+        fx.manager.disconnect()
+        assertFalse(fx.manager.resume())
+        runCurrent()
+        advanceTimeBy(1.minutes)
+        assertEquals(ConnectionState.Idle, fx.manager.state.value)
+        assertEquals(1, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `resume never retries a first connect, an error that needs the user, a host key decision or a close`() = runTest {
+        val first = Fixture(this)
+        first.seedSecrets()
+        first.trustServerKey()
+        first.tools.server = ServerLookup.Failed(DetectFailure.ToolsUnavailable)
+        first.manager.connect(profile())
+        runCurrent()
+        assertEquals(ConnectionState.Error(UNFIXABLE), first.manager.state.value)
+        first.tools.server = RUNNING
+        assertFalse(first.manager.resume())
+        runCurrent()
+        assertEquals(1, first.connector.attempts.size)
+
+        val user = Fixture(this)
+        connected(user)
+        user.clients.failures += ApiError.Unauthorized
+        user.connector.sessions.single().loseConnection()
+        runCurrent()
+        advanceTimeBy(1.seconds + 1.milliseconds)
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.Api(ApiError.Unauthorized)), user.manager.state.value)
+        assertFalse(user.manager.resume())
+        runCurrent()
+        assertEquals(2, user.connector.attempts.size)
+
+        val decided = Fixture(this)
+        decided.seedSecrets()
+        decided.manager.connect(profile())
+        runCurrent()
+        assertTrue(decided.manager.rejectHostKey(SERVER_KEY))
+        runCurrent()
+        assertFalse(decided.manager.resume())
+        runCurrent()
+        assertEquals(1, decided.connector.attempts.size)
+
+        val closed = Fixture(this)
+        exhausted(closed)
+        closed.manager.close()
+        assertFalse(closed.manager.resume())
+        runCurrent()
+        assertEquals(ConnectionState.Closed, closed.manager.state.value)
+        assertEquals(4, closed.connector.attempts.size)
+    }
+
+    @Test
+    fun `resume on the main thread connects nothing on it`() = runTest(timeout = 10.seconds) {
+        val threads = ConcurrentLinkedQueue<String>()
+        val managerScope = CoroutineScope(Dispatchers.Default + Job())
+        val fx = Fixture(
+            this,
+            options = ConnectionOptions(reconnect = ReconnectPolicy(delays = listOf(1.milliseconds), maxAttempts = 1)),
+            wrapConnector = { real -> ThreadRecordingConnector(real, threads) },
+            managerScope = managerScope,
+        )
+        val mainThread = Executors.newSingleThreadExecutor { task -> Thread(task, MAIN_THREAD).apply { isDaemon = true } }
+        val main = mainThread.asCoroutineDispatcher()
+        val streamOpened = CompletableDeferred<Unit>()
+        // The manager notes the stream open inside the emit, so once it returns the connection stood.
+        fx.clients.events = flow {
+            emit(ServerEvent.Connected())
+            streamOpened.complete(Unit)
+            awaitCancellation()
+        }
+        try {
+            fx.seedSecrets()
+            fx.trustServerKey()
+            fx.manager.connect(profile())
+            awaitState(fx) { it is ConnectionState.Connected }
+            // The connection stands only once the manager has seen its event stream open.
+            withContext(Dispatchers.Default) { withTimeout(5.seconds) { streamOpened.await() } }
+            fx.connector.failNext(SshException.ConnectionFailed())
+            fx.connector.sessions.single().loseConnection()
+            awaitState(fx) { it is ConnectionState.Error }
+
+            assertTrue(withContext(main) { fx.manager.resume() })
+            awaitState(fx) { it is ConnectionState.Connected }
+
+            assertEquals(3, threads.size, "connects: $threads")
+            assertTrue(MAIN_THREAD !in threads, "connected on the main thread: $threads")
+        } finally {
+            managerScope.cancel()
+            main.close()
+        }
+    }
+
+    private suspend fun awaitState(fx: Fixture, predicate: (ConnectionState) -> Boolean) {
+        withContext(Dispatchers.Default) {
+            withTimeout(5.seconds) { fx.manager.state.first(predicate) }
+        }
+    }
+
+    /** Records the thread of each connect. */
+    private class ThreadRecordingConnector(
+        private val real: SshConnector,
+        private val threads: ConcurrentLinkedQueue<String>,
+    ) : SshConnector {
+        override suspend fun connect(
+            target: SshTarget,
+            credential: SshCredential,
+            hostKeyVerifier: HostKeyVerifier,
+            options: SshConnectOptions,
+        ): SshSession {
+            threads += Thread.currentThread().name
+            return real.connect(target, credential, hostKeyVerifier, options)
+        }
+    }
+
+    /** Throws a stray cancellation, one that no stop caused, from each connect while [stray] says so. */
+    private class StrayConnector(private val real: SshConnector, private val stray: () -> Boolean) : SshConnector {
+        override suspend fun connect(
+            target: SshTarget,
+            credential: SshCredential,
+            hostKeyVerifier: HostKeyVerifier,
+            options: SshConnectOptions,
+        ): SshSession {
+            if (stray()) throw CancellationException("stray")
+            return real.connect(target, credential, hostKeyVerifier, options)
+        }
     }
 
     @Test
