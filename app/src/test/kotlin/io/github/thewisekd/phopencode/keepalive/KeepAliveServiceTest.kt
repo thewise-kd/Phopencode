@@ -279,7 +279,8 @@ class KeepAliveServiceTest {
     @Test
     fun `a re-post after the permission was granted shows the current notification again`() {
         val controller = started()
-        val notifications = shadowOf(context.getSystemService(NotificationManager::class.java))
+        // The real manager's cancelAll: Robolectric 4.17 made the shadow's protected.
+        val notifications = context.getSystemService(NotificationManager::class.java)
         notifications.cancelAll()
         connection.state.value = RECONNECTING
         idle()

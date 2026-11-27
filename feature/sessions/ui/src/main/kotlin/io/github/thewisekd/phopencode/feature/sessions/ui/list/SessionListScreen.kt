@@ -643,11 +643,14 @@ private val SessionBadge.badge: Pair<StatusTone, Int>?
         SessionBadge.Idle -> null
     }
 
-/** Loading the first page again cannot fix a lost connection or refused credentials. */
+/**
+ * Loading the first page again cannot fix refused credentials. A lost connection can be retried:
+ * Retry then resumes the connection that last stood (P15.16).
+ */
 private val SessionsFailure.canRetry: Boolean
     get() = when (this) {
-        SessionsFailure.NotConnected, SessionsFailure.Unauthorized -> false
-        SessionsFailure.Unreachable, SessionsFailure.NotFound, SessionsFailure.Conflict,
+        SessionsFailure.Unauthorized -> false
+        SessionsFailure.NotConnected, SessionsFailure.Unreachable, SessionsFailure.NotFound, SessionsFailure.Conflict,
         SessionsFailure.Rejected, SessionsFailure.ServerFailed, SessionsFailure.Unknown,
         -> true
     }

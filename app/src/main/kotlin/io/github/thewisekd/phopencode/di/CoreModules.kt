@@ -91,6 +91,9 @@ val connectionModule: Module = module {
     }
 }
 
-/** The core objects the feature modules build on, the keep-alive of the connection and its reconnect signals. */
+/**
+ * The core objects the feature modules build on, the keep-alive of the connection, its reconnect
+ * signals and its restore after the end of the process.
+ */
 val coreModules: List<Module> =
-    listOf(appScopeModule, storageModule, connectionModule, keepAliveModule, connectionSignalsModule)
+    listOf(appScopeModule, storageModule, connectionModule, keepAliveModule, connectionSignalsModule, restoreModule)

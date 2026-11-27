@@ -20,8 +20,11 @@ import java.math.BigInteger
 import kotlin.test.assertEquals
 import kotlin.time.Duration
 
-/** The failures after which loading the first page again can help. */
-internal val RETRYABLE = SessionsFailure.entries.toSet() - setOf(SessionsFailure.NotConnected, SessionsFailure.Unauthorized)
+/**
+ * The failures after which Retry can help: loading the first page again, or, while not connected,
+ * resuming the connection that last stood.
+ */
+internal val RETRYABLE = SessionsFailure.entries.toSet() - setOf(SessionsFailure.Unauthorized)
 
 /** The texts of the session list in one language. Formats take a session's name. */
 internal data class ExpectedSessionListStrings(

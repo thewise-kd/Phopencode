@@ -54,7 +54,12 @@ import kotlinx.coroutines.yield
  * rows first, so one server's sessions never show under another. Without a connection (`Idle`,
  * `Error`, `Closed`) the list shows [SessionsFailure.NotConnected]; while one is being made, the
  * list waits as it is. [SessionListState.connected] is true only while a connection is served,
- * and [SessionListIntent.OpenPreview] opens the live preview only then.
+ * and [SessionListIntent.OpenPreview] opens the live preview only then. [SessionListIntent.Retry]
+ * while not connected calls [ConnectionManager.resume] (P15.16), which reconnects the profile of the
+ * last connection that stood only after it ended for good in an error that may pass; when it starts
+ * one, the error clears at once and the list shows it loads while it waits for that connection,
+ * never the empty state; then it follows the manager's state again, so a reconnect that fails at
+ * once shows not connected again, with loading off.
  *
  * Loading: a first page lists roots only, newest first, with the search and archive filters; then
  * the running sessions (`activeStatuses`) and the pending forms and permissions are fetched. Those
@@ -207,7 +212,21 @@ class DefaultSessionListPresenter(
             SessionListIntent.Retry -> {
                 val shown = mutableState.value
                 val live = current()
-                if (shown.error == null && shown.loadMoreError != null && live != null) loadMore(live) else reload(Mode.Retry)
+                when {
+                    shown.error == null && shown.loadMoreError != null && live != null -> loadMore(live)
+                    shown.error == SessionsFailure.NotConnected && live == null && connection.resume() -> {
+                        // The connect started: the list loads, as a first load does, and so never shows
+                        // the empty state while it waits for that connection.
+                        mutableState.update {
+                            if (it.error == SessionsFailure.NotConnected) it.copy(error = null, loading = true) else it
+                        }
+                        // The follower decides again from the state the manager is in by then: a
+                        // reconnect that already failed, whose states it may never have seen, shows
+                        // not connected again; one still being made keeps the list waiting.
+                        restarts.update { it + 1 }
+                    }
+                    else -> reload(Mode.Retry)
+                }
             }
             is SessionListIntent.Open -> eventChannel.trySend(SessionListEvent.OpenChat(intent.id))
             is SessionListIntent.Manage -> eventChannel.trySend(SessionListEvent.OpenManage(intent.id))

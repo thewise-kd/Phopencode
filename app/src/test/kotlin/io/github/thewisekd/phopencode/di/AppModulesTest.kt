@@ -3,7 +3,9 @@ package io.github.thewisekd.phopencode.di
 import android.app.Application
 import android.content.Context
 import androidx.lifecycle.SavedStateHandle
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.StateFlow
 import org.junit.Test
 import org.koin.core.annotation.KoinExperimentalAPI
 import org.koin.dsl.module
@@ -33,13 +35,18 @@ class AppModulesTest {
             // What Koin's Android setup and navigation provide at runtime, outside these modules;
             // Diagnostics' flag, which its definition passes in itself, read from the app's flags;
             // and the coroutine scopes, which no definition resolves bare: each is a presenter's
-            // parameter or passed in by hand from a wrapper such as AppScope (see AppScopeTest).
+            // parameter or passed in by hand from a wrapper such as AppScope (see AppScopeTest);
+            // the manager's state, connect and disconnect, which RestoreConnection's definition takes
+            // from the ConnectionManager by hand, and its main-thread context, left to its default.
             extraTypes = listOf(
                 Context::class,
                 Application::class,
                 SavedStateHandle::class,
                 Boolean::class,
                 CoroutineScope::class,
+                StateFlow::class,
+                Function1::class,
+                CoroutineContext::class,
             ),
         )
     }

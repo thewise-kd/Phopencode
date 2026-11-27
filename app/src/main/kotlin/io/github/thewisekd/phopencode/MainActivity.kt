@@ -17,8 +17,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
+import io.github.thewisekd.phopencode.connection.LeaveFailedRestore
+import io.github.thewisekd.phopencode.connection.RestoreConnection
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
@@ -30,8 +34,10 @@ import io.github.thewisekd.phopencode.navigation.OpenGuideOnFirstLaunch
 import io.github.thewisekd.phopencode.navigation.openDeepLink
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 
 /**
@@ -51,11 +57,20 @@ import org.koin.android.ext.android.inject
  *
  * It hosts the one request for the notification permission of the keep-alive (P9.41): once per
  * install, on API 33 and later, when a connection first becomes active while it is visible.
+ *
+ * After Android ended the process (P15.16): it keeps the profile ID of the last connection that
+ * stood in its saved instance state only, and hands it to [RestoreConnection] on each creation, which
+ * reconnects it only when the process was ended; [LeaveFailedRestore] takes the user back to the
+ * server list when that fails.
  */
 class MainActivity : ComponentActivity() {
     private val settings: SettingsRepository by inject()
     private val keepAliveConnection: KeepAliveConnection by inject()
     private val notificationAsks: NotificationAsks by inject()
+    private val restore: RestoreConnection by inject()
+
+    /** The profile ID of the last connection that stood, as [RestoreConnection.keep] decides; saved state only. */
+    private var keptProfile: ServerProfileId? = null
 
     /** The NavHost's controller, once the content is composed; `onNewIntent` hands it deep links. */
     internal var navController: NavHostController? = null
@@ -65,6 +80,14 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) intent?.let(::startsOwnTask)
+        keptProfile = savedInstanceState?.getString(RestoreConnection.SAVED_PROFILE_KEY)?.let(::ServerProfileId)
+        restore.activityCreated(keptProfile)
+        // Main.immediate: the current state is taken before onCreate returns.
+        lifecycleScope.launch {
+            combine(restore.connection, restore.phase, ::Pair).collect { (state, phase) ->
+                keptProfile = RestoreConnection.keep(state, phase, keptProfile)
+            }
+        }
         setContent {
             val navController = rememberNavController().also { this.navController = it }
             val darkTheme = rememberDarkTheme(settings)
@@ -82,8 +105,15 @@ class MainActivity : ComponentActivity() {
                     navController = navController,
                 )
                 OpenGuideOnFirstLaunch(navController, settings)
+                LeaveFailedRestore(restore, navController)
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        keptProfile = RestoreConnection.keep(restore.connection.value, restore.phase.value, keptProfile)
+        keptProfile?.let { outState.putString(RestoreConnection.SAVED_PROFILE_KEY, it.value) }
     }
 
     /**

@@ -96,7 +96,7 @@ private const val PROVIDER_TEXT_MAX_LINES = 2
  * [StatusState.blocksChat] holds, the chat gives the status its whole place through [modifier], and
  * it fills it in the style of core/ui's `EmptyState`, an icon in a soft circle above the text: a
  * still loading message, or a message with Close, and Reconnect when remaking the standing
- * connection can help.
+ * connection, or with none standing resuming the last one, can help.
  *
  * Nothing animates: running work is a still label rather than core/ui's `Loading`, whose spinner
  * never stops, and the app's ActivityScenario tests would never come to rest.
@@ -130,13 +130,13 @@ fun StatusBanner(
                 style = MaterialTheme.typography.bodyLarge,
             )
         }
-        // The connection has ended, and Reconnect remakes only a standing one: the way back is the
-        // server list.
+        // The connection has ended: Reconnect resumes the one that last stood, when it may come back
+        // (P15.16); otherwise the way back is the server list.
         ChatStatus.NotConnected -> BlockingMessage(
             title = stringResource(R.string.chat_status_not_connected_title),
             icon = PhopencodeIcons.Server,
             message = stringResource(R.string.chat_status_not_connected_message),
-            canReconnect = false,
+            canReconnect = true,
             onIntent = onIntent,
             modifier = modifier,
         )

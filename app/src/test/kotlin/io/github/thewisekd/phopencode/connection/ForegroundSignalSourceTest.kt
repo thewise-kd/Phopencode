@@ -95,7 +95,7 @@ class ForegroundSignalSourceTest {
         source.onActivityStopped(firstAgain)
         source.onActivityStopped(secondAgain)
         source.onActivityStarted(changingActivity())
-        assertEquals(List(2) { "foreground" to null }, signals.calls)
+        assertEquals<List<Pair<String, Any?>>>(List(2) { "foreground" to null }, signals.calls)
     }
 
     @Test

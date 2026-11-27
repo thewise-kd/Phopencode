@@ -42,13 +42,19 @@ import kotlinx.coroutines.yield
  * session's own status goes idle, failed or unknown, whatever the sync phase or the connection) or
  * the session is lost.
  *
- * [StatusIntent.Reconnect] calls [ConnectionManager.reconnect], which drops and remakes only the
- * app's own connection; it never stops, restarts or kills anything on the server. It does so only
- * while a connection stands that [ChatSession.call] accepts, that is one to the server [session] is
- * bound to, and from inside that call. In any other state it does nothing: a connection that is
- * being made or waiting to reconnect names no server, and neither its states nor
- * [ChatAvailability.Reconnecting] (set for any connect once a server is bound) prove it is the bound
- * server's, so Reconnect cannot shorten a wait it cannot prove is the bound server's.
+ * [StatusIntent.Reconnect] touches only the app's own connection; it never stops, restarts or kills
+ * anything on the server.
+ *
+ * - While a connection stands, it calls [ConnectionManager.reconnect], which drops and remakes it,
+ *   only when [ChatSession.call] accepts that connection, that is one to the server [session] is
+ *   bound to, and from inside that call. A connection to another server is left alone.
+ * - While none stands, it calls [ConnectionManager.resume] once (P15.16). That reconnects only the
+ *   profile of the last connection that stood, and only after that connection ended for good in an
+ *   error that may pass: never while one is being made or waits to reconnect, after a disconnect, or
+ *   after an error that needs the user. A connection being made names no server, so Reconnect never
+ *   shortens a wait it cannot prove is the bound server's. When the last connection that stood was
+ *   another server's, the chat follows to [ChatAvailability.OtherServer]: it never reaches another
+ *   server through Reconnect on its own.
  *
  * Nothing runs in the constructor: work starts in [scope] after a `yield()`. Nothing here logs.
  *
@@ -87,7 +93,11 @@ class DefaultStatusPresenter(
     }
 
     private suspend fun reconnect() {
-        if (connection.state.value !is ConnectionState.Connected) return
+        if (connection.state.value !is ConnectionState.Connected) {
+            // Does nothing unless the connection that last stood ended for good; see the class comment.
+            connection.resume()
+            return
+        }
         try {
             // Runs only while connected to the bound server, and reconnects the very connection the
             // call checked, never one that replaced it meanwhile.

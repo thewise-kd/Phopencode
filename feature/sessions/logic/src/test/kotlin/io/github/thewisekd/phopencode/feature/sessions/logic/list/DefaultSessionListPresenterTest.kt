@@ -184,6 +184,72 @@ class DefaultSessionListPresenterTest {
         assertEquals(listOf("a"), presenter.ids)
     }
 
+    /** Connected and listed, then the connection drops and every reconnect fails until they run out. */
+    private suspend fun TestScope.endedAfterStanding(): Pair<Env, DefaultSessionListPresenter> {
+        val env = env()
+        env.seed(session("a"))
+        val presenter = env.presenter()
+        runCurrent()
+        assertEquals(listOf("a"), presenter.ids)
+
+        env.connection.dropForGood()
+        runCurrent()
+        advanceTimeBy(60.seconds)
+        runCurrent()
+        assertIs<ConnectionState.Error>(env.connection.manager.state.value)
+        assertEquals(SessionsFailure.NotConnected, presenter.state.value.error)
+        // The manager closed the old client; the next connection takes a new one.
+        val next = FakeOpencodeClient()
+        next.sessions.seed(session("b"))
+        env.connection.server = next
+        return env to presenter
+    }
+
+    @Test
+    fun `retry while not connected resumes the connection that stood, and the error clears as it starts`() = runTest {
+        val (env, presenter) = endedAfterStanding()
+
+        presenter.onIntent(SessionListIntent.Retry)
+
+        assertIs<ConnectionState.Ssh>(env.connection.manager.state.value, "the reconnect started")
+        assertNull(presenter.state.value.error, "cleared once the connect started")
+
+        runCurrent()
+        val now = assertIs<ConnectionState.Connected>(env.connection.manager.state.value)
+        assertEquals(PROFILE.id, now.server.profileId)
+        assertNull(presenter.state.value.error)
+        assertEquals(listOf("b"), presenter.ids)
+    }
+
+    @Test
+    fun `retry while not connected starts one reconnect however often it is sent`() = runTest {
+        val (env, presenter) = endedAfterStanding()
+        val attempts = env.connection.sshAttempts
+
+        presenter.onIntent(SessionListIntent.Retry)
+        presenter.onIntent(SessionListIntent.Retry)
+        runCurrent()
+
+        assertIs<ConnectionState.Connected>(env.connection.manager.state.value)
+        assertEquals(attempts + 1, env.connection.sshAttempts)
+        assertEquals(listOf("b"), presenter.ids)
+    }
+
+    @Test
+    fun `retry with no connection that stood connects nothing and keeps not connected`() = runTest {
+        val env = env(connect = false)
+        val presenter = env.presenter()
+        runCurrent()
+        assertEquals(SessionsFailure.NotConnected, presenter.state.value.error)
+
+        send(presenter, SessionListIntent.Retry)
+        advanceTimeBy(60.seconds)
+        runCurrent()
+
+        assertEquals(ConnectionState.Idle, env.connection.manager.state.value)
+        assertEquals(SessionsFailure.NotConnected, presenter.state.value.error)
+    }
+
     @Test
     fun `a failed first page shows its error and retry loads it`() = runTest {
         val env = env()

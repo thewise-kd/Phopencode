@@ -16,6 +16,7 @@ import io.github.thewisekd.phopencode.core.remote.detect.ServerSource
 import io.github.thewisekd.phopencode.core.remote.start.ServerStartOptions
 import io.github.thewisekd.phopencode.core.remote.start.StartedServer
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
+import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
 import io.github.thewisekd.phopencode.core.storage_api.HostEndpoint
@@ -107,7 +108,7 @@ internal class ListStreamBreaker {
  * A [ConnectionManager] on fakes. Each connection takes [server] as its client: replace it before a
  * reconnect, since the manager closes the old one.
  */
-internal class SessionsConnection(scope: CoroutineScope) {
+internal class SessionsConnection(scope: CoroutineScope, private val maxAttempts: Int = 3) {
     private val secrets = FakeSecretStore()
     private val knownHosts = FakeKnownHostsStore()
     private val connector = FakeSshConnector(SERVER_KEY)
@@ -129,7 +130,7 @@ internal class SessionsConnection(scope: CoroutineScope) {
             }
         },
         scope = scope,
-        options = ConnectionOptions(reconnect = ReconnectPolicy(delays = listOf(1.seconds), maxAttempts = 3)),
+        options = ConnectionOptions(reconnect = ReconnectPolicy(delays = listOf(1.seconds), maxAttempts = maxAttempts)),
     )
 
     init {
@@ -142,5 +143,23 @@ internal class SessionsConnection(scope: CoroutineScope) {
         SecretValue.ofText(OPENCODE_PASSWORD).use { secrets.put(OPENCODE_REF, it) }
         knownHosts.approve(HostEndpoint(HOST, PORT), HostKeyFingerprint(SERVER_KEY.fingerprintSha256))
         manager.connect(profile)
+    }
+
+    /** How many SSH connects were tried. */
+    val sshAttempts: Int
+        get() = connector.attempts.size
+
+    /**
+     * Drops the standing connection with every reconnect attempt failing, so that the manager ends
+     * in an error once they run out; the caller runs the scheduler past the waits.
+     */
+    fun dropForGood() {
+        repeat(maxAttempts) { failNextConnect() }
+        connector.sessions.last().loseConnection()
+    }
+
+    /** The next SSH connect fails as an unreachable server does. */
+    fun failNextConnect() {
+        connector.failNext(SshException.ConnectionFailed())
     }
 }

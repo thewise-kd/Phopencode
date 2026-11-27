@@ -118,13 +118,13 @@ abstract class StatusLanguageContract {
     }
 
     @Test
-    fun `no connection says so, says to go back to the server list, and offers to close`() {
+    fun `no connection says so, and offers to reconnect and to close`() {
         show(ChatStatus.NotConnected)
 
         shows(strings.notConnectedTitle)
         shows(strings.notConnectedMessage)
+        shows(strings.reconnect)
         shows(strings.close)
-        lacks(strings.reconnect, substring = false)
     }
 
     @Test

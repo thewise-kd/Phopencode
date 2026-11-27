@@ -246,12 +246,13 @@ class StatusBehaviorTest {
     }
 
     @Test
-    fun `no connection offers only Close, as Reconnect needs a standing connection`() {
+    fun `no connection offers Reconnect and Close, each large enough to touch`() {
         val harness = compose.setStatus(StatusState(ChatStatus.NotConnected))
 
-        assertParts(STATUS_BLOCKING_TAG, STATUS_CLOSE_TAG)
+        assertParts(STATUS_BLOCKING_TAG, STATUS_RECONNECT_TAG, STATUS_CLOSE_TAG)
+        part(STATUS_RECONNECT_TAG).assertTouchSizeIsAtLeast(48.dp).performClick()
         part(STATUS_CLOSE_TAG).assertTouchSizeIsAtLeast(48.dp).performClick()
-        assertEquals(listOf<StatusIntent>(StatusIntent.Close), harness.intents)
+        assertEquals(listOf(StatusIntent.Reconnect, StatusIntent.Close), harness.intents)
     }
 
     @Test

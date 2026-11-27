@@ -501,13 +501,22 @@ class SessionListScreenBehaviorTest {
     }
 
     @Test
-    fun `retrying cannot fix a lost connection or refused credentials`() {
-        listOf(SessionsFailure.NotConnected, SessionsFailure.Unauthorized).forEach { failure ->
-            assertTrue(failure !in RETRYABLE, "$failure is not retryable")
-        }
-        show(listed.copy(error = SessionsFailure.NotConnected))
+    fun `retrying cannot fix refused credentials`() {
+        assertTrue(SessionsFailure.Unauthorized !in RETRYABLE, "Unauthorized is not retryable")
+        show(listed.copy(error = SessionsFailure.Unauthorized))
 
         compose.onNodeWithText(strings.retry).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a lost connection can be retried, which resumes it`() {
+        assertTrue(SessionsFailure.NotConnected in RETRYABLE, "NotConnected is retryable")
+        show(listed.copy(error = SessionsFailure.NotConnected))
+
+        compose.onNodeWithText(strings.errors.getValue(SessionsFailure.NotConnected)).assertIsDisplayed()
+        compose.onNodeWithText(strings.retry).assertTouchSizeIsAtLeast().performClick()
+
+        compose.runOnIdle { assertEquals(listOf<SessionListIntent>(SessionListIntent.Retry), sentByUser()) }
     }
 
     @Test

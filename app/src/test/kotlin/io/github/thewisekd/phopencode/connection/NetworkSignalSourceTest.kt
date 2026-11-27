@@ -48,6 +48,6 @@ class NetworkSignalSourceTest {
         source.callback.onLost(wifi)
         source.callback.onAvailable(mobile)
 
-        assertEquals(listOf("available" to wifi, "lost" to wifi, "available" to mobile), signals.calls)
+        assertEquals<List<Pair<String, Any?>>>(listOf("available" to wifi, "lost" to wifi, "available" to mobile), signals.calls)
     }
 }
