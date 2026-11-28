@@ -113,9 +113,9 @@ class SplashScreenTest {
 
     private companion object {
         /** core:ui's light background, Neutral98. */
-        const val LIGHT_BACKGROUND = 0xFFF4FAF9.toInt()
+        const val LIGHT_BACKGROUND = 0xFFFFF7FB.toInt()
 
         /** core:ui's dark background, Ink6. */
-        const val DARK_BACKGROUND = 0xFF0B1517.toInt()
+        const val DARK_BACKGROUND = 0xFF1A0D17.toInt()
     }
 }

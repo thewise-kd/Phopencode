@@ -25,8 +25,7 @@ data class PhopencodeStatusColors(
     val info: StatusColor,
 )
 
-// Tuned to the teal and coral scheme: green leans cool and amber leans golden, so
-// neither reads as the brand teal or the coral accent, and every container is soft.
+// Keep these hues distinct from the pink and violet accents so statuses retain their meaning.
 internal val LightStatusColors = PhopencodeStatusColors(
     success = StatusColor(
         color = Color(0xFF1B6B3A),

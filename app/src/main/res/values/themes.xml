@@ -2,7 +2,7 @@
 <resources>
     <!-- The window's background: core:ui's light background (Neutral98), so no other color shows
          before Compose draws. values-night/themes.xml holds the dark one. -->
-    <color name="window_background">#FFF4FAF9</color>
+    <color name="window_background">#FFFFF7FB</color>
 
     <!-- What every level shares: the window behind Compose, which draws its own theme from core:ui. -->
     <style name="Base.Theme.Phopencode" parent="android:Theme.Material.Light.NoActionBar">

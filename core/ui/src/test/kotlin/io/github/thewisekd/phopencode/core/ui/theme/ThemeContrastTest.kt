@@ -205,10 +205,10 @@ class ThemeContrastTest {
     }
 
     @Test
-    fun `neutrals carry a soft teal tint and the dark background is deep ink, not black`() {
+    fun `backgrounds have a pink tint and the dark background is not black`() {
         schemes.forEach { scheme ->
             with(scheme.colors.background) {
-                assertTrue(green > red && blue > red, "${scheme.name}: background $this is not teal-tinted")
+                assertTrue(red > blue && blue > green, "${scheme.name}: background $this is not pink-tinted")
             }
         }
         assertTrue(DarkColorScheme.background != Color.Black)
@@ -216,11 +216,13 @@ class ThemeContrastTest {
     }
 
     @Test
-    fun `the accent is warm, next to a teal brand`() {
+    fun `the brand is neon pink with a deeper pink for light surfaces`() {
+        assertEquals(Color(0xFFFF60BD), DarkColorScheme.primary)
+        assertTrue(relativeLuminance(LightColorScheme.primary) < relativeLuminance(DarkColorScheme.primary))
         schemes.forEach { scheme ->
             with(scheme.colors) {
-                assertTrue(tertiary.red > tertiary.blue, "${scheme.name}: tertiary $tertiary is not warm")
-                assertTrue(primary.green > primary.red && primary.blue > primary.red, "${scheme.name}: primary is not teal")
+                assertTrue(primary.red > primary.blue && primary.blue > primary.green, "${scheme.name}: primary is not pink")
+                assertTrue(tertiary.blue > tertiary.red && tertiary.red > tertiary.green, "${scheme.name}: tertiary is not violet")
             }
         }
     }
