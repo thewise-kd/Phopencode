@@ -9,7 +9,34 @@ its release page, where the signed APK and its SHA-256 hash are published.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+> [!IMPORTANT]
+> **The signing key changed: v0.2.0 cannot be installed over v0.1.0.** The key that signed v0.1.0
+> was lost, so v0.2.0 is signed with a new one. If v0.1.0 is installed, uninstall it first, then
+> install v0.2.0. Uninstalling deletes the app's data: your saved servers, SSH keys and settings
+> are gone and have to be entered again (generate or import the keys again, and add a new public
+> key to the server if you generated one). The v0.1.0 APK was withdrawn.
+
 ### Added
+
+#### Connection that stays alive
+
+- The connection stays open while the app is in the background, held by a foreground service
+  with a silent "Connection" notification that shows "Connected to the server", "Connecting…" or
+  "Reconnecting…", never an address or a user name. Tapping it opens the app; its "Disconnect"
+  action closes the connection.
+- On Android 13 and newer the app asks once for the notification permission this needs; saying
+  no changes nothing else.
+- Reconnects at once when the network or the app comes back, instead of waiting for the next
+  retry, and waits for the network instead of using up its retries while there is none.
+
+#### Copying from the chat
+
+- A Copy button under an assistant's finished answer copies the whole answer as its Markdown
+  text.
+- A long press on an answer selects text, so any part of it can be copied.
+- A prompt's actions have a Copy button that copies the prompt's text as it was typed.
 
 #### Live preview
 
@@ -28,7 +55,7 @@ its release page, where the signed APK and its SHA-256 hash are published.
 - A mobile and desktop viewport toggle; desktop sends a desktop user agent, lays the page out
   wide and allows zoom.
 - The page runs in an isolated WebView: no file access, no camera, microphone or location, no
-  downloads, and its cookies, storage, cache and history are deleted when the preview closes. It
+  downloads, no WebRTC, and its cookies, storage, cache and history are deleted when the preview closes. It
   can load nothing off its own origin, and another address opens outside the app only after you
   confirm it.
 - While the preview screen is open, a temporary bridge listens on the phone's `127.0.0.1`, on a
@@ -49,6 +76,27 @@ its release page, where the signed APK and its SHA-256 hash are published.
   a server, sessions and chat, files and Git, notifications and the live preview. Skip or Start
   ends it for good; Settings, then "Usage guide", opens it again at any time.
 - "Delete all data" in Settings shows the usage guide and the live preview notice again.
+
+### Fixed
+
+- A connection that drops while the app logs in is no longer reported as a wrong password, and a
+  passing failure during a reconnect no longer ends it for good: the app keeps retrying.
+- Coming back to the app checks a connection that still shows as connected at once, so a
+  connection that died while the phone slept is noticed and restored right away, not after up
+  to two minutes.
+- Coming back to the app also reconnects a connection that had stood but whose retries ran out.
+- The chat's Reconnect button and the session list's Retry button now connect again when the
+  connection is gone; before, they could do nothing and leave the screen waiting.
+- When Android ended the app in the background, opening it again reconnects to the same server,
+  or goes back to the server list when that is not possible, instead of a screen that waits
+  forever.
+- After you accept a changed host key, the connection screen follows the reconnect that starts.
+- A long error banner in the chat no longer covers the conversation: it takes at most a fifth of
+  the screen, and its text scrolls inside it.
+- Compact is no longer sent twice while the server has not yet reported the compaction.
+- After the connection changes, the catalog no longer keeps showing the previous server's
+  skills, commands, agents and models when a reload fails.
+- Two connections to the same server at the same moment no longer start two opencode servers.
 
 ## [0.1.0] - 2026-11-11
 
@@ -166,5 +214,6 @@ The first public release: work with opencode running on your own server from an 
 - After `opencode serve` restarts on the server, the notification service has to be reinstalled
   from the app.
 
-[Unreleased]: https://github.com/thewise-kd/Phopencode/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/thewise-kd/Phopencode/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/thewise-kd/Phopencode/releases/tag/v0.2.0
 [0.1.0]: https://github.com/thewise-kd/Phopencode/releases/tag/v0.1.0

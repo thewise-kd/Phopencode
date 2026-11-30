@@ -11,8 +11,8 @@ android {
     defaultConfig {
         // P12.9: the release workflow refuses a tag that is not "v" + versionName; raise versionCode
         // with every release and add the version to CHANGELOG.md (docs/dev-setup/release.md, section 4).
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
     buildTypes {
         release {
