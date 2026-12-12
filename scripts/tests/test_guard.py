@@ -20,6 +20,7 @@ class GuardCase(GitRepoCase):
         self.git("config", "user.name", "Test")
         self.track("README.md", "readme\n")
         self.git("commit", "--quiet", "-m", "init")
+        self.git("branch", "-M", "master")
         self.outside = self.base / "outside"
         self.outside.mkdir()
 
@@ -286,6 +287,117 @@ class AllowedTodayTest(GuardCase):
             universal_newlines=True,
         )
         self.assertEqual(result.returncode, 2)
+
+
+class PushPolicyTest(GuardCase):
+    """Non-force pushes of feature/PR branches pass; master/main, tags, deletes and force stay blocked."""
+
+    def switch_to_feature(self, name="task/p16.1"):
+        self.git("checkout", "-q", "-b", name)
+
+    def test_feature_branch_pushes_are_allowed(self):
+        self.switch_to_feature("task/p16.1")
+        for command in (
+            "git push",
+            "git push origin",
+            "git push -u origin task/p16.1",
+            "git push --set-upstream origin task/p16.1",
+            "git push origin HEAD",
+            "git push -u origin HEAD:refs/heads/task/p16.1",
+            "git push -o ci.skip origin task/p16.1",
+            "git push -- origin task/p16.1",
+            f"git -C {self.root} push -u origin task/p16.1",
+        ):
+            self.assert_allowed(command)
+        # Explicit non-protected refspec from master is allowed.
+        self.git("checkout", "-q", "master")
+        self.assert_allowed("git push -u origin task/p16.1")
+
+    def test_protected_branches_are_blocked(self):
+        for protected in ("master", "main"):
+            self.git("checkout", "-q", "-B", protected)
+            for command in (
+                "git push",
+                "git push origin",
+                "git push origin HEAD",
+                f"git push origin {protected}",
+                f"git push origin refs/heads/{protected}",
+            ):
+                self.assert_blocked(command, fragment="push")
+        self.switch_to_feature("phase/p16")
+        for command in (
+            "git push origin master",
+            "git push origin main",
+            "git push origin HEAD:master",
+            "git push origin HEAD:main",
+            "git push origin HEAD:refs/heads/master",
+            "git push origin phase/p16:refs/heads/main",
+        ):
+            self.assert_blocked(command, fragment="push")
+
+    def test_feature_branch_tracking_protected_upstream_is_blocked(self):
+        self.switch_to_feature("task/p16.1")
+        self.git("config", "branch.task/p16.1.remote", "origin")
+        self.git("config", "branch.task/p16.1.merge", "refs/heads/master")
+        self.assert_blocked("git push", fragment="master")
+        self.assert_blocked("git push origin", fragment="master")
+        # Explicit target to feature branch still works.
+        self.assert_allowed("git push -u origin task/p16.1")
+
+    def test_detached_head_and_non_repo_are_blocked(self):
+        self.git("checkout", "-q", "--detach", "HEAD")
+        self.assert_blocked("git push", fragment="push")
+        self.assert_blocked("git push origin HEAD", fragment="push")
+        self.assert_blocked("git push", cwd=self.outside, fragment="push")
+
+    def test_dangerous_push_flags_refspecs_and_plumbing_are_blocked(self):
+        self.switch_to_feature("task/p16.1")
+        self.git("tag", "v0.2.0")
+        for command in (
+            "git push --force origin task/p16.1",
+            "git push -f origin task/p16.1",
+            "git push -fu origin task/p16.1",
+            "git push --force-with-lease origin task/p16.1",
+            "git push --force-if-includes origin task/p16.1",
+            "git push origin +task/p16.1",
+            "git push --delete origin task/p16.1",
+            "git push -d origin task/p16.1",
+            "git push -du origin task/p16.1",
+            "git push origin :task/p16.1",
+            "git push origin :",
+            "git push --all origin",
+            "git push --mirror origin",
+            "git push --tags origin",
+            "git push --follow-tags origin task/p16.1",
+            "git push --prune origin task/p16.1",
+            "git push --no-verify origin task/p16.1",
+            "git push --repo=origin task/p16.1",
+            "git push --receive-pack=evil origin task/p16.1",
+            "git push --exec=evil origin task/p16.1",
+            "git push origin tag v0.2.0",
+            "git push origin refs/tags/v0.2.0",
+            "git push origin v0.2.0",
+            "git push origin 'refs/heads/*'",
+            "git push origin refs/meta/config",
+            "git push origin $BRANCH",
+            "git -C $DIR push origin task/p16.1",
+            "git send-pack origin task/p16.1",
+            "git http-push origin task/p16.1",
+            "git -c alias.p=push p origin task/p16.1",
+            "git -c push.default=matching push",
+            "git -c remote.origin.push=HEAD:master push",
+            f"GIT_DIR={self.root / '.git'} git push origin task/p16.1",
+        ):
+            self.assert_blocked(command)
+
+    def test_matching_push_default_and_remote_push_config_are_blocked(self):
+        self.switch_to_feature("task/p16.1")
+        self.git("config", "push.default", "matching")
+        self.assert_blocked("git push", fragment="matching")
+        self.git("config", "--unset", "push.default")
+        self.git("config", "remote.origin.push", "HEAD:refs/heads/master")
+        self.assert_blocked("git push", fragment="master")
+        self.assert_blocked("git push origin", fragment="master")
 
 
 if __name__ == "__main__":

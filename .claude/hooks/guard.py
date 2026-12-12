@@ -2,7 +2,8 @@
 """PreToolUse guard for Bash, Monitor, Write and Edit.
 
 Blocks, by exiting 2 with the reason on stderr:
-- pushing to a remote with git,
+- pushing directly to protected branches (`master`, `main`), force-pushing,
+  deleting remote refs, pushing tags, or using low-level push commands,
 - writing a secret file with Write or Edit,
 - staging a secret file with git add,
 - committing a secret file or a private key.
@@ -29,7 +30,15 @@ GIT_VALUE_OPTIONS = {
     "-c", "--attr-source", "--config-env", "--exec-path", "--git-dir",
     "--namespace", "--work-tree",
 }
-PUSH_COMMANDS = {"push", "send-pack", "http-push"}
+LOW_LEVEL_PUSH_COMMANDS = {"send-pack", "http-push"}
+PROTECTED_BRANCHES = {"master", "main"}
+PUSH_BLOCKED_OPTIONS = {
+    "-f", "--force", "--force-with-lease", "--force-if-includes",
+    "-d", "--delete", "--all", "--mirror", "--tags", "--follow-tags",
+    "--prune", "--no-verify", "--repo", "--receive-pack", "--exec",
+}
+PUSH_VALUE_OPTIONS = {"-o", "--push-option"}
+PUSH_CONFIG_OVERRIDE = re.compile(r"(?i)(push|remote)\.")
 # Markers around commands that run in a child shell: `( ... )`, `$( ... )`,
 # backticks and `sh -c`. A `cd` inside one ends with it.
 ENTER = ("enter",)
@@ -447,6 +456,139 @@ def location_change(items):
     return None
 
 
+def current_branch(directory):
+    """Returns the current local branch name, or None if detached or outside a repo."""
+    branch = run_git(directory, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if branch is None:
+        return None
+    name = os.fsdecode(branch).strip()
+    return name or None
+
+
+def upstream_branch(directory, branch):
+    """Returns the configured upstream branch name (without refs/heads/), or None."""
+    merge = run_git(directory, "config", "--get", f"branch.{branch}.merge")
+    if merge is None:
+        return None
+    ref = os.fsdecode(merge).strip()
+    return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+
+
+def is_local_tag(directory, name):
+    return run_git(directory, "show-ref", "--verify", "--quiet", f"refs/tags/{name}") is not None
+
+
+def has_push_config_override(words):
+    """Detects `-c push.*` or `-c remote.*` options before the git subcommand."""
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        if words[index] == "-c":
+            value = (words[index + 1 : index + 2] or [""])[0]
+            if PUSH_CONFIG_OVERRIDE.match(value):
+                return value
+            index += 2
+        elif words[index].startswith("-c") and len(words[index]) > 2:
+            value = words[index][2:]
+            if PUSH_CONFIG_OVERRIDE.match(value):
+                return value
+            index += 1
+        elif words[index] in GIT_VALUE_OPTIONS:
+            index += 2
+        else:
+            index += 1
+    return None
+
+
+def check_push_refspec(directory, refspec, cur_branch):
+    if refspec == "tag":
+        deny("pushing tags with git push is not allowed.")
+    if refspec.startswith("+"):
+        deny("force-push refspecs (`+...`) are not allowed.")
+    if refspec.startswith(":"):
+        deny("deleting remote refs with git push is not allowed.")
+    if "*" in refspec:
+        deny("wildcard git push refspecs are not allowed.")
+    if ":" in refspec:
+        src, dst = refspec.split(":", 1)
+        if not dst:
+            deny("deleting or pushing to an empty refspec is not allowed.")
+    else:
+        src = refspec
+        dst = refspec
+    if src and not src.startswith("refs/heads/") and is_local_tag(directory, src):
+        deny(f"pushing tag `{src}` with git push is not allowed.")
+    if dst == "HEAD":
+        if not cur_branch:
+            deny("cannot verify git push target: HEAD is not on a branch.")
+        dst = cur_branch
+    if dst.startswith("refs/tags/"):
+        deny("pushing tags with git push is not allowed.")
+    if dst.startswith("refs/") and not dst.startswith("refs/heads/"):
+        deny(f"git push to `{dst}` is not allowed; push a feature or PR branch instead.")
+    branch_name = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
+    if branch_name in PROTECTED_BRANCHES:
+        deny(f"git push to `{branch_name}` is blocked. Push a feature or PR branch instead.")
+
+
+def check_push(directory, words, arguments):
+    """Allows non-force pushes to non-protected feature/PR branches; blocks master/main, tags, deletes and force."""
+    if "$" in directory:
+        deny(f"cannot verify git push target: {directory} is computed at runtime. Spell it out.")
+    override = has_push_config_override(words)
+    if override:
+        deny(f"git push with `-c {override}` is not allowed.")
+    positional = []
+    index = 0
+    end_of_options = False
+    while index < len(arguments):
+        arg = arguments[index]
+        if "$" in arg:
+            deny("git push uses a computed argument, so its target cannot be verified. Spell it out.")
+        if not end_of_options and arg == "--":
+            end_of_options = True
+            index += 1
+            continue
+        if not end_of_options and arg.startswith("-") and arg != "-":
+            option, eq, _ = arg.partition("=")
+            if option in PUSH_BLOCKED_OPTIONS or option.startswith("--force"):
+                deny(f"git push with `{option}` is not allowed.")
+            if not arg.startswith("--") and len(arg) > 2 and any(flag in ("f", "d") for flag in arg[1:]):
+                deny(f"git push with `{arg}` is not allowed.")
+            if option in PUSH_VALUE_OPTIONS and not eq:
+                if index + 1 < len(arguments) and "$" in arguments[index + 1]:
+                    deny("git push uses a computed argument, so its target cannot be verified. Spell it out.")
+                index += 2
+            else:
+                index += 1
+            continue
+        positional.append(arg)
+        index += 1
+
+    cur = current_branch(directory)
+    if len(positional) <= 1:
+        if not cur:
+            deny("cannot verify git push target branch; switch to a feature or PR branch first.")
+        if cur in PROTECTED_BRANCHES:
+            deny(f"git push from `{cur}` is blocked. Push a feature or PR branch instead.")
+        upstream = upstream_branch(directory, cur)
+        if upstream in PROTECTED_BRANCHES:
+            deny(f"git push whose upstream is `{upstream}` is blocked. Push a feature or PR branch instead.")
+        push_default = run_git(directory, "config", "--get", "push.default")
+        if push_default is not None and os.fsdecode(push_default).strip() == "matching":
+            deny("bare git push with `push.default=matching` is blocked; specify the feature branch explicitly.")
+        remote_raw = run_git(directory, "config", "--get", f"branch.{cur}.remote")
+        remote_name = positional[0] if positional else (os.fsdecode(remote_raw).strip() if remote_raw else "origin")
+        configured_push = run_git(directory, "config", "--get-all", f"remote.{remote_name}.push")
+        if configured_push:
+            for line in os.fsdecode(configured_push).splitlines():
+                if line.strip():
+                    check_push_refspec(directory, line.strip(), cur)
+        return
+
+    for refspec in positional[1:]:
+        check_push_refspec(directory, refspec, cur)
+
+
 def check_git(words, directory, pending_paths):
     directories, _, subcommand, arguments = split_git(words)
     for path in directories:
@@ -455,12 +597,14 @@ def check_git(words, directory, pending_paths):
         return
     if subcommand.startswith("$"):
         deny("the git subcommand is computed at runtime, so it cannot be verified. Spell it out.")
-    if subcommand in PUSH_COMMANDS:
-        deny("git push is never run from Claude. The user pushes from their own terminal.")
+    if subcommand in LOW_LEVEL_PUSH_COMMANDS:
+        deny(f"git {subcommand} is blocked. Push a feature or PR branch with `git push` instead.")
     command_text = " ".join(words)
     if "alias." in command_text and "push" in command_text:
-        deny("a git alias that pushes is the same as git push. The user pushes.")
-    if subcommand == "add":
+        deny("a git alias that pushes cannot be verified. Use `git push` on a feature or PR branch directly.")
+    if subcommand == "push":
+        check_push(directory, words, arguments)
+    elif subcommand == "add":
         pending_paths.extend(check_add(directory, arguments))
     elif subcommand == "commit":
         if "$" in directory:
@@ -469,11 +613,11 @@ def check_git(words, directory, pending_paths):
 
 
 def stages(item):
-    """Tells whether a parsed item is a git add or git commit."""
+    """Tells whether a parsed item is a git add, commit, or push."""
     if item in (ENTER, EXIT, CHILD) or item[0] == "assign":
         return False
     words = item[1]
-    return basename(words[0]) == "git" and split_git(words)[2] in ("add", "commit")
+    return basename(words[0]) == "git" and split_git(words)[2] in ("add", "commit", "push")
 
 
 def check_command(command, directory):
@@ -483,7 +627,7 @@ def check_command(command, directory):
         change = location_change(items)
         if change:
             deny(
-                f"this command line runs git add or commit and {change}. Run git add/commit "
+                f"this command line runs git add, commit, or push and {change}. Run git add/commit/push "
                 "without overriding the repository location; use cd or git -C."
             )
     pending_paths = []
