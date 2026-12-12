@@ -2,8 +2,8 @@
 """PreToolUse guard for Bash, Monitor, Write and Edit.
 
 Blocks, by exiting 2 with the reason on stderr:
-- pushing directly to protected branches (`master`, `main`), force-pushing,
-  deleting remote refs, pushing tags, or using low-level push commands,
+- pushing directly to protected branches (`master`, `main`, `development`),
+  force-pushing, deleting remote refs, pushing tags, or using low-level push commands,
 - writing a secret file with Write or Edit,
 - staging a secret file with git add,
 - committing a secret file or a private key.
@@ -31,7 +31,7 @@ GIT_VALUE_OPTIONS = {
     "--namespace", "--work-tree",
 }
 LOW_LEVEL_PUSH_COMMANDS = {"send-pack", "http-push"}
-PROTECTED_BRANCHES = {"master", "main"}
+PROTECTED_BRANCHES = {"master", "main", "development"}
 PUSH_BLOCKED_OPTIONS = {
     "-f", "--force", "--force-with-lease", "--force-if-includes",
     "-d", "--delete", "--all", "--mirror", "--tags", "--follow-tags",
@@ -531,7 +531,7 @@ def check_push_refspec(directory, refspec, cur_branch):
 
 
 def check_push(directory, words, arguments):
-    """Allows non-force pushes to non-protected feature/PR branches; blocks master/main, tags, deletes and force."""
+    """Allows non-force pushes to non-protected feature/PR branches; blocks master/main/development, tags, deletes and force."""
     if "$" in directory:
         deny(f"cannot verify git push target: {directory} is computed at runtime. Spell it out.")
     override = has_push_config_override(words)

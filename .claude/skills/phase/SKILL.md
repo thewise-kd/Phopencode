@@ -14,7 +14,7 @@ Stay in this main session and call `coder` yourself with the Agent tool. Do not 
 2. Read the phase in `docs/PHASES.md` and list its parallel groups in order. Stop and say so if the phase is missing or its groups are unclear.
 3. Drop every task that `git log --oneline -E --grep='^<id>([^0-9]|$)'` already finds.
 4. Stop and ask if `git status --short` shows changes, because they would end up in a task's commit.
-5. Ensure you are on the phase PR branch (for example `phase/p<phase-number>`) branched from `master`, never pushing directly to `master`.
+5. Ensure you are on the phase PR branch (for example `phase/p<phase-number>`) branched from `development`. Never push to `master` or directly to `development`; only push to branches created from `development`.
 
 Give every `coder` the task ID, the task's full text from `docs/PHASES.md`, its owned paths, and the base commit. Each commit subject starts with the task ID, followed by a colon, because step 3 finds finished tasks that way.
 
@@ -34,7 +34,7 @@ Then bring the commits onto the phase PR branch one at a time, in the order `doc
 1. Run `git cherry-pick <branch>`. On a conflict, run `git cherry-pick --abort`, keep that worktree, and tell the same `coder` with SendMessage to rebase onto the phase branch, resolve the conflict, rerun the tests, and report the new commit. Inspect `git show <new-commit>` to verify scope, then repeat this step. A conflict alone does not fail the task.
 2. Remove the worktree with `git worktree remove .claude/worktrees/<name>`.
 3. Delete its branch with `git branch -D <branch>`.
-4. Push the phase branch (`git push -u origin <phase-branch>`) and open the GitHub PR against `master` if it does not exist yet.
+4. Push the phase branch (`git push -u origin <phase-branch>`) and open the GitHub PR against `development` if it does not exist yet.
 
 ## Kerpeten PR review
 
@@ -49,4 +49,4 @@ Let the other tasks of the group finish and bring their commits onto the phase b
 
 ## Report
 
-Leave the PR open for the user to merge on GitHub. Finish with the PR URL, branch name, one line per task (commit hash or why it stopped), any worktree kept, Kerpeten findings fixed, and Kerpeten findings intentionally left unfixed with reasons.
+Leave the PR open; never merge without the user's explicit approval. Finish with the PR URL, branch name, one line per task (commit hash or why it stopped), any worktree kept, Kerpeten findings fixed, and Kerpeten findings intentionally left unfixed with reasons.
