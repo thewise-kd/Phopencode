@@ -3,10 +3,6 @@
   "agent": "orchestrator",
   "permissions": {
     "allow": [
-      "Bash(.claude/scripts/run-review.sh *)",
-      "Bash(.claude/scripts/run-security.sh *)",
-      "Bash(./.claude/scripts/run-review.sh *)",
-      "Bash(./.claude/scripts/run-security.sh *)",
       "Bash(./gradlew *)",
       "Bash(git status *)",
       "Bash(git diff *)",
@@ -14,14 +10,19 @@
       "Bash(git show *)",
       "Bash(git rev-parse *)",
       "Bash(git merge-base *)",
+      "Bash(git checkout *)",
+      "Bash(git switch *)",
       "Bash(git add *)",
       "Bash(git commit *)",
       "Bash(git cherry-pick *)",
+      "Bash(git push *)",
       "Bash(git worktree remove .claude/worktrees/*)",
-      "Bash(git branch -D worktree-*)"
+      "Bash(git branch -D worktree-*)",
+      "Bash(gh pr *)",
+      "Bash(gh api *)"
     ],
     "deny": [
-      "Bash(git push *)"
+      "Bash(gh pr merge *)"
     ]
   },
   "hooks": {

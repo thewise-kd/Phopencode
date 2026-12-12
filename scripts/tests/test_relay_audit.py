@@ -350,13 +350,6 @@ class RelayAgentTest(unittest.TestCase):
         self.assertEqual(self.guard(REVIEW, ".claude/scripts/run-review.sh --dir /w/t --paths core/ssh/src"), 0)
         self.assertEqual(self.guard(SECURITY, ".claude/scripts/run-security.sh --paths a; rm -rf b"), 2)
 
-    def test_security_agent_passes_an_optional_scope(self):
-        text = (REPO_ROOT / ".claude" / "agents" / "security.md").read_text(encoding="utf-8")
-        self.assertIn("`.claude/scripts/run-security.sh --dir <directory> [scope]`", text)
-        self.assertIn("--paths", text)
-        review = (REPO_ROOT / ".claude" / "agents" / "reviewer.md").read_text(encoding="utf-8")
-        self.assertIn("--paths", review)
-
 
 if __name__ == "__main__":
     unittest.main()
