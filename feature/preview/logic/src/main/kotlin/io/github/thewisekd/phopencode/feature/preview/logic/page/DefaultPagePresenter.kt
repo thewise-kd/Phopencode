@@ -115,6 +115,9 @@ class DefaultPagePresenter(
     /** Read by [decide] without [lock]. */
     @Volatile private var closed = false
 
+    /** The system WebView cannot isolate the preview; bridge and tunnel stay closed. */
+    @Volatile private var webViewTooOld = false
+
     /** One tunnel and the bridge on it; [release] is safe from any thread and more than once. */
     private class Session {
         var job: Job? = null
@@ -144,6 +147,7 @@ class DefaultPagePresenter(
             is PageIntent.RequestExternal -> requestExternal(intent.url)
             PageIntent.ConfirmExternal -> confirmExternal()
             PageIntent.DismissExternal -> edit { it.copy(pendingExternal = null) }
+            PageIntent.WebViewTooOld -> webViewTooOld()
             PageIntent.Close -> close()
             is PageIntent.SetViewport -> setViewport(intent.mode)
             is PageIntent.Report -> report(intent.entry)
@@ -153,7 +157,7 @@ class DefaultPagePresenter(
     }
 
     override fun decide(url: String): NavigationDecision =
-        if (closed) NavigationDecision.Refuse else NavigationPolicy.decide(state.value.origin, url)
+        if (closed || webViewTooOld) NavigationDecision.Refuse else NavigationPolicy.decide(state.value.origin, url)
 
     // Sessions
 
@@ -222,7 +226,7 @@ class DefaultPagePresenter(
     }
 
     private fun opened(current: Session, bridge: PreviewBridge): Boolean = synchronized(lock) {
-        if (closed || session !== current) return false
+        if (closed || webViewTooOld || session !== current) return false
         live = bridge
         entered = false
         nothingListens = false
@@ -265,7 +269,7 @@ class DefaultPagePresenter(
 
     private fun reload() {
         synchronized(lock) {
-            if (closed) return
+            if (closed || webViewTooOld) return
             val state = mutableState.value
             val bridge = live
             if (bridge != null) {
@@ -294,7 +298,7 @@ class DefaultPagePresenter(
 
     private fun goToAddress() {
         synchronized(lock) {
-            if (closed) return
+            if (closed || webViewTooOld) return
             val state = mutableState.value
             val bridge = live
             val path = AddressBar.normalize(state.addressText, bridge?.origin)
@@ -362,7 +366,7 @@ class DefaultPagePresenter(
      */
     private fun setViewport(mode: ViewportMode) {
         synchronized(lock) {
-            if (closed) return
+            if (closed || webViewTooOld) return
             when (val change = ViewportSwitch.switch(mutableState.value, mode)) {
                 ViewportChange.None -> Unit
                 is ViewportChange.Apply -> {
@@ -374,9 +378,34 @@ class DefaultPagePresenter(
         }
     }
 
-    private fun requestExternal(url: String) {
-        val decision = decide(url) as? NavigationDecision.AskExternal ?: return
-        edit { it.copy(pendingExternal = decision.link) }
+    private fun requestExternal(url: String) = edit { state ->
+        // Never swap an active confirmation dialog underneath a user's tap (P16.2).
+        if (webViewTooOld || state.pendingExternal != null) return@edit state
+        val decision = NavigationPolicy.decide(state.origin, url) as? NavigationDecision.AskExternal
+            ?: return@edit state
+        state.copy(pendingExternal = decision.link)
+    }
+
+    /**
+     * The system WebView cannot isolate the preview (P16.2): close the loopback bridge and SSH
+     * tunnel immediately while keeping the screen open so the user sees the explanation until Back.
+     */
+    private fun webViewTooOld() {
+        val old = synchronized(lock) {
+            if (closed || webViewTooOld) return
+            webViewTooOld = true
+            live = null
+            entered = false
+            mutableState.value = mutableState.value.copy(
+                status = PageStatus.Opening,
+                origin = null,
+                load = null,
+                pendingExternal = null,
+            )
+            session.also { session = null }
+        }
+        old?.job?.cancel()
+        old?.release()
     }
 
     private fun confirmExternal() {

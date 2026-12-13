@@ -28,8 +28,11 @@ private const val LOADED = 100
  * rotation keeps the page, its history and its storage, and nothing longer.
  *
  * - The WebView is made on the first [PageState.load] and loads each new [io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadRequest.id] once.
- * - A system WebView that cannot block WebRTC ([WebViewTooOld]) gets no WebView and loads nothing;
- *   [webViewTooOld] tells the screen.
+ * - A system WebView that cannot block WebRTC ([WebViewTooOld]) gets no WebView, loads nothing,
+ *   sets [webViewTooOld] for the screen and sends [PageIntent.WebViewTooOld] so the loopback
+ *   bridge and SSH tunnel close at once.
+ * - [attach]/[detach] and activity lifecycle [onResume]/[onPause] call [WebView.onResume] and
+ *   [WebView.onPause] so backgrounded or detached preview pages do not keep running timers/media.
  * - [PageStatus.Closed], or the destination leaving the back stack ([onCleared]), clears the
  *   WebView's data and destroys it ([release]). Leaving also tells the page logic to close, which
  *   closes the bridge and the tunnel; that is a no-op if it closed already.
@@ -58,6 +61,8 @@ internal class PreviewWebHolder(
     private var decider: (String) -> NavigationDecision = { NavigationDecision.Refuse }
     private var sink: (PageIntent) -> Unit = {}
     private var loadedId: Long? = null
+    private var attached = false
+    private var resumed = true
 
     /** The WebView, once a load was asked for; null before, after [release] and after its renderer died. */
     var webView: PreviewWebView? by mutableStateOf(null)
@@ -91,6 +96,7 @@ internal class PreviewWebHolder(
             release()
             return
         }
+        if (webViewTooOld) return
         val load = state.load ?: return
         if (load.id == loadedId) return
         loadedId = load.id
@@ -102,30 +108,55 @@ internal class PreviewWebHolder(
     }
 
     /**
-     * A new WebView, kept as [webView]; null, with [webViewTooOld] set, when the system WebView
-     * cannot block WebRTC: the page is then never loaded.
+     * A new WebView, kept as [webView]; null, with [webViewTooOld] set and [PageIntent.WebViewTooOld]
+     * sent to the presenter, when the system WebView cannot isolate the preview.
      */
     private fun newWebView(context: Context): PreviewWebView? = try {
         create(MutableContextWrapper(context), this).also {
             webView = it
             webViewTooOld = false
+            if (!resumed) it.onPause()
         }
-    } catch (tooOld: WebViewTooOld) {
+    } catch (_: WebViewTooOld) {
         webViewTooOld = true
+        send(PageIntent.WebViewTooOld)
         null
     }
 
-    /** [view], ready to go on screen in [context]: off any old parent, on [context]. */
+    /** [view], ready to go on screen in [context]: off any old parent, on [context], and resumed when active. */
     fun attach(view: View, context: Context): View {
         (view.parent as? ViewGroup)?.removeView(view)
         (view.context as? MutableContextWrapper)?.baseContext = context
+        val current = webView
+        if (current != null && view === current) {
+            attached = true
+            if (resumed) current.onResume() else current.onPause()
+        }
         return view
     }
 
-    /** [view] left the screen: off its parent, and on the application, so no activity is kept. */
+    /** [view] left the screen: paused, off its parent, and on the application, so no activity is kept. */
     fun detach(view: View) {
+        val current = webView
+        if (current != null && view === current) {
+            attached = false
+            current.onPause()
+        }
         (view.parent as? ViewGroup)?.removeView(view)
         (view.context as? MutableContextWrapper)?.let { it.baseContext = it.baseContext.applicationContext }
+    }
+
+    /** The host activity or destination paused: pause the active WebView. */
+    fun onPause() {
+        resumed = false
+        webView?.onPause()
+    }
+
+    /** The host activity or destination resumed: resume the active WebView while attached. */
+    fun onResume() {
+        resumed = true
+        val current = webView ?: return
+        if (attached) current.onResume()
     }
 
     /** Clears the WebView's data and destroys it, and forgets the last load. Idempotent. */
@@ -136,16 +167,16 @@ internal class PreviewWebHolder(
     }
 
     /**
-     * Clears the WebView's data and destroys it, but keeps the last load's id, so that only a new
-     * load request makes a new WebView.
+     * Pauses and detaches the WebView while alive, clears its data and destroys it, keeping the
+     * last load's id so that only a new load request makes a new WebView.
      */
     private fun destroyWebView() {
         val view = webView ?: return
+        detach(view)
         webView = null
         progress = LOADED
         pull = 0f
         PreviewWebViews.clearAndDestroy(view)
-        detach(view)
     }
 
     override fun onCleared() {

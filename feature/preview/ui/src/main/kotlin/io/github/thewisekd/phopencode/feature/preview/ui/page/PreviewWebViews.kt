@@ -5,6 +5,8 @@ import android.content.pm.ApplicationInfo
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -14,6 +16,7 @@ import android.webkit.WebViewDatabase
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
+import java.lang.ref.WeakReference
 
 /**
  * The one place the preview's WebView is made and unmade (P13.13, D9 option (b)). The app has no
@@ -31,28 +34,44 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
  * - HTTP authentication and TLS errors are cancelled.
  * - Third-party cookies are refused.
  * - Web contents debugging is on only in a debuggable build of the app, never in a release.
- * - Requests off the bridge's origin are refused before they leave the WebView ([PreviewWebViewClient]).
+ * - Requests off the bridge's origin are refused before they leave the WebView
+ *   ([PreviewWebViewClient] and [PreviewServiceWorkerClient] via [ServiceWorkerController], with
+ *   Service Worker file/content access off and network loads blocked when no preview is active).
  * - WebRTC is taken out of every frame before the page's scripts run ([WebRtcBlock]); a system
  *   WebView that cannot do that gets no preview WebView at all ([WebViewTooOld]).
+ * - Before a fresh session loads, cookies, web storage, HTTP cache and database are wiped so
+ *   crash/LMK leftovers never leak `127.0.0.1` cookies or storage across sessions or servers.
  */
 internal object PreviewWebViews {
+    /** Tracks the preview WebView that currently owns the process-wide ServiceWorkerController. */
+    private class ActiveServiceWorker(
+        val owner: WeakReference<WebView>,
+        val control: ServiceWorkerControl,
+    )
+
+    private var activeServiceWorker: ActiveServiceWorker? = null
+
     /**
      * A new isolated WebView whose callbacks report to [host]. Main thread.
      *
-     * [WebRtcBlock.SCRIPT] is registered in it once, here, before anything else is done to it, so it
-     * is in place before the first `loadUrl`, which only the caller can make.
+     * [WebRtcBlock.SCRIPT] is registered in it once, here, and process-wide cookies, web storage,
+     * HTTP cache and database are cleared before anything of the new session can load.
      *
      * @param passThrough Answers requests on the origin; see [PreviewWebViewClient].
      * @param scripts Registers the WebRTC block; the Robolectric tests stand in for the system WebView.
+     * @param serviceWorkers Configures [ServiceWorkerController]; Robolectric tests stand in for it.
+     * @param clearWebStorage Clears [WebStorage]; Robolectric tests record that it ran before load.
      * @param newView Makes the bare view; the instrumented tests record what it is asked to clear.
      * @throws WebViewTooOld when the system WebView cannot run [WebRtcBlock.SCRIPT] at document
-     *   start; then no WebView is left behind.
+     *   start or configure Service Workers; then no WebView is left behind.
      */
     fun create(
         context: Context,
         host: PreviewWebHost,
         passThrough: (WebResourceRequest) -> WebResourceResponse? = { null },
         scripts: DocumentStartScripts = SystemDocumentStartScripts,
+        serviceWorkers: ServiceWorkerControl = SystemServiceWorkerControl,
+        clearWebStorage: () -> Unit = { WebStorage.getInstance().deleteAllData() },
         newView: (Context) -> PreviewWebView = ::PreviewWebView,
     ): PreviewWebView {
         if (!scripts.supported) throw WebViewTooOld()
@@ -67,6 +86,24 @@ internal object PreviewWebViews {
             view.destroy()
             throw failure
         }
+        // Crash/LMK leftovers from an earlier preview (especially 127.0.0.1 cookies, which are not
+        // port-scoped) are wiped before anything of the new session loads (P16.2).
+        clearData(view, clearWebStorage)
+        try {
+            serviceWorkers.configure(
+                allowFileAccess = false,
+                allowContentAccess = false,
+                blockNetworkLoads = false,
+                client = PreviewServiceWorkerClient(host, passThrough),
+            )
+        } catch (unsupported: UnsupportedOperationException) {
+            view.destroy()
+            throw WebViewTooOld(unsupported)
+        } catch (failure: RuntimeException) {
+            view.destroy()
+            throw failure
+        }
+        activeServiceWorker = ActiveServiceWorker(WeakReference(view), serviceWorkers)
         isolate(view.settings)
         view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         // The page's history and form state never go into the activity's saved state.
@@ -108,14 +145,17 @@ internal object PreviewWebViews {
      * cookie, all web storage, and saved HTTP authentication. Main thread.
      */
     @Suppress("DEPRECATION")
-    fun clearData(view: WebView) {
+    fun clearData(
+        view: WebView,
+        clearWebStorage: () -> Unit = { WebStorage.getInstance().deleteAllData() },
+    ) {
         view.stopLoading()
         view.clearHistory()
         view.clearCache(true)
         view.clearFormData()
         view.clearSslPreferences()
         view.clearMatches()
-        WebStorage.getInstance().deleteAllData()
+        clearWebStorage()
         CookieManager.getInstance().apply {
             removeAllCookies(null)
             removeSessionCookies(null)
@@ -127,11 +167,56 @@ internal object PreviewWebViews {
         }
     }
 
-    /** [clearData], then takes [view] off the screen and destroys it. Main thread. */
+    /** Blocks Service Worker network loads if [view] owns the preview, clears data and destroys [view]. Main thread. */
     fun clearAndDestroy(view: WebView) {
+        blockServiceWorkersIfOwner(view)
         clearData(view)
         (view.parent as? ViewGroup)?.removeView(view)
         view.destroy()
+    }
+
+    private fun blockServiceWorkersIfOwner(view: WebView) {
+        val active = activeServiceWorker ?: return
+        val owner = active.owner.get()
+        if (owner != null && owner !== view) return
+        activeServiceWorker = null
+        active.control.configure(
+            allowFileAccess = false,
+            allowContentAccess = false,
+            blockNetworkLoads = true,
+            client = BlockingServiceWorkerClient,
+        )
+    }
+}
+
+/**
+ * Configures the process-wide [ServiceWorkerController] (P16.2). The system WebView's own is
+ * [SystemServiceWorkerControl]; the Robolectric tests stand in for it because Robolectric has no
+ * shadow for [ServiceWorkerController].
+ */
+internal interface ServiceWorkerControl {
+    fun configure(
+        allowFileAccess: Boolean,
+        allowContentAccess: Boolean,
+        blockNetworkLoads: Boolean,
+        client: ServiceWorkerClient,
+    )
+}
+
+/** The system WebView's [ServiceWorkerController]. */
+internal object SystemServiceWorkerControl : ServiceWorkerControl {
+    override fun configure(
+        allowFileAccess: Boolean,
+        allowContentAccess: Boolean,
+        blockNetworkLoads: Boolean,
+        client: ServiceWorkerClient,
+    ) {
+        val controller = ServiceWorkerController.getInstance()
+        val settings = controller.serviceWorkerWebSettings
+        settings.allowFileAccess = allowFileAccess
+        settings.allowContentAccess = allowContentAccess
+        settings.blockNetworkLoads = blockNetworkLoads
+        controller.setServiceWorkerClient(client)
     }
 }
 

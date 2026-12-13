@@ -1,8 +1,12 @@
 package io.github.thewisekd.phopencode.feature.preview.ui.page
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
@@ -19,11 +23,17 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.test.core.app.ApplicationProvider
+import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleEntry
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleKind
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleLevel
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleState
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationDecision
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageStatus
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewFailure
@@ -250,5 +260,133 @@ class PageScreenBehaviorTest {
 
         assertNull(shadowOf(application).nextStartedActivity)
         assertEquals(listOf<PageIntent>(PageIntent.DismissExternal), sent)
+    }
+
+    @Test
+    fun `an old system WebView notifies the presenter and disables reload while Back still closes`() {
+        compose.setPageScreenOnOldWebView(loading) { sent += it }
+        compose.waitForIdle()
+
+        assertEquals(listOf<PageIntent>(PageIntent.WebViewTooOld), sent)
+        compose.onNodeWithTag(PageTags.WEB_VIEW_TOO_OLD).assertIsDisplayed()
+        compose.onNodeWithTag(PageTags.RELOAD).assertIsNotEnabled()
+        compose.onNodeWithTag(ViewportTags.TOGGLE).assertIsNotEnabled()
+
+        compose.onNodeWithContentDescription(BACK).performClick()
+        assertEquals(listOf<PageIntent>(PageIntent.WebViewTooOld, PageIntent.Close), sent)
+    }
+
+    @Test
+    fun `activity lifecycle pause and resume pause and resume the preview WebView`() {
+        val owner = object : LifecycleOwner {
+            val registry = LifecycleRegistry.createUnsafe(this)
+            override val lifecycle: Lifecycle get() = registry
+        }
+        owner.registry.currentState = Lifecycle.State.RESUMED
+        val lifecycleCalls = mutableListOf<String>()
+        val scripts = FakeDocumentStartScripts()
+        val serviceWorkers = FakeServiceWorkerControl()
+
+        compose.setContent {
+            PhopencodeTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                    Surface {
+                        PageScreenContent(
+                            route = pageRoute,
+                            state = loading,
+                            onIntent = { sent += it },
+                            decide = { NavigationDecision.Refuse },
+                            modifier = Modifier,
+                            newHolder = {
+                                PreviewWebHolder { viewContext, host ->
+                                    PreviewWebViews.create(
+                                        viewContext,
+                                        host,
+                                        scripts = scripts,
+                                        serviceWorkers = serviceWorkers,
+                                        newView = { RecordingLifecycleWebView(it, lifecycleCalls) },
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertTrue(lifecycleCalls.isNotEmpty() && lifecycleCalls.last() == "resume", "attached while resumed: $lifecycleCalls")
+
+        lifecycleCalls.clear()
+        compose.runOnUiThread { owner.registry.currentState = Lifecycle.State.STARTED }
+        compose.waitForIdle()
+        assertEquals(listOf("pause"), lifecycleCalls)
+
+        lifecycleCalls.clear()
+        compose.runOnUiThread { owner.registry.currentState = Lifecycle.State.RESUMED }
+        compose.waitForIdle()
+        assertEquals(listOf("resume"), lifecycleCalls)
+    }
+
+    @Test
+    fun `a screen composed while paused keeps the WebView paused until resumed`() {
+        val owner = object : LifecycleOwner {
+            val registry = LifecycleRegistry.createUnsafe(this)
+            override val lifecycle: Lifecycle get() = registry
+        }
+        owner.registry.currentState = Lifecycle.State.STARTED
+        val lifecycleCalls = mutableListOf<String>()
+        val scripts = FakeDocumentStartScripts()
+        val serviceWorkers = FakeServiceWorkerControl()
+
+        compose.setContent {
+            PhopencodeTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                    Surface {
+                        PageScreenContent(
+                            route = pageRoute,
+                            state = loading,
+                            onIntent = { sent += it },
+                            decide = { NavigationDecision.Refuse },
+                            modifier = Modifier,
+                            newHolder = {
+                                PreviewWebHolder { viewContext, host ->
+                                    PreviewWebViews.create(
+                                        viewContext,
+                                        host,
+                                        scripts = scripts,
+                                        serviceWorkers = serviceWorkers,
+                                        newView = { RecordingLifecycleWebView(it, lifecycleCalls) },
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertTrue(lifecycleCalls.isNotEmpty() && lifecycleCalls.all { it == "pause" }, "must stay paused while STARTED: $lifecycleCalls")
+
+        lifecycleCalls.clear()
+        compose.runOnUiThread { owner.registry.currentState = Lifecycle.State.RESUMED }
+        compose.waitForIdle()
+        assertEquals(listOf("resume"), lifecycleCalls)
+    }
+}
+
+private class RecordingLifecycleWebView(
+    context: Context,
+    private val calls: MutableList<String>,
+) : PreviewWebView(context) {
+    override fun loadUrl(url: String) = Unit
+
+    override fun onPause() {
+        calls += "pause"
+        super.onPause()
+    }
+
+    override fun onResume() {
+        calls += "resume"
+        super.onResume()
     }
 }

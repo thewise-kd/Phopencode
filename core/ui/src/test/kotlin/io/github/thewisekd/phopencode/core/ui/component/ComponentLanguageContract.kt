@@ -5,6 +5,8 @@ import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -20,6 +22,7 @@ import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeStatusColors
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 private const val LOADING_TAG = "loading"
 private const val SUBTITLE = "Some detail"
@@ -170,4 +173,19 @@ abstract class ComponentLanguageContract {
 
     @Test
     fun `the destructive dialog in the dark theme`() = assertDestructiveDialog(darkTheme = true, DarkColorScheme)
+
+    @Test
+    fun `a confirm dialog with a long URL scrolls and keeps both actions visible`() {
+        val longUrl = "https://docs.example.invalid/" + (1..120).joinToString("/") { "segment-$it" }
+        compose.setThemedContent(darkTheme = false, fontScale = 2f) {
+            ConfirmDialog(title = SCREEN_TITLE, message = longUrl, onConfirm = {}, onDismiss = {})
+        }
+        compose.waitForIdle()
+
+        val body = compose.onNodeWithTag(CONFIRM_DIALOG_BODY_TAG).assertIsDisplayed()
+        val range = body.fetchSemanticsNode().config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
+        assertTrue(range != null && range.maxValue() > 0f, "confirm dialog body must scroll: $range")
+        compose.onNodeWithText(strings.confirm).assertIsDisplayed()
+        compose.onNodeWithText(strings.cancel).assertIsDisplayed()
+    }
 }

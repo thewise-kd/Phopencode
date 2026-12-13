@@ -22,6 +22,9 @@ import java.net.URISyntaxException
  * Pure: it never blocks, logs or changes anything, so the WebView's callbacks may call it.
  */
 internal object NavigationPolicy {
+    /** Largest accepted URL length, before and after ASCII canonicalization (P16.2). */
+    const val MAX_URL_LENGTH = 4096
+
     private val SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.\\-]*:")
 
     fun decide(origin: PreviewOrigin?, url: String): NavigationDecision {
@@ -29,7 +32,7 @@ internal object NavigationPolicy {
         return if (origin != null && isOn(origin, uri)) {
             NavigationDecision.Allow
         } else {
-            NavigationDecision.AskExternal(ExternalLink(url))
+            NavigationDecision.AskExternal(ExternalLink(uri.toASCIIString()))
         }
     }
 
@@ -58,18 +61,30 @@ internal object NavigationPolicy {
     fun withoutSecret(query: String?): String? =
         query?.split('&')?.filter { it.substringBefore('=') != BridgeSecret.PARAM }?.joinToString("&")?.ifEmpty { null }
 
-    /** An absolute, hierarchical `http(s)` address with a host, or null. */
+    /**
+     * An absolute, hierarchical `http(s)` address with a host, canonicalized to US-ASCII via
+     * [URI.toASCIIString] (blocking BiDi control spoofing) and bounded to [MAX_URL_LENGTH], or null.
+     */
     fun parseHttp(url: String): URI? {
+        if (url.length > MAX_URL_LENGTH) return null
         if (url.any { it.isWhitespace() || it.isISOControl() }) return null
         val scheme = SCHEME.find(url)?.value?.dropLast(1)?.lowercase() ?: return null
         if (scheme != "http" && scheme != "https") return null
-        val uri = try {
+        val parsed = try {
             URI(url)
         } catch (_: URISyntaxException) {
             return null
         }
-        if (uri.isOpaque || uri.host.isNullOrEmpty()) return null
-        return uri
+        if (parsed.isOpaque || parsed.host.isNullOrEmpty()) return null
+        val ascii = parsed.toASCIIString()
+        if (ascii.length > MAX_URL_LENGTH) return null
+        val canonical = try {
+            URI(ascii)
+        } catch (_: URISyntaxException) {
+            return null
+        }
+        if (canonical.isOpaque || canonical.host.isNullOrEmpty()) return null
+        return canonical
     }
 
     fun isOn(origin: PreviewOrigin, uri: URI): Boolean =

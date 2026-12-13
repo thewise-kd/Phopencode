@@ -12,7 +12,9 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
@@ -25,6 +27,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.ui.icon.PhopencodeIcons
@@ -468,5 +471,46 @@ class ComponentBehaviorTest {
         }
 
         compose.onNodeWithContentDescription(DANGEROUS).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a long message scrolls vertically and keeps the host and action buttons on screen`() {
+        var confirmed = 0
+        val longUrl = "https://docs.example.invalid/" + (1..120).joinToString("/") { "segment-$it" }
+        compose.setThemedContent(fontScale = 2f) {
+            ConfirmDialog(
+                title = SCREEN_TITLE,
+                message = longUrl,
+                onConfirm = { confirmed++ },
+                onDismiss = {},
+            )
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithText(SCREEN_TITLE).assertIsDisplayed()
+        val body = compose.onNodeWithTag(CONFIRM_DIALOG_BODY_TAG).assertIsDisplayed()
+        val range = body.fetchSemanticsNode().config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
+        assertTrue(range != null && range.maxValue() > 0f, "a long message must scroll vertically: $range")
+        assertEquals(0f, range.value(), "the start of the message (where the host sits) stays at top")
+
+        val bodyBounds = body.fetchSemanticsNode().boundsInRoot
+        val confirm = compose.onNodeWithText(CONFIRM).assertIsDisplayed().assertTouchHeightIsAtLeast(touchTarget)
+        val cancel = compose.onNodeWithText(CANCEL).assertIsDisplayed().assertTouchHeightIsAtLeast(touchTarget)
+        assertTrue(
+            confirm.fetchSemanticsNode().boundsInRoot.top >= bodyBounds.bottom - 1f,
+            "confirm button must stay below the scrollable message body",
+        )
+        assertTrue(
+            cancel.fetchSemanticsNode().boundsInRoot.top >= bodyBounds.bottom - 1f,
+            "cancel button must stay below the scrollable message body",
+        )
+
+        body.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 1_000_000f) }
+        compose.waitForIdle()
+        val scrolled = body.fetchSemanticsNode().config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
+        assertTrue(scrolled != null && scrolled.value() > 0f, "the message body must be scrollable")
+
+        confirm.performClick()
+        compose.runOnIdle { assertEquals(1, confirmed) }
     }
 }
