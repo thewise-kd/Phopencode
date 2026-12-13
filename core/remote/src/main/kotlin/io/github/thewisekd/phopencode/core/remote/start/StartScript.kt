@@ -232,6 +232,14 @@ internal object StartScript {
     private const val MILLIS = 1000L
 
     /**
+     * ECMA-48 / ANSI terminal escape sequences (CSI, C1 CSI, OSC terminated by BEL or ST, and
+     * 2-byte/nF escapes excluding unterminated CSI/OSC openers) stripped before parsing the ready line.
+     */
+    private val ANSI_ESCAPE = Regex(
+        """\u001B\[[0-?]*[ -/]*[@-~]|\u009B[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\u001B[ -/]+[@-~]|\u001B[@-Z\\^_a-z~]""",
+    )
+
+    /**
      * Matches the ready line of opencode 2 (`server listening on <url>`) and 1
      * (`opencode server listening on <url>`) with a URL that is plain HTTP on 127.0.0.1 and nothing
      * else; an optional trailing slash is accepted.
@@ -243,7 +251,8 @@ internal object StartScript {
      * the port is out of range, or it differs from [expected] when one was requested.
      */
     fun readyPort(line: String, expected: Int?): Int? {
-        val match = READY.matchEntire(line.trim()) ?: return null
+        val clean = ANSI_ESCAPE.replace(line, "").trim()
+        val match = READY.matchEntire(clean) ?: return null
         val port = match.groupValues[1].toInt()
         if (port !in 1..65535) return null
         if (expected != null && port != expected) return null

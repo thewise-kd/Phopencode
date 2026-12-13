@@ -46,9 +46,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeout
+import org.apache.sshd.sftp.common.SftpConstants
 import org.junit.jupiter.api.Timeout
 
 @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -481,6 +484,105 @@ class SftpWriterTest {
         assertFailure(SftpFailure.Failed) { writer.write("long1", "newer", SftpWriteOptions(overwrite = true)) }
         assertEquals("new", work.resolve("real.txt").readText())
         assertNoLeftovers()
+    }
+
+    @Test
+    fun `writeAtomic bounds total symlink hops across parent and target segments to 40`() = test {
+        val writer = writer()
+        val dir = work.resolve("dir").createDirectory()
+        dir.resolve("real.txt").writeText("old")
+        fun chain(base: Path, prefix: String, links: Int, finalTarget: String) {
+            for (i in 1..links) {
+                val target = if (i == links) finalTarget else "$prefix${i + 1}"
+                base.resolve("$prefix$i").createSymbolicLinkPointingTo(Path.of(target))
+            }
+        }
+        // 20 parent hops + 20 target hops = 40 total -> allowed
+        chain(work, "d20_", 20, "dir")
+        chain(dir, "f20_", 20, "real.txt")
+        writer.write("d20_1/f20_1", "forty", SftpWriteOptions(overwrite = true))
+        assertEquals("forty", dir.resolve("real.txt").readText())
+
+        // 25 parent hops + 20 target hops = 45 total -> must fail (exceeds 40 total hops)
+        chain(work, "d25_", 25, "dir")
+        assertFailure(SftpFailure.Failed) {
+            writer.write("d25_1/f20_1", "too-many", SftpWriteOptions(overwrite = true))
+        }
+        // Nested link target pointing through a 25-hop directory chain + 20-hop file chain (total 46 > 40)
+        work.resolve("nested").createSymbolicLinkPointingTo(Path.of("d25_1/f20_1"))
+        assertFailure(SftpFailure.Failed) {
+            writer.write("nested", "still-too-many", SftpWriteOptions(overwrite = true))
+        }
+        assertEquals("forty", dir.resolve("real.txt").readText())
+        assertNoLeftovers()
+    }
+
+    @Test
+    fun `mkdir parents bounds total symlink hops across segments to 40`() = test {
+        val writer = writer()
+        val d1 = work.resolve("d1").createDirectory()
+        val d2 = d1.resolve("d2").createDirectory()
+        fun chain(base: Path, prefix: String, links: Int, finalTarget: String) {
+            for (i in 1..links) {
+                val target = if (i == links) finalTarget else "$prefix${i + 1}"
+                base.resolve("$prefix$i").createSymbolicLinkPointingTo(Path.of(target))
+            }
+        }
+        chain(work, "p20_", 20, "d1")
+        chain(d1, "q20_", 20, "d2")
+        writer.mkdir("p20_1/q20_1/ok", parents = true)
+        assertTrue(d2.resolve("ok").isDirectory())
+
+        chain(work, "p25_", 25, "d1")
+        assertFailure(SftpFailure.Failed) { writer.mkdir("p25_1/q20_1/nope", parents = true) }
+        assertFalse(d2.resolve("nope").exists())
+    }
+
+    @Test
+    fun `mkdir parents rejects a dangling symlink inside the root with AlreadyExists`() = test {
+        val writer = writer()
+        work.resolve("dangling").createSymbolicLinkPointingTo(Path.of("missing-target"))
+        work.resolve("outside-dangling").createSymbolicLinkPointingTo(Path.of("../outside/missing-target"))
+
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("dangling", parents = true) }
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("dangling/sub", parents = true) }
+        assertFailure(SftpFailure.PathRejected) { writer.mkdir("outside-dangling", parents = true) }
+        assertFailure(SftpFailure.PathRejected) { writer.mkdir("outside-dangling/sub", parents = true) }
+        assertFalse(work.resolve("missing-target").exists())
+        assertFalse(server.home.resolve("outside/missing-target").exists())
+    }
+
+    @Test
+    fun `cancelling recursive delete stops childNames READDIR batches and closes the folder handle`() = test {
+        val writer = writer()
+        val many = work.resolve("many").createDirectory()
+        val longPrefix = "entry_".repeat(20)
+        repeat(600) { many.resolve("${longPrefix}$it.txt").writeText("") }
+
+        var thrown: Throwable? = null
+        val startReaddir = server.requests(SftpConstants.SSH_FXP_READDIR)
+        val startRemove = server.requests(SftpConstants.SSH_FXP_REMOVE)
+        coroutineScope {
+            val deleting = launch {
+                try {
+                    writer.delete("many", recursive = true)
+                } catch (failure: Throwable) {
+                    thrown = failure
+                    throw failure
+                }
+            }
+            server.onRequest = { type -> if (type == SftpConstants.SSH_FXP_READDIR) deleting.cancel() }
+        }
+        server.onRequest = {}
+        assertTrue(thrown is CancellationException, "Cancelling must not become <$thrown>")
+        assertEquals(
+            1,
+            server.requests(SftpConstants.SSH_FXP_READDIR) - startReaddir,
+            "childNames must stop sending READDIR batches after cancellation",
+        )
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_REMOVE) - startRemove, "No file may be deleted after cancellation")
+        eventually("folder handle closed") { server.openHandles() == 0 }
+        assertTrue(many.isDirectory())
     }
 
     @Test

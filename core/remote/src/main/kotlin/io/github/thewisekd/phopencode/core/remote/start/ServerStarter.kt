@@ -79,7 +79,9 @@ class ServerStarter(private val exec: RemoteExec) {
             writeState(state)
             return StartedServer(state.url, port, state.pid)
         } catch (failure: Throwable) {
-            output.pid?.let { pid -> withContext(NonCancellable) { stop(pid) } }
+            if (!output.alreadyStopped) {
+                output.pid?.let { pid -> withContext(NonCancellable) { stop(pid) } }
+            }
             throw if (failure is SshException.Timeout) ServerStartException.Timeout() else failure
         }
     }
@@ -146,11 +148,21 @@ class ServerStarter(private val exec: RemoteExec) {
         var pid: Long? = null
             private set
 
+        /**
+         * True when [StartScript] itself cleanly reported a terminal exit or stop
+         * (`port-in-use`, `exited`, `timeout`), so the caller must not issue another `stop(pid)`
+         * that could kill an unrelated process after PID reuse.
+         */
+        val alreadyStopped: Boolean
+            get() = outcomes == 1 && status in TERMINAL_STOPPED
+
         private val partial = ByteArrayOutputStream()
         private var total = 0L
         private var pidLines = 0
+        @Volatile
         private var status: String? = null
         private var ready: String? = null
+        @Volatile
         private var outcomes = 0
 
         /**
@@ -212,6 +224,7 @@ class ServerStarter(private val exec: RemoteExec) {
         const val PID_PREFIX = "phopencode-start-pid="
         const val READY_PREFIX = "phopencode-start-ready="
         const val STATUS_PREFIX = "phopencode-start="
+        val TERMINAL_STOPPED = setOf("port-in-use", "exited", "timeout")
         val PID = Regex("[1-9][0-9]{0,18}")
 
         const val NEWLINE = '\n'.code.toByte()

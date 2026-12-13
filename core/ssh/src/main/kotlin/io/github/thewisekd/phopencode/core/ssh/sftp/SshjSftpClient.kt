@@ -172,9 +172,10 @@ internal class SshjSftpClient private constructor(
                     // Closed off the caller's thread; see SshjSession.release.
                     val release = { session.release(sftp) }
                     opened = try {
-                        // The writer checks on the server that the root is a folder.
+                        // The writer resolves and checks on the server that the root is a folder;
+                        // the reader shares that exact realRoot so both stay confined alike.
                         val writer = SftpWriter.open(sftp, root)
-                        SshjSftpClient(SftpReader(sftp, root, connected), writer, connected, release)
+                        SshjSftpClient(SftpReader(sftp, root, connected, writer.realRoot), writer, connected, release)
                     } catch (failure: Throwable) {
                         release()
                         throw failure

@@ -6,22 +6,36 @@ import java.io.CharArrayReader
 import java.security.KeyPair
 import java.util.concurrent.CopyOnWriteArrayList
 import net.schmizz.sshj.Config
+import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.Factory
+import net.schmizz.sshj.common.Message
+import net.schmizz.sshj.common.SSHPacket
+import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.keyprovider.KeyFormat
 import net.schmizz.sshj.userauth.keyprovider.KeyPairWrapper
 import net.schmizz.sshj.userauth.keyprovider.KeyProviderUtil
+import net.schmizz.sshj.userauth.method.AuthKeyboardInteractive
 import net.schmizz.sshj.userauth.method.AuthMethod
 import net.schmizz.sshj.userauth.method.AuthPassword
 import net.schmizz.sshj.userauth.method.AuthPublickey
+import net.schmizz.sshj.userauth.method.ChallengeResponseProvider
 import net.schmizz.sshj.userauth.password.PasswordFinder
 import net.schmizz.sshj.userauth.password.Resource
+
+internal interface KeyboardInteractiveFallback : AuthMethod {
+    val receivedChallenge: Boolean
+}
 
 /**
  * A credential turned into an sshj login method for one connect. It works on copies, so the
  * caller's arrays stay the caller's, and [wipe] overwrites every copy it handed to sshj. It never
  * makes a `String` of a secret.
  */
-internal class LoginSecret private constructor(val method: AuthMethod, private val copies: Copies) {
+internal class LoginSecret private constructor(
+    val method: AuthMethod,
+    val fallback: KeyboardInteractiveFallback?,
+    private val copies: Copies,
+) {
     fun wipe() = copies.wipe()
 
     override fun toString(): String = "LoginSecret(***)"
@@ -41,8 +55,86 @@ internal class LoginSecret private constructor(val method: AuthMethod, private v
         override fun shouldRetry(resource: Resource<*>?): Boolean = false
     }
 
+    /**
+     * Single-prompt, non-echoing `keyboard-interactive` password method for servers that disable
+     * plain `password` auth in favor of PAM `keyboard-interactive`.
+     *
+     * Allows at most [MAX_EMPTY_ROUNDS] zero-prompt notice packets (RFC 4256 §3.2) without sending
+     * any secret, answers at most one single-prompt non-echoing challenge with a fresh wipeable
+     * copy of the password, and rejects multi-prompt, echoing, or subsequent challenges before any
+     * secret can leave the client.
+     */
+    private class SinglePromptKeyboardInteractive(
+        private val provider: SinglePasswordProvider,
+    ) : AuthKeyboardInteractive(provider), KeyboardInteractiveFallback {
+        private var emptyRounds = 0
+
+        @Volatile
+        override var receivedChallenge: Boolean = false
+            private set
+
+        constructor(secret: CharArray, copies: Copies) : this(SinglePasswordProvider(secret, copies))
+
+        override fun handle(msg: Message, buf: SSHPacket) {
+            if (msg != Message.USERAUTH_60) {
+                super.handle(msg, buf)
+                return
+            }
+            receivedChallenge = true
+            val start = buf.rpos()
+            try {
+                buf.readString() // name
+                buf.readString() // instruction
+                buf.readString() // language tag
+                val count = buf.readUInt32AsInt()
+                if (count == 0) {
+                    if (++emptyRounds > MAX_EMPTY_ROUNDS) {
+                        throw UserAuthException("Too many keyboard-interactive rounds")
+                    }
+                    buf.rpos(start)
+                    super.handle(msg, buf)
+                    return
+                }
+                if (count != 1 || provider.answered) {
+                    throw UserAuthException("Unexpected keyboard-interactive prompt")
+                }
+                buf.readString() // prompt text
+                val echo = buf.readBoolean()
+                if (echo) {
+                    throw UserAuthException("Echoing keyboard-interactive prompt refused")
+                }
+            } catch (failure: Buffer.BufferException) {
+                throw UserAuthException(failure)
+            }
+            buf.rpos(start)
+            super.handle(msg, buf)
+        }
+    }
+
+    private class SinglePasswordProvider(
+        private val secret: CharArray,
+        private val copies: Copies,
+    ) : ChallengeResponseProvider {
+        @Volatile
+        var answered: Boolean = false
+            private set
+
+        override fun getSubmethods(): List<String> = emptyList()
+
+        override fun init(resource: Resource<*>?, name: String?, instruction: String?) = Unit
+
+        override fun getResponse(prompt: String?, echo: Boolean): CharArray {
+            if (echo || answered) return CharArray(0)
+            answered = true
+            return copies.of(secret)
+        }
+
+        override fun shouldRetry(): Boolean = false
+    }
+
     companion object {
         private const val ZERO = '\u0000'
+        private const val MAX_EMPTY_ROUNDS = 4
 
         /**
          * Reads a key here, before any network work, so a key that cannot be read never opens a
@@ -54,11 +146,21 @@ internal class LoginSecret private constructor(val method: AuthMethod, private v
         fun of(credential: SshCredential, config: Config): LoginSecret {
             val copies = Copies()
             return when (credential) {
-                is SshCredential.Password ->
-                    LoginSecret(AuthPassword(Finder(copies.of(credential.password), copies)), copies)
+                is SshCredential.Password -> {
+                    val passwordCopy = copies.of(credential.password)
+                    LoginSecret(
+                        method = AuthPassword(Finder(passwordCopy, copies)),
+                        fallback = SinglePromptKeyboardInteractive(passwordCopy, copies),
+                        copies = copies,
+                    )
+                }
 
                 is SshCredential.PrivateKey -> try {
-                    LoginSecret(AuthPublickey(KeyPairWrapper(readKey(credential, config, copies))), copies)
+                    LoginSecret(
+                        method = AuthPublickey(KeyPairWrapper(readKey(credential, config, copies))),
+                        fallback = null,
+                        copies = copies,
+                    )
                 } catch (failure: Exception) {
                     copies.wipe()
                     throw SshException.AuthenticationFailed()

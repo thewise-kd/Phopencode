@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.core.ssh.sftp.write
 
+import com.hierynomus.sshj.sftp.RemoteResourceSelector
 import io.github.thewisekd.phopencode.core.ssh.api.SftpClient
 import io.github.thewisekd.phopencode.core.ssh.api.SftpFailure
 import io.github.thewisekd.phopencode.core.ssh.api.SftpWriteOptions
@@ -21,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.sftp.FileAttributes
@@ -28,7 +30,6 @@ import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.OpenMode
 import net.schmizz.sshj.sftp.PacketType
 import net.schmizz.sshj.sftp.RemoteFile
-import net.schmizz.sshj.sftp.RemoteResourceFilter
 import net.schmizz.sshj.sftp.Request
 import net.schmizz.sshj.sftp.Response
 import net.schmizz.sshj.sftp.SFTPClient
@@ -72,7 +73,7 @@ import net.schmizz.sshj.sftp.SFTPException
 internal class SftpWriter private constructor(
     private val engine: SFTPEngine,
     private val paths: SftpRoot,
-    private val realRoot: SftpRoot,
+    internal val realRoot: SftpRoot,
     private val onClose: () -> Unit,
     private val hooks: WriteHooks,
 ) : AutoCloseable {
@@ -190,7 +191,10 @@ internal class SftpWriter private constructor(
                 return@io
             }
             var current = realRoot.path
+            var logicalPrefix = paths.path
             for (name in paths.segments(logical)) {
+                ensureActive()
+                logicalPrefix = child(logicalPrefix, name)
                 val next = child(current, name)
                 val attributes = lstatOrNull(next)
                 current = when (attributes?.type) {
@@ -205,8 +209,8 @@ internal class SftpWriter private constructor(
                     }
                     FileMode.Type.DIRECTORY -> next
                     FileMode.Type.SYMLINK -> {
-                        val target = real.locateLink(next, followLast = true)
-                        if (engine.stat(target).type != FileMode.Type.DIRECTORY) {
+                        val target = real.locate(logicalPrefix, followLast = true) { ensureActive() }
+                        if (lstatOrNull(target)?.type != FileMode.Type.DIRECTORY) {
                             throw SshException.Sftp(SftpFailure.AlreadyExists)
                         }
                         target
@@ -242,17 +246,13 @@ internal class SftpWriter private constructor(
 
     private class Target(val path: String, val attributes: FileAttributes?)
 
-    /** Follows symlinks at [logical] to the file a write replaces, or the name it creates. */
-    private fun resolveWriteTarget(logical: String): Target {
-        var current = realChild(logical)
-        var hops = 0
-        while (true) {
-            val attributes = lstatOrNull(current) ?: return Target(current, null)
-            if (attributes.type != FileMode.Type.SYMLINK) return Target(current, attributes)
-            // Up to MAX_SYMLINKS links are followed; the one after that is a loop.
-            if (++hops > RealPaths.MAX_SYMLINKS) throw SshException.Sftp(SftpFailure.Failed)
-            current = real.locateLink(current, followLast = false)
-        }
+    /** Follows symlinks across all segments of [logical] within a single [RealPaths.MAX_SYMLINKS] hop budget. */
+    private suspend fun resolveWriteTarget(logical: String): Target {
+        val context = currentCoroutineContext()
+        val resolved = real.locate(logical, followLast = true) { context.ensureActive() }
+        val attributes = lstatOrNull(resolved)
+        if (resolved == realRoot.path && attributes?.type != FileMode.Type.DIRECTORY) throw rejected()
+        return Target(resolved, attributes)
     }
 
     // Requests
@@ -294,7 +294,7 @@ internal class SftpWriter private constructor(
      * Renames [from] to [to]. Without [overwrite] an existing [to] fails. With it, `posix-rename`
      * replaces at once, or else the old [to] goes aside first (see the class comment).
      */
-    private fun replace(from: String, to: String, overwrite: Boolean) {
+    private suspend fun replace(from: String, to: String, overwrite: Boolean) {
         if (overwrite && engine.supportsServerExtension(POSIX_RENAME, OPENSSH)) {
             val charset = engine.subsystem.remoteCharset
             engine.newExtendedRequest("$POSIX_RENAME@$OPENSSH").putString(from, charset).putString(to, charset)
@@ -312,7 +312,7 @@ internal class SftpWriter private constructor(
     }
 
     /** The fallback without `posix-rename`, with POSIX `rename(2)` rules for folders. */
-    private fun moveAside(from: String, to: String, existing: FileAttributes, renameFailure: SFTPException) {
+    private suspend fun moveAside(from: String, to: String, existing: FileAttributes, renameFailure: SFTPException) {
         val movingFolder = engine.lstat(from).type == FileMode.Type.DIRECTORY
         val replacingFolder = existing.type == FileMode.Type.DIRECTORY
         if (movingFolder != replacingFolder) throw renameFailure
@@ -328,14 +328,19 @@ internal class SftpWriter private constructor(
         runCatching { if (replacingFolder) engine.removeDir(backup) else engine.remove(backup) }
     }
 
-    private fun removeEmptyFolder(path: String) {
+    private suspend fun removeEmptyFolder(path: String) {
         try {
             engine.removeDir(path)
         } catch (e: SFTPException) {
             // SFTP v3 has no status for this; the server says only FAILURE.
-            if (runCatching { childNames(path).isNotEmpty() }.getOrDefault(false)) {
-                throw SshException.Sftp(SftpFailure.NotEmpty)
+            val notEmpty = try {
+                childNames(path).isNotEmpty()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
             }
+            if (notEmpty) throw SshException.Sftp(SftpFailure.NotEmpty)
             throw e
         }
     }
@@ -355,11 +360,43 @@ internal class SftpWriter private constructor(
         engine.removeDir(folder)
     }
 
-    private fun childNames(folder: String): List<String> {
-        val names = engine.openDir(folder).use { dir -> dir.scan(null as RemoteResourceFilter?).map { it.name } }
+    private suspend fun childNames(folder: String): List<String> {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        var invalidName = false
+        val selector = RemoteResourceSelector { info ->
+            when {
+                !context.isActive -> RemoteResourceSelector.Result.BREAK
+                isInvalidEntryName(info.name) -> {
+                    invalidName = true
+                    RemoteResourceSelector.Result.BREAK
+                }
+                else -> RemoteResourceSelector.Result.ACCEPT
+            }
+        }
+        val names = engine.openDir(folder).use { dir -> dir.scan(selector).map { it.name } }
             .filter { it != "." && it != ".." }
-        if (names.any { it.isEmpty() || '/' in it || '\u0000' in it }) throw SshException.Sftp(SftpFailure.Failed)
+        context.ensureActive()
+        if (invalidName || names.any(::isInvalidEntryName)) throw SshException.Sftp(SftpFailure.Failed)
         return names
+    }
+
+    private fun isInvalidEntryName(name: String): Boolean {
+        if (name.isEmpty()) return true
+        var index = 0
+        while (index < name.length) {
+            val char = name[index]
+            when {
+                char == '/' || char == '\u0000' -> return true
+                char.isHighSurrogate() -> {
+                    if (index + 1 >= name.length || !name[index + 1].isLowSurrogate()) return true
+                    index++
+                }
+                char.isLowSurrogate() -> return true
+            }
+            index++
+        }
+        return false
     }
 
     // Errors

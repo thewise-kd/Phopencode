@@ -219,6 +219,29 @@ class SshjSftpClientTest {
     }
 
     @Test
+    fun `reader and writer share one resolved realRoot from openSftp`() = test {
+        val other = server.home.resolve("other").createDirectory()
+        work.resolve("from-work.txt").writeText("work")
+        other.resolve("from-other.txt").writeText("other")
+        val alias = server.home.resolve("alias")
+        alias.createSymbolicLinkPointingTo(work)
+
+        val client = session().openSftp("/alias").closeLater()
+        // Repoint the root symlink on the server BEFORE the first read happens.
+        java.nio.file.Files.delete(alias)
+        alias.createSymbolicLinkPointingTo(other)
+
+        // Because SftpReader shares the realRoot resolved once by SftpWriter.open, reads still stay
+        // pinned to the original realRoot (/work), matching writes, instead of following the repointed link.
+        assertEquals("work", client.read("from-work.txt", 1024).decodeToString())
+        assertFailure(SftpFailure.NotFound) { client.read("from-other.txt", 1024) }
+        client.writeAtomic("written.txt", bytes("pinned"))
+        assertEquals("pinned", work.resolve("written.txt").readText())
+        assertEquals("pinned", client.read("written.txt", 1024).decodeToString())
+        assertFalse(other.resolve("written.txt").exists())
+    }
+
+    @Test
     fun `a failing source fails the write with Sftp, its message redacted, and the target untouched`() = test {
         work.resolve("a.txt").writeText("old")
         val client = session().openSftp("/work").closeLater()
