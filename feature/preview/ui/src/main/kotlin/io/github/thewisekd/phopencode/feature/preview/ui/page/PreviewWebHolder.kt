@@ -58,9 +58,11 @@ internal class PreviewWebHolder(
     override var origin: PreviewOrigin? = null
         private set
 
+    @Volatile
     private var decider: (String) -> NavigationDecision = { NavigationDecision.Refuse }
     private var sink: (PageIntent) -> Unit = {}
     private var loadedId: Long? = null
+    private var loadedOrigin: PreviewOrigin? = null
     private var attached = false
     private var resumed = true
 
@@ -96,11 +98,19 @@ internal class PreviewWebHolder(
             release()
             return
         }
+        if (state.status == PageStatus.ConnectionLost) {
+            destroyWebView()
+            return
+        }
         if (webViewTooOld) return
         val load = state.load ?: return
         if (load.id == loadedId) return
+        if (state.origin != null && loadedOrigin != null && state.origin != loadedOrigin) {
+            destroyWebView()
+        }
         loadedId = load.id
         val view = webView ?: newWebView(context) ?: return
+        loadedOrigin = state.origin
         progress = 0
         // A user agent takes effect on the next load only, so the mode is set before each one.
         ViewportSettings.apply(view.settings, state.viewport, context)
@@ -136,11 +146,13 @@ internal class PreviewWebHolder(
     }
 
     /** [view] left the screen: paused, off its parent, and on the application, so no activity is kept. */
-    fun detach(view: View) {
+    fun detach(view: View) = detachView(view, pause = true)
+
+    private fun detachView(view: View, pause: Boolean) {
         val current = webView
         if (current != null && view === current) {
             attached = false
-            current.onPause()
+            if (pause) current.onPause()
         }
         (view.parent as? ViewGroup)?.removeView(view)
         (view.context as? MutableContextWrapper)?.let { it.baseContext = it.baseContext.applicationContext }
@@ -162,18 +174,20 @@ internal class PreviewWebHolder(
     /** Clears the WebView's data and destroys it, and forgets the last load. Idempotent. */
     fun release() {
         loadedId = null
+        loadedOrigin = null
         webViewTooOld = false
         destroyWebView()
     }
 
     /**
-     * Pauses and detaches the WebView while alive, clears its data and destroys it, keeping the
+     * Detaches (and pauses while alive) the WebView, clears its data and destroys it, keeping the
      * last load's id so that only a new load request makes a new WebView.
      */
-    private fun destroyWebView() {
+    private fun destroyWebView(pause: Boolean = true) {
         val view = webView ?: return
-        detach(view)
+        detachView(view, pause = pause)
         webView = null
+        loadedOrigin = null
         progress = LOADED
         pull = 0f
         PreviewWebViews.clearAndDestroy(view)
@@ -209,7 +223,8 @@ internal class PreviewWebHolder(
         }
         // The last load stays remembered: replaying it on a new WebView by itself could loop on a
         // page that keeps killing its renderer. The user's reload brings a new load request.
-        destroyWebView()
+        // Never invoke onPause() on a WebView whose renderer process has already exited.
+        destroyWebView(pause = false)
         sink(PageIntent.LoadFailed(LoadError.Network))
     }
 }

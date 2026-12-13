@@ -78,46 +78,44 @@ internal object PreviewWebViews {
         WebView.setWebContentsDebuggingEnabled(webContentsDebugging(context))
         val view = newView(context)
         try {
-            scripts.add(view, WebRtcBlock.SCRIPT, WebRtcBlock.ORIGIN_RULES)
-        } catch (unsupported: UnsupportedOperationException) {
-            view.destroy()
-            throw WebViewTooOld(unsupported)
+            try {
+                scripts.add(view, WebRtcBlock.SCRIPT, WebRtcBlock.ORIGIN_RULES)
+            } catch (unsupported: UnsupportedOperationException) {
+                throw WebViewTooOld(unsupported)
+            }
+            // Crash/LMK leftovers from an earlier preview (especially 127.0.0.1 cookies, which are not
+            // port-scoped) are wiped before anything of the new session loads (P16.2).
+            clearData(view, clearWebStorage)
+            try {
+                serviceWorkers.configure(
+                    allowFileAccess = false,
+                    allowContentAccess = false,
+                    blockNetworkLoads = false,
+                    client = PreviewServiceWorkerClient(host, passThrough),
+                )
+            } catch (unsupported: UnsupportedOperationException) {
+                throw WebViewTooOld(unsupported)
+            }
+            activeServiceWorker = ActiveServiceWorker(WeakReference(view), serviceWorkers)
+            isolate(view.settings)
+            view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            // The page's history and form state never go into the activity's saved state.
+            view.isSaveEnabled = false
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(view, false)
+            }
+            view.webViewClient = PreviewWebViewClient(host, passThrough)
+            view.webChromeClient = PreviewChromeClient(host)
+            view.setDownloadListener(PreviewDownloads(host))
+            view.onPull = host::pulled
+            view.onPullRelease = { host.send(PageIntent.Reload) }
+            return view
         } catch (failure: RuntimeException) {
-            view.destroy()
+            runCatching { blockServiceWorkersIfOwner(view) }
+            runCatching { view.destroy() }
             throw failure
         }
-        // Crash/LMK leftovers from an earlier preview (especially 127.0.0.1 cookies, which are not
-        // port-scoped) are wiped before anything of the new session loads (P16.2).
-        clearData(view, clearWebStorage)
-        try {
-            serviceWorkers.configure(
-                allowFileAccess = false,
-                allowContentAccess = false,
-                blockNetworkLoads = false,
-                client = PreviewServiceWorkerClient(host, passThrough),
-            )
-        } catch (unsupported: UnsupportedOperationException) {
-            view.destroy()
-            throw WebViewTooOld(unsupported)
-        } catch (failure: RuntimeException) {
-            view.destroy()
-            throw failure
-        }
-        activeServiceWorker = ActiveServiceWorker(WeakReference(view), serviceWorkers)
-        isolate(view.settings)
-        view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-        // The page's history and form state never go into the activity's saved state.
-        view.isSaveEnabled = false
-        CookieManager.getInstance().apply {
-            setAcceptCookie(true)
-            setAcceptThirdPartyCookies(view, false)
-        }
-        view.webViewClient = PreviewWebViewClient(host, passThrough)
-        view.webChromeClient = PreviewChromeClient(host)
-        view.setDownloadListener(PreviewDownloads(host))
-        view.onPull = host::pulled
-        view.onPullRelease = { host.send(PageIntent.Reload) }
-        return view
     }
 
     /** Whether the WebView may be debugged: only when the app itself is a debuggable build. */
@@ -169,10 +167,16 @@ internal object PreviewWebViews {
 
     /** Blocks Service Worker network loads if [view] owns the preview, clears data and destroys [view]. Main thread. */
     fun clearAndDestroy(view: WebView) {
-        blockServiceWorkersIfOwner(view)
-        clearData(view)
-        (view.parent as? ViewGroup)?.removeView(view)
-        view.destroy()
+        try {
+            blockServiceWorkersIfOwner(view)
+        } finally {
+            try {
+                clearData(view)
+            } finally {
+                (view.parent as? ViewGroup)?.removeView(view)
+                view.destroy()
+            }
+        }
     }
 
     private fun blockServiceWorkersIfOwner(view: WebView) {
@@ -215,8 +219,13 @@ internal object SystemServiceWorkerControl : ServiceWorkerControl {
         val settings = controller.serviceWorkerWebSettings
         settings.allowFileAccess = allowFileAccess
         settings.allowContentAccess = allowContentAccess
-        settings.blockNetworkLoads = blockNetworkLoads
-        controller.setServiceWorkerClient(client)
+        if (blockNetworkLoads) {
+            settings.blockNetworkLoads = true
+            controller.setServiceWorkerClient(client)
+        } else {
+            controller.setServiceWorkerClient(client)
+            settings.blockNetworkLoads = false
+        }
     }
 }
 

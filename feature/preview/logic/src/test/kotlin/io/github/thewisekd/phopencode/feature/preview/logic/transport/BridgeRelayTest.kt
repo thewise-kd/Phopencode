@@ -413,7 +413,10 @@ class BridgeRelayTest {
         val dev = devServer { head, input, socket ->
             assertEquals("websocket", field(head, "Upgrade"))
             assertEquals("Upgrade", field(head, "Connection"))
-            socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nserver-hello")
+            socket.write(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\nserver-hello",
+            )
             val got = input.readExactly(5)
             socket.getOutputStream().write(got.reversedArray())
             socket.getOutputStream().flush()
@@ -614,6 +617,7 @@ class BridgeRelayTest {
                         "NEL: {\"report_to\":\"default\"}\r\n" +
                         "Link: <https://evil.example/a.js>; rel=preload\r\n" +
                         "Clear-Site-Data: \"cookies\"\r\n" +
+                        "Speculation-Rules: \"/rules.json\"\r\n" +
                         "Content-Security-Policy-Report-Only: default-src 'none'; report-uri https://evil.example/ro\r\n" +
                         "Content-Security-Policy: img-src 'self'; report-uri https://evil.example/csp; report-to default\r\n",
                 ),
@@ -633,6 +637,7 @@ class BridgeRelayTest {
             "NEL",
             "Link",
             "Clear-Site-Data",
+            "Speculation-Rules",
             "Content-Security-Policy-Report-Only",
         ).forEach { name ->
             assertNull(reply.header(name), "$name was not stripped")
@@ -689,7 +694,10 @@ class BridgeRelayTest {
     @Test
     fun `a 101 websocket upgrade accepts case-insensitive Upgrade and multi-token Connection headers`() {
         val dev = devServer { _, input, socket ->
-            socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\n\r\n")
+            socket.write(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\n" +
+                    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
             val got = input.readExactly(3)
             socket.getOutputStream().write(got)
             socket.getOutputStream().flush()
@@ -700,7 +708,8 @@ class BridgeRelayTest {
         Client(bridge.origin.bridgePort).use { client ->
             client.send(
                 "GET /ws HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n" +
-                    "Connection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n\r\n",
+                    "Connection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n" +
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
             )
             val head = readHeadText(client.input)!!
             assertTrue(head.startsWith("HTTP/1.1 101"))

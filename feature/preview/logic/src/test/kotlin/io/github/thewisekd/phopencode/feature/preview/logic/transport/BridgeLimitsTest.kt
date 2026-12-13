@@ -177,28 +177,50 @@ class BridgeLimitsTest {
         val bridge = open(tunnel, BridgeLimits(maxHeadBytes = 1_024, maxHeaders = 10))
         val cookie = bridge.cookie()
         val host = bridge.hostHeader()
-        val cases = mapOf(
-            "NOT HTTP\r\n\r\n" to 400,
-            "GET / HTTP/2.0\r\nCookie: $cookie\r\n\r\n" to 505,
-            "GET / HTTP/1.0\r\nCookie: $cookie\r\n\r\n" to 505,
-            "GET ${bridge.entryTarget()} HTTP/1.0\r\n\r\n" to 505,
-            "GET / HTTP/1.0\r\n\r\n" to 505,
-            "GET http://example.com/ HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n\r\n" to 400,
-            "CONNECT localhost:22 HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n\r\n" to 405,
-            "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nX-Folded: a\r\n b\r\n\r\n" to 400,
-            "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nBad Name: a\r\n\r\n" to 400,
-            "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nX: a\u0000b\r\n\r\n" to 400,
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n" to 400,
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n" to 400,
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: gzip\r\n\r\n" to 501,
-            "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nX-Big: ${"a".repeat(2_000)}\r\n\r\n" to 431,
-            "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n" + (1..11).joinToString("") { "X-$it: v\r\n" } + "\r\n" to 431,
+        data class RequestCase(val label: String, val request: String, val expectedStatus: Int)
+
+        val cases = listOf(
+            RequestCase("not HTTP", "NOT HTTP\r\n\r\n", 400),
+            RequestCase("HTTP/2.0 with cookie", "GET / HTTP/2.0\r\nCookie: $cookie\r\n\r\n", 505),
+            RequestCase("HTTP/1.0 with cookie", "GET / HTTP/1.0\r\nCookie: $cookie\r\n\r\n", 505),
+            RequestCase("HTTP/1.0 entry target", "GET ${bridge.entryTarget()} HTTP/1.0\r\n\r\n", 505),
+            RequestCase("HTTP/1.0 bare request", "GET / HTTP/1.0\r\n\r\n", 505),
+            RequestCase("absolute-form target", "GET http://example.com/ HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n\r\n", 400),
+            RequestCase("CONNECT method", "CONNECT localhost:22 HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n\r\n", 405),
+            RequestCase("obs-fold header", "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nX-Folded: a\r\n b\r\n\r\n", 400),
+            RequestCase("space in header name", "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nBad Name: a\r\n\r\n", 400),
+            RequestCase("NUL in header value", "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nX: a\u0000b\r\n\r\n", 400),
+            RequestCase(
+                "Content-Length with Transfer-Encoding",
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                400,
+            ),
+            RequestCase(
+                "conflicting duplicate Content-Length",
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+                400,
+            ),
+            RequestCase(
+                "unsupported Transfer-Encoding gzip",
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: gzip\r\n\r\n",
+                501,
+            ),
+            RequestCase(
+                "oversized header value",
+                "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nX-Big: ${"a".repeat(2_000)}\r\n\r\n",
+                431,
+            ),
+            RequestCase(
+                "too many headers",
+                "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n" + (1..11).joinToString("") { "X-$it: v\r\n" } + "\r\n",
+                431,
+            ),
         )
-        cases.forEach { (request, status) ->
+        cases.forEach { case ->
             Client(bridge.origin.bridgePort).use { client ->
-                client.send(request)
-                assertEquals(status, client.reply().status, request)
-                assertTrue(client.isClosedByPeer(), request)
+                client.send(case.request)
+                assertEquals(case.expectedStatus, client.reply().status, case.label)
+                assertTrue(client.isClosedByPeer(), case.label)
             }
         }
         assertEquals(0, tunnel.created.get())
@@ -414,21 +436,21 @@ class BridgeLimitsTest {
         val host = bridge.hostHeader()
         val otherPort = if (port == 65535) port - 1 else port + 1
         val badRequests = listOf(
-            "GET / HTTP/1.1\r\nCookie: $cookie\r\n\r\n",
-            "GET ${bridge.entryTarget()} HTTP/1.1\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: evil.example:$port\r\nCookie: $cookie\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: localhost:$port\r\nCookie: $cookie\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $cookie\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: 127.0.0.1:$otherPort\r\nCookie: $cookie\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: $host\r\nHost: $host\r\nCookie: $cookie\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: $host, $host\r\nCookie: $cookie\r\n\r\n",
-            "GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: evil.example:$port\r\n\r\n",
+            "missing Host with cookie" to "GET / HTTP/1.1\r\nCookie: $cookie\r\n\r\n",
+            "missing Host on entry target" to "GET ${bridge.entryTarget()} HTTP/1.1\r\n\r\n",
+            "wrong Host domain" to "GET / HTTP/1.1\r\nHost: evil.example:$port\r\nCookie: $cookie\r\n\r\n",
+            "localhost instead of 127.0.0.1" to "GET / HTTP/1.1\r\nHost: localhost:$port\r\nCookie: $cookie\r\n\r\n",
+            "missing port in Host" to "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $cookie\r\n\r\n",
+            "wrong port in Host" to "GET / HTTP/1.1\r\nHost: 127.0.0.1:$otherPort\r\nCookie: $cookie\r\n\r\n",
+            "duplicate Host header" to "GET / HTTP/1.1\r\nHost: $host\r\nHost: $host\r\nCookie: $cookie\r\n\r\n",
+            "comma-separated Host header" to "GET / HTTP/1.1\r\nHost: $host, $host\r\nCookie: $cookie\r\n\r\n",
+            "wrong Host on entry target" to "GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: evil.example:$port\r\n\r\n",
         )
-        badRequests.forEach { request ->
+        badRequests.forEach { (label, request) ->
             Client(port).use { client ->
                 client.send(request)
-                assertEquals(400, client.reply().status, request)
-                assertTrue(client.isClosedByPeer(), request)
+                assertEquals(400, client.reply().status, label)
+                assertTrue(client.isClosedByPeer(), label)
             }
         }
         assertEquals(0, tunnel.created.get())
@@ -450,19 +472,28 @@ class BridgeLimitsTest {
         val cookie = bridge.cookie()
         val host = bridge.hostHeader()
         val badRequests = listOf(
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: , chunked\r\n\r\n0\r\n\r\n",
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: chunked, \r\n\r\n0\r\n\r\n",
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: \r\n\r\n",
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: \r\n\r\n0\r\n\r\n",
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 2, 2\r\n\r\nhi",
-            "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi",
+            "leading empty Transfer-Encoding token" to
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: , chunked\r\n\r\n0\r\n\r\n",
+            "trailing empty Transfer-Encoding token" to
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: chunked, \r\n\r\n0\r\n\r\n",
+            "blank Transfer-Encoding value" to
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: \r\n\r\n",
+            "second blank Transfer-Encoding header" to
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: \r\n\r\n0\r\n\r\n",
+            "repeated chunked Transfer-Encoding" to
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+            "non-final chunked Transfer-Encoding" to
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n",
+            "comma-separated Content-Length" to
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 2, 2\r\n\r\nhi",
+            "duplicate identical Content-Length" to
+                "POST / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi",
         )
-        badRequests.forEach { request ->
+        badRequests.forEach { (label, request) ->
             Client(bridge.origin.bridgePort).use { client ->
                 client.send(request)
-                assertEquals(400, client.reply().status, request)
-                assertTrue(client.isClosedByPeer(), request)
+                assertEquals(400, client.reply().status, label)
+                assertTrue(client.isClosedByPeer(), label)
             }
         }
         assertEquals(0, tunnel.created.get())
@@ -476,6 +507,7 @@ class BridgeLimitsTest {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, \r\n\r\n0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\n\r\nok",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
         )
@@ -484,6 +516,50 @@ class BridgeLimitsTest {
             val bridge = open(TestTunnel(dev.port))
             assertEquals(502, get(bridge, bridge.cookie()).status, answer)
             assertEquals(BridgeProblem.MalformedResponse, bridge.nextProblem(), answer)
+        }
+    }
+
+    @Test
+    fun `bodyless HEAD and 204 responses with malformed framing are refused`() {
+        data class BodylessCase(val label: String, val method: String, val answer: String)
+
+        val cases = listOf(
+            BodylessCase(
+                "HEAD duplicate Content-Length",
+                "HEAD",
+                "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            ),
+            BodylessCase(
+                "HEAD Content-Length with Transfer-Encoding",
+                "HEAD",
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            ),
+            BodylessCase(
+                "204 duplicate Content-Length",
+                "GET",
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            ),
+            BodylessCase(
+                "204 empty Transfer-Encoding",
+                "GET",
+                "HTTP/1.1 204 No Content\r\nTransfer-Encoding: \r\n\r\n",
+            ),
+            BodylessCase(
+                "204 non-final chunked Transfer-Encoding",
+                "GET",
+                "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+            ),
+        )
+        cases.forEach { case ->
+            val dev = devServer { _, _, socket -> socket.write(case.answer) }
+            val bridge = open(TestTunnel(dev.port))
+            val cookie = bridge.cookie()
+            Client(bridge.origin.bridgePort).use { client ->
+                client.send("${case.method} / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
+                assertEquals(502, client.reply(head = case.method == "HEAD").status, case.label)
+                assertTrue(client.isClosedByPeer(), case.label)
+            }
+            assertEquals(BridgeProblem.MalformedResponse, bridge.nextProblem(), case.label)
         }
     }
 
@@ -529,8 +605,70 @@ class BridgeLimitsTest {
     }
 
     @Test
+    fun `Expect 100-continue counts the bridge's own 100 toward the five informational head limit`() {
+        // Four upstream 100s plus the bridge's own 100 = 5 total: allowed.
+        val devOk = devServer { head, input, socket ->
+            input.readExactly(headers(head).single { it.first.equals("Content-Length", true) }.second.toInt())
+            repeat(4) { socket.write("HTTP/1.1 100 Continue\r\n\r\n") }
+            socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        }
+        val bridgeOk = open(TestTunnel(devOk.port))
+        val cookieOk = bridgeOk.cookie()
+        Client(bridgeOk.origin.bridgePort).use { client ->
+            client.send(
+                "POST / HTTP/1.1\r\nHost: ${bridgeOk.hostHeader()}\r\nCookie: $cookieOk\r\n" +
+                    "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+            )
+            assertEquals(100, client.reply().status)
+            client.send("hi")
+            var interim = 1
+            var reply = client.reply()
+            while (reply.status in 100..199) {
+                interim++
+                reply = client.reply()
+            }
+            assertEquals(5, interim)
+            assertEquals(200, reply.status)
+            assertEquals("ok", reply.text)
+        }
+
+        // Five upstream 100s plus the bridge's own 100 = 6 total: rejected after 5 informational heads.
+        val devTooMany = devServer { head, input, socket ->
+            input.readExactly(headers(head).single { it.first.equals("Content-Length", true) }.second.toInt())
+            repeat(5) { socket.write("HTTP/1.1 100 Continue\r\n\r\n") }
+            socket.write("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nnever")
+        }
+        val bridgeTooMany = open(TestTunnel(devTooMany.port))
+        val cookieTooMany = bridgeTooMany.cookie()
+        Client(bridgeTooMany.origin.bridgePort).use { client ->
+            client.send(
+                "POST / HTTP/1.1\r\nHost: ${bridgeTooMany.hostHeader()}\r\nCookie: $cookieTooMany\r\n" +
+                    "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+            )
+            assertEquals(100, client.reply().status)
+            client.send("hi")
+            var interim = 1
+            var reply = client.reply()
+            while (reply.status in 100..199) {
+                interim++
+                assertTrue(interim <= 5, "More than 5 informational responses were relayed")
+                reply = client.reply()
+            }
+            assertEquals(5, interim)
+            assertEquals(502, reply.status)
+            assertTrue(client.isClosedByPeer())
+        }
+        assertEquals(BridgeProblem.MalformedResponse, bridgeTooMany.nextProblem())
+    }
+
+    @Test
     fun `a 101 Switching Protocols response is refused unless both request and response upgrade to websocket`() {
         data class UpgradeCase(val name: String, val request: (host: String, cookie: String) -> String, val response: String)
+
+        val validKey = "dGhlIHNhbXBsZSBub25jZQ=="
+        val validAccept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        val validWsHeaders = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: $validKey\r\nSec-WebSocket-Version: 13\r\n"
+        val validWsReply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $validAccept\r\n\r\n"
 
         val cases = listOf(
             UpgradeCase(
@@ -543,44 +681,130 @@ class BridgeLimitsTest {
             UpgradeCase(
                 name = "non-GET websocket upgrade",
                 request = { host, cookie ->
-                    "POST /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n"
+                    "POST /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n${validWsHeaders}Content-Length: 0\r\n\r\n"
                 },
-                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                response = validWsReply,
             ),
             UpgradeCase(
                 name = "upstream 101 missing Upgrade header",
                 request = { host, cookie ->
-                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
                 },
-                response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
+                response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $validAccept\r\n\r\n",
             ),
             UpgradeCase(
                 name = "upstream 101 missing Connection Upgrade token",
                 request = { host, cookie ->
-                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
                 },
-                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $validAccept\r\n\r\n",
             ),
             UpgradeCase(
                 name = "upstream 101 switches to h2c instead of websocket",
                 request = { host, cookie ->
-                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
                 },
-                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $validAccept\r\n\r\n",
             ),
             UpgradeCase(
                 name = "upstream 101 names extra protocol alongside websocket",
                 request = { host, cookie ->
-                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
                 },
-                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket, h2c\r\nConnection: Upgrade\r\n\r\n",
+                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket, h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $validAccept\r\n\r\n",
             ),
             UpgradeCase(
                 name = "GET websocket upgrade carrying a request body",
                 request = { host, cookie ->
-                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 2\r\n\r\nhi"
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n${validWsHeaders}Content-Length: 2\r\n\r\nhi"
+                },
+                response = validWsReply,
+            ),
+            UpgradeCase(
+                name = "request missing Sec-WebSocket-Key",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                },
+                response = validWsReply,
+            ),
+            UpgradeCase(
+                name = "request with malformed Sec-WebSocket-Key",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+                        "Sec-WebSocket-Key: not-sixteen-bytes\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                },
+                response = validWsReply,
+            ),
+            UpgradeCase(
+                name = "request with duplicate Sec-WebSocket-Key",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+                        "Sec-WebSocket-Key: $validKey\r\nSec-WebSocket-Key: $validKey\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                },
+                response = validWsReply,
+            ),
+            UpgradeCase(
+                name = "request missing Sec-WebSocket-Version",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+                        "Sec-WebSocket-Key: $validKey\r\n\r\n"
+                },
+                response = validWsReply,
+            ),
+            UpgradeCase(
+                name = "request with wrong Sec-WebSocket-Version",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+                        "Sec-WebSocket-Key: $validKey\r\nSec-WebSocket-Version: 12\r\n\r\n"
+                },
+                response = validWsReply,
+            ),
+            UpgradeCase(
+                name = "upstream 101 missing Sec-WebSocket-Accept",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
                 },
                 response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            ),
+            UpgradeCase(
+                name = "upstream 101 with mismatched Sec-WebSocket-Accept",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
+                },
+                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+            ),
+            UpgradeCase(
+                name = "upstream 101 with duplicate Sec-WebSocket-Accept",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
+                },
+                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: $validAccept\r\nSec-WebSocket-Accept: $validAccept\r\n\r\n",
+            ),
+            UpgradeCase(
+                name = "upstream HTTP/1.0 101 response",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
+                },
+                response = "HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: $validAccept\r\n\r\n",
+            ),
+            UpgradeCase(
+                name = "request with conflicting Connection close and upgrade",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: close, upgrade\r\nUpgrade: websocket\r\n" +
+                        "Sec-WebSocket-Key: $validKey\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                },
+                response = validWsReply,
+            ),
+            UpgradeCase(
+                name = "upstream 101 with conflicting Connection close and upgrade",
+                request = { host, cookie ->
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n$validWsHeaders\r\n"
+                },
+                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: close, upgrade\r\n" +
+                    "Sec-WebSocket-Accept: $validAccept\r\n\r\n",
             ),
         )
 
@@ -598,6 +822,50 @@ class BridgeLimitsTest {
     }
 
     @Test
+    fun `a client that half-closes an upload early still receives an early response from the dev server`() {
+        val dev = devServer { _, input, socket ->
+            assertEquals("hello", String(input.readExactly(5)))
+            // Wait for EOF forwarded from the bridge after the client half-closes output early,
+            // then send an early error response.
+            assertEquals(-1, input.read())
+            socket.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 12\r\nConnection: close\r\n\r\nearly answer")
+        }
+        val bridge = open(TestTunnel(dev.port))
+        val cookie = bridge.cookie()
+        Client(bridge.origin.bridgePort).use { client ->
+            client.send(
+                "POST /upload HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n" +
+                    "Content-Length: 1000\r\n\r\nhello",
+            )
+            client.socket.shutdownOutput()
+            val reply = client.reply()
+            assertEquals(400, reply.status)
+            assertEquals("early answer", reply.text)
+            assertTrue(client.isClosedByPeer())
+        }
+
+        // Even when the dev server answers without Connection: close, the early answer still
+        // reaches the client and the bridge closes the half-closed connection afterward.
+        val devKeepAlive = devServer { _, input, socket ->
+            assertEquals("hello", String(input.readExactly(5)))
+            socket.write("HTTP/1.1 413 Content Too Large\r\nContent-Length: 8\r\n\r\ntoo much")
+        }
+        val bridgeKeepAlive = open(TestTunnel(devKeepAlive.port))
+        val cookieKeepAlive = bridgeKeepAlive.cookie()
+        Client(bridgeKeepAlive.origin.bridgePort).use { client ->
+            client.send(
+                "POST /upload HTTP/1.1\r\nHost: ${bridgeKeepAlive.hostHeader()}\r\nCookie: $cookieKeepAlive\r\n" +
+                    "Content-Length: 1000\r\n\r\nhello",
+            )
+            client.socket.shutdownOutput()
+            val reply = client.reply()
+            assertEquals(413, reply.status)
+            assertEquals("too much", reply.text)
+            assertTrue(client.isClosedByPeer())
+        }
+    }
+
+    @Test
     fun `a client that trickles a Content-Length request body is cut at the upload deadline and frees its slot`() {
         val dev = devServer { head, input, socket ->
             if (head.startsWith("POST")) {
@@ -608,10 +876,14 @@ class BridgeLimitsTest {
             }
         }
         val bridge = open(TestTunnel(dev.port), BridgeLimits(maxConnections = 1, clientIdleMillis = 400))
-        val cookie = bridge.cookie()
-        Thread.sleep(200)
+        lateinit var cookie: String
 
         Client(bridge.origin.bridgePort).use { trickler ->
+            trickler.send("GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
+            val entry = trickler.reply()
+            assertEquals(302, entry.status)
+            cookie = entry.header("Set-Cookie")!!.substringBefore(';')
+
             trickler.send("POST /upload HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nContent-Length: 10000\r\n\r\n")
             val started = System.currentTimeMillis()
             var sent = 0
@@ -651,10 +923,14 @@ class BridgeLimitsTest {
             }
         }
         val bridge = open(TestTunnel(dev.port), BridgeLimits(maxConnections = 1, clientIdleMillis = 400))
-        val cookie = bridge.cookie()
-        Thread.sleep(200)
+        lateinit var cookie: String
 
         Client(bridge.origin.bridgePort).use { trickler ->
+            trickler.send("GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
+            val entry = trickler.reply()
+            assertEquals(302, entry.status)
+            cookie = entry.header("Set-Cookie")!!.substringBefore(';')
+
             trickler.send("POST /upload HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nTransfer-Encoding: chunked\r\n\r\n")
             val started = System.currentTimeMillis()
             var sent = 0

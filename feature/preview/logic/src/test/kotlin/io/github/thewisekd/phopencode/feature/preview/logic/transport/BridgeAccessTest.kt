@@ -345,23 +345,25 @@ class BridgeAccessTest {
 
     @Test
     fun `CONNECT and non-origin-form targets carrying the entry secret are rejected before enter runs`() {
+        data class TargetCase(val label: String, val request: String, val expectedStatus: Int)
+
         val bridge = open()
         val secret = secretOf(bridge)
         val host = bridge.hostHeader()
         val cases = listOf(
-            "CONNECT evil.example:443?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n" to 405,
-            "GET http://evil.example/?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n" to 400,
-            "GET evil.example/?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n" to 400,
-            "OPTIONS *?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n" to 400,
+            TargetCase("CONNECT authority-form", "CONNECT evil.example:443?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n", 405),
+            TargetCase("GET absolute-form", "GET http://evil.example/?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n", 400),
+            TargetCase("GET bare host target", "GET evil.example/?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n", 400),
+            TargetCase("OPTIONS asterisk with query", "OPTIONS *?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n", 400),
         )
-        cases.forEach { (request, expectedStatus) ->
+        cases.forEach { case ->
             Client(bridge.origin.bridgePort).use { client ->
-                client.send(request)
+                client.send(case.request)
                 val reply = client.reply()
-                assertEquals(expectedStatus, reply.status, request)
-                assertNull(reply.header("Location"), request)
-                assertNull(reply.header("Set-Cookie"), request)
-                assertTrue(client.isClosedByPeer(), request)
+                assertEquals(case.expectedStatus, reply.status, case.label)
+                assertNull(reply.header("Location"), case.label)
+                assertNull(reply.header("Set-Cookie"), case.label)
+                assertTrue(client.isClosedByPeer(), case.label)
             }
         }
         assertNothingReachedTheTunnel()
@@ -373,20 +375,20 @@ class BridgeAccessTest {
         val secret = secretOf(bridge)
         val host = bridge.hostHeader()
         val targets = listOf(
-            "//evil.example/?${BridgeSecret.PARAM}=$secret",
-            "//evil.example?${BridgeSecret.PARAM}=$secret",
-            "/\\evil.example/?${BridgeSecret.PARAM}=$secret",
-            "/\\evil.example?${BridgeSecret.PARAM}=$secret",
+            "double-slash with path" to "//evil.example/?${BridgeSecret.PARAM}=$secret",
+            "double-slash without trailing slash" to "//evil.example?${BridgeSecret.PARAM}=$secret",
+            "slash-backslash with path" to "/\\evil.example/?${BridgeSecret.PARAM}=$secret",
+            "slash-backslash without trailing slash" to "/\\evil.example?${BridgeSecret.PARAM}=$secret",
         )
         listOf("GET", "HEAD").forEach { method ->
-            targets.forEach { target ->
+            targets.forEach { (label, target) ->
                 Client(bridge.origin.bridgePort).use { client ->
                     client.send("$method $target HTTP/1.1\r\nHost: $host\r\n\r\n")
                     val reply = client.reply(head = method == "HEAD")
-                    assertEquals(400, reply.status, "$method $target")
-                    assertNull(reply.header("Location"), "$method $target")
-                    assertNull(reply.header("Set-Cookie"), "$method $target")
-                    assertTrue(client.isClosedByPeer(), "$method $target")
+                    assertEquals(400, reply.status, "$method $label")
+                    assertNull(reply.header("Location"), "$method $label")
+                    assertNull(reply.header("Set-Cookie"), "$method $label")
+                    assertTrue(client.isClosedByPeer(), "$method $label")
                 }
             }
         }
@@ -400,19 +402,46 @@ class BridgeAccessTest {
         val cookie = cookieOf(bridge)
         val host = bridge.hostHeader()
         val requests = listOf(
-            "POST /submit?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\n\r\n",
-            "PUT /item?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\n\r\n",
-            "DELETE /item?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n",
-            "POST /submit?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 0\r\n\r\n",
+            "POST without cookie" to "POST /submit?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\n\r\n",
+            "PUT without cookie" to "PUT /item?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\n\r\n",
+            "DELETE without cookie" to "DELETE /item?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n",
+            "POST with cookie and URL secret" to
+                "POST /submit?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 0\r\n\r\n",
         )
-        requests.forEach { request ->
+        requests.forEach { (label, request) ->
             Client(bridge.origin.bridgePort).use { client ->
                 client.send(request)
                 val reply = client.reply()
-                assertEquals(403, reply.status, request)
-                assertNull(reply.header("Location"), request)
-                assertNull(reply.header("Set-Cookie"), request)
-                assertTrue(client.isClosedByPeer(), request)
+                assertEquals(403, reply.status, label)
+                assertNull(reply.header("Location"), label)
+                assertNull(reply.header("Set-Cookie"), label)
+                assertTrue(client.isClosedByPeer(), label)
+            }
+        }
+        assertNothingReachedTheTunnel()
+    }
+
+    @Test
+    fun `a valid entry GET with malformed framing is rejected without issuing Location or Set-Cookie`() {
+        val bridge = open()
+        val secret = secretOf(bridge)
+        val host = bridge.hostHeader()
+        val requests = listOf(
+            "duplicate Content-Length" to
+                "GET /?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            "empty Transfer-Encoding" to
+                "GET /?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nTransfer-Encoding: \r\n\r\n",
+            "Content-Length with Transfer-Encoding" to
+                "GET /?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        requests.forEach { (label, request) ->
+            Client(bridge.origin.bridgePort).use { client ->
+                client.send(request)
+                val reply = client.reply()
+                assertEquals(400, reply.status, label)
+                assertNull(reply.header("Location"), label)
+                assertNull(reply.header("Set-Cookie"), label)
+                assertTrue(client.isClosedByPeer(), label)
             }
         }
         assertNothingReachedTheTunnel()

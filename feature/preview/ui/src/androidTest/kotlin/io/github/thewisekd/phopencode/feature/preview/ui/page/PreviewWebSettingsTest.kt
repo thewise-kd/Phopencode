@@ -12,6 +12,7 @@ import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerController
 import android.webkit.SslErrorHandler
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -248,6 +249,23 @@ class PreviewWebSettingsTest {
 
         assertTrue(onMain { client.onRenderProcessGone(view, detail) })
         assertEquals(listOf<WebView>(view), host.renderersGone.toList())
+    }
+
+    @Test
+    fun serviceWorkersDisableFileAndContentAccessAndBlockNetworkLoadsOnTeardown() {
+        val swView = onMain { previewWebView(host, site) }
+        try {
+            val swSettings = onMain { ServiceWorkerController.getInstance().serviceWorkerWebSettings }
+            assertFalse(onMain { swSettings.allowFileAccess })
+            assertFalse(onMain { swSettings.allowContentAccess })
+            assertFalse(onMain { swSettings.blockNetworkLoads })
+        } finally {
+            onMain { PreviewWebViews.clearAndDestroy(swView) }
+        }
+        val afterClose = onMain { ServiceWorkerController.getInstance().serviceWorkerWebSettings }
+        assertFalse(onMain { afterClose.allowFileAccess })
+        assertFalse(onMain { afterClose.allowContentAccess })
+        assertTrue(onMain { afterClose.blockNetworkLoads })
     }
 
     private fun contextWithFlags(flags: Int): Context = object : ContextWrapper(targetContext) {

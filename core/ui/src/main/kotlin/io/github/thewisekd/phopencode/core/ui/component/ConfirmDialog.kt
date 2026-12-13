@@ -12,6 +12,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -69,13 +70,15 @@ fun ConfirmDialog(
             )
         },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag(CONFIRM_DIALOG_BODY_TAG)
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                Text(text = message, style = MaterialTheme.typography.bodyMedium)
+            key(message) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(CONFIRM_DIALOG_BODY_TAG)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(text = message, style = MaterialTheme.typography.bodyMedium)
+                }
             }
         },
         confirmButton = {

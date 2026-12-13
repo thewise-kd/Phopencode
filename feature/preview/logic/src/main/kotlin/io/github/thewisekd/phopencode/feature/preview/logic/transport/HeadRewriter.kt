@@ -62,9 +62,9 @@ internal class HeadRewriter(bridgePort: Int, private val devPort: Int, private v
      * The response head for the WebView: loopback `Location`s on the dev port point back to the
      * preview origin, a `Set-Cookie` of the bridge's own cookie is dropped, out-of-band reporting
      * and egress headers (`Reporting-Endpoints`, `Report-To`, `NEL`, `Link`, `Clear-Site-Data`,
-     * `Content-Security-Policy-Report-Only`) are stripped, `report-uri` and `report-to` directives
-     * are stripped from any upstream `Content-Security-Policy` header while keeping its other
-     * directives, the bridge's policy is added to every final response, [DNS_PREFETCH_OFF]
+     * `Speculation-Rules`, `Content-Security-Policy-Report-Only`) are stripped, `report-uri` and
+     * `report-to` directives are stripped from any upstream `Content-Security-Policy` header while
+     * keeping its other directives, the bridge's policy is added to every final response, [DNS_PREFETCH_OFF]
      * replaces the page's own prefetch control on every response, and [close] ends the connection
      * after it.
      */
@@ -208,6 +208,7 @@ internal class HeadRewriter(bridgePort: Int, private val devPort: Int, private v
             "nel",
             "link",
             "clear-site-data",
+            "speculation-rules",
             "content-security-policy-report-only",
             DNS_PREFETCH_CONTROL,
         )

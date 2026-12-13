@@ -38,11 +38,23 @@ internal object NavigationPolicy {
 
     /**
      * The path, query and fragment of [url] when it is on [origin], with the bridge's secret
-     * parameter dropped from the query; null when it is not on [origin].
+     * parameter dropped from the query; null when it is not on [origin] or exceeds [MAX_URL_LENGTH].
+     * Parses without [URI.toASCIIString] NFC normalization so decomposed Unicode paths keep their
+     * exact characters.
      */
     fun pathOn(origin: PreviewOrigin, url: String): String? {
-        val uri = parseHttp(url)?.takeIf { isOn(origin, it) } ?: return null
+        val uri = parseRawHttp(url, maxLength = MAX_URL_LENGTH)?.takeIf { isOn(origin, it) } ?: return null
         return pathOf(uri)
+    }
+
+    /**
+     * Whether [url] is a valid `http` address on [origin], regardless of length: used when a page
+     * finishes loading an overlong URL on the preview origin that should not be stored in the
+     * address bar.
+     */
+    fun isOnOrigin(origin: PreviewOrigin, url: String): Boolean {
+        val uri = parseRawHttp(url, maxLength = null) ?: return false
+        return isOn(origin, uri)
     }
 
     /** [uri]'s raw path (`/` when empty), query without the secret and fragment, each only when non-empty. */
@@ -66,16 +78,7 @@ internal object NavigationPolicy {
      * [URI.toASCIIString] (blocking BiDi control spoofing) and bounded to [MAX_URL_LENGTH], or null.
      */
     fun parseHttp(url: String): URI? {
-        if (url.length > MAX_URL_LENGTH) return null
-        if (url.any { it.isWhitespace() || it.isISOControl() }) return null
-        val scheme = SCHEME.find(url)?.value?.dropLast(1)?.lowercase() ?: return null
-        if (scheme != "http" && scheme != "https") return null
-        val parsed = try {
-            URI(url)
-        } catch (_: URISyntaxException) {
-            return null
-        }
-        if (parsed.isOpaque || parsed.host.isNullOrEmpty()) return null
+        val parsed = parseRawHttp(url, maxLength = MAX_URL_LENGTH) ?: return null
         val ascii = parsed.toASCIIString()
         if (ascii.length > MAX_URL_LENGTH) return null
         val canonical = try {
@@ -85,6 +88,38 @@ internal object NavigationPolicy {
         }
         if (canonical.isOpaque || canonical.host.isNullOrEmpty()) return null
         return canonical
+    }
+
+    private fun parseRawHttp(url: String, maxLength: Int?): URI? {
+        if (maxLength != null && url.length > maxLength) return null
+        if (hasUnpairedSurrogate(url)) return null
+        if (url.any { it.isWhitespace() || it.isISOControl() }) return null
+        val scheme = SCHEME.find(url)?.value?.dropLast(1)?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val parsed = try {
+            URI(url)
+        } catch (_: URISyntaxException) {
+            return null
+        }
+        if (parsed.isOpaque || parsed.host.isNullOrEmpty()) return null
+        return parsed
+    }
+
+    /** Rejects lone high/low UTF-16 surrogates before [URI.toASCIIString] can choke on them. */
+    private fun hasUnpairedSurrogate(text: String): Boolean {
+        var index = 0
+        while (index < text.length) {
+            val char = text[index]
+            when {
+                char.isHighSurrogate() -> {
+                    if (index + 1 >= text.length || !text[index + 1].isLowSurrogate()) return true
+                    index += 2
+                }
+                char.isLowSurrogate() -> return true
+                else -> index++
+            }
+        }
+        return false
     }
 
     fun isOn(origin: PreviewOrigin, uri: URI): Boolean =

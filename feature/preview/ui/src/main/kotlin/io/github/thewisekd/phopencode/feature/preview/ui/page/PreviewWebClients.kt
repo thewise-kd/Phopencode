@@ -26,6 +26,7 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleLeve
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadError
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationDecision
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewOrigin
 import java.io.ByteArrayInputStream
 
 /** The status a refused request gets; the page sees a failed request, not a page. */
@@ -46,6 +47,15 @@ internal fun refusedResponse(): WebResourceResponse = WebResourceResponse(
     emptyMap(),
     ByteArrayInputStream(ByteArray(0)),
 )
+
+/**
+ * The active preview origin only while the page logic still allows it synchronously via [PreviewWebHost.decide],
+ * closing the race where composition has not yet cleared [PreviewWebHost.origin] after the bridge closes.
+ */
+private fun PreviewWebHost.liveOrigin(): PreviewOrigin? {
+    val current = origin ?: return null
+    return current.takeIf { decide("${current.url}/") == NavigationDecision.Allow }
+}
 
 /**
  * The preview's [WebViewClient]: keeps the WebView on the bridge's origin and reports what happens
@@ -74,7 +84,8 @@ internal class PreviewWebViewClient(
 ) : WebViewClient() {
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val url = request.url.toString()
-        if (RequestGate.mayFetch(url, host.origin)) return passThrough(request)
+        val origin = host.liveOrigin()
+        if (origin != null && RequestGate.mayFetch(url, origin)) return passThrough(request)
         host.send(PageIntent.Report(refusedEntry(url)))
         return refusedResponse()
     }
@@ -209,8 +220,8 @@ internal class PreviewChromeClient(private val host: PreviewWebHost) : WebChrome
 
 /**
  * Enforces [RequestGate.mayFetch] for Service Worker fetches across the process (P16.2). Any
- * request off the active preview origin, or any request while no preview origin is active, is
- * answered with an empty 403 and reported to the console.
+ * request off the active preview origin, or any request while the page logic no longer allows that
+ * origin, is answered with an empty 403 and reported to the console.
  */
 internal class PreviewServiceWorkerClient(
     private val host: PreviewWebHost,
@@ -218,7 +229,7 @@ internal class PreviewServiceWorkerClient(
 ) : ServiceWorkerClient() {
     override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
         val url = request.url?.toString().orEmpty()
-        val origin = host.origin
+        val origin = host.liveOrigin()
         if (origin != null && RequestGate.mayFetch(url, origin)) return passThrough(request)
         host.send(PageIntent.Report(refusedEntry(url)))
         return refusedResponse()

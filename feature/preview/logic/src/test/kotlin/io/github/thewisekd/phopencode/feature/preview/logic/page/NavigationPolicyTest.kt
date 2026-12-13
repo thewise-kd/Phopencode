@@ -5,6 +5,7 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationD
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewOrigin
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -147,5 +148,50 @@ class NavigationPolicyTest {
         assertTrue(expandsPastLimit.length < NavigationPolicy.MAX_URL_LENGTH)
         assertNull(NavigationPolicy.parseHttp(expandsPastLimit))
         assertEquals(NavigationDecision.Refuse, NavigationPolicy.decide(origin, expandsPastLimit))
+    }
+
+    @Test
+    fun `unpaired UTF-16 surrogates are refused while valid surrogate pairs are accepted`() {
+        listOf(
+            "lone high at end" to "https://example.com/\uD800",
+            "lone high before ASCII" to "https://example.com/\uD800a",
+            "lone low" to "https://example.com/\uDC00",
+            "swapped surrogate pair" to "https://example.com/\uDC00\uD800",
+            "same-origin lone high" to "${origin.url}/\uD800",
+        ).forEach { (label, url) ->
+            assertNull(NavigationPolicy.parseHttp(url), label)
+            assertEquals(NavigationDecision.Refuse, NavigationPolicy.decide(origin, url), label)
+            assertNull(NavigationPolicy.pathOn(origin, url), label)
+        }
+
+        val emoji = "\uD83D\uDE00"
+        val externalEmoji = "https://example.com/$emoji"
+        assertEquals(
+            NavigationDecision.AskExternal(ExternalLink("https://example.com/%F0%9F%98%80")),
+            NavigationPolicy.decide(origin, externalEmoji),
+        )
+        assertEquals("/$emoji", NavigationPolicy.pathOn(origin, "${origin.url}/$emoji"))
+    }
+
+    @Test
+    fun `same-origin pathOn keeps decomposed Unicode without NFC normalization`() {
+        val nfdPath = "/cafe\u0301?q=e\u0301#a\u0301"
+        assertEquals(nfdPath, NavigationPolicy.pathOn(origin, "${origin.url}$nfdPath"))
+    }
+
+    @Test
+    fun `isOnOrigin recognizes overlong URLs on the origin and rejects off-origin or malformed ones`() {
+        val overlongOnOrigin = "${origin.url}/app?blob=" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH)
+        assertTrue(NavigationPolicy.isOnOrigin(origin, overlongOnOrigin))
+        assertNull(NavigationPolicy.pathOn(origin, overlongOnOrigin))
+
+        listOf(
+            "https://example.com/" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH),
+            "http://127.0.0.1:${origin.bridgePort}@evil.example/" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH),
+            "http://127.0.0.1:${origin.bridgePort + 1}/" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH),
+            "${origin.url}/\uD800",
+        ).forEach { url ->
+            assertFalse(NavigationPolicy.isOnOrigin(origin, url), url)
+        }
     }
 }

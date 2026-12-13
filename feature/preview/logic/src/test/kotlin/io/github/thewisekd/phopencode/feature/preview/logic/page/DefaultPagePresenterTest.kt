@@ -212,6 +212,49 @@ class DefaultPagePresenterTest {
     }
 
     @Test
+    fun `an overlong finished URL on the origin marks the page loaded and entered without storing it`() = runTest {
+        val presenter = opened()
+        val origin = bridges.opened.single().origin
+        val overlongOnOrigin = "${origin.url}/app?blob=" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH)
+
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/", presenter.state.value.addressText)
+
+        // The session is marked entered, so Reload reloads the safe currentPath instead of re-entering,
+        // and never loads the overlong URL.
+        presenter.onIntent(PageIntent.Reload)
+        assertEquals("${origin.url}/", presenter.state.value.load?.url)
+        assertEquals("/", presenter.state.value.addressText)
+
+        // Navigating to a normal path then finishing an overlong URL preserves the previous safe path.
+        presenter.onIntent(PageIntent.LoadFinished("${origin.url}/before"))
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+        presenter.onIntent(PageIntent.Reload)
+        assertEquals("${origin.url}/before", presenter.state.value.load?.url)
+    }
+
+    @Test
+    fun `an overlong finished URL off the origin changes nothing`() = runTest {
+        val presenter = opened()
+        val origin = bridges.opened.single().origin
+
+        listOf(
+            "https://example.com/" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH),
+            "http://127.0.0.1:${origin.bridgePort}@evil.example/" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH),
+        ).forEach { url ->
+            presenter.onIntent(PageIntent.LoadFinished(url))
+            assertEquals(PageStatus.Opening, presenter.status)
+            assertEquals("/", presenter.state.value.addressText)
+        }
+    }
+
+    @Test
     fun `a new navigation from a loaded page is opening again`() = runTest {
         val presenter = loaded()
 

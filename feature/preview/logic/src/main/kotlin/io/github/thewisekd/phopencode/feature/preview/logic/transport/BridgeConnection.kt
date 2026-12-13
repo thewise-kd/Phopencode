@@ -10,6 +10,8 @@ import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -150,7 +152,7 @@ internal class BridgeConnection(
 
     private fun relay(request: RequestHead, framing: Framing, continueFirst: Boolean): Boolean {
         val head = rewriter.request(request)
-        val upgrade = request.method == "GET" && framing == Framing.None && isWebSocketUpgrade(request.headers)
+        val expectedWebSocketAccept = webSocketAcceptFor(request, framing)
         while (true) {
             val link = upstream ?: connect() ?: return false
             upstream = link
@@ -171,10 +173,12 @@ internal class BridgeConnection(
             }
             link.used = true
             var upload: Upload? = null
+            var sentContinue = false
             if (framing != Framing.None) {
                 if (continueFirst) {
                     toClient.write(rewriter.own(CONTINUE, "Continue"))
                     toClient.flush()
+                    sentContinue = true
                 }
                 upload = Upload(framing, link).also { activeUpload = it }
             }
@@ -199,7 +203,14 @@ internal class BridgeConnection(
                 }
                 return upstreamFailed(upload)
             }
-            return respond(request, link, lines, upgrade, upload)
+            return respond(
+                request = request,
+                link = link,
+                first = lines,
+                expectedWebSocketAccept = expectedWebSocketAccept,
+                upload = upload,
+                initialInformational = if (sentContinue) 1 else 0,
+            )
         }
     }
 
@@ -235,10 +246,26 @@ internal class BridgeConnection(
                     // read; reading it keeps its own timeout.
                     failure = error
                     runCatching { link.socket.shutdownOutput() }
+                } catch (error: SocketTimeoutException) {
+                    // The client hit its idle timeout or upload deadline: close both sockets at
+                    // once so a trickling client frees its connection slot even if upstream hangs.
+                    failure = error
+                    runCatching { link.socket.close() }
+                    runCatching { client.close() }
+                } catch (error: EOFException) {
+                    // The client half-closed output early: signal EOF upstream and stop reading the
+                    // client without closing client output, so an early upstream answer still
+                    // reaches the client before exchange() closes the connection.
+                    failure = error
+                    runCatching { link.socket.shutdownOutput() }
+                    runCatching { client.shutdownInput() }
+                } catch (error: HttpViolation) {
+                    failure = error
+                    runCatching { link.socket.close() }
                 } catch (error: Exception) {
                     failure = error
                     runCatching { link.socket.close() }
-                    if (error !is HttpViolation) runCatching { client.close() }
+                    runCatching { client.shutdownInput() }
                 } finally {
                     finished.countDown()
                 }
@@ -269,13 +296,20 @@ internal class BridgeConnection(
         }
     }
 
-    private fun respond(request: RequestHead, link: Upstream, first: List<String>, upgrade: Boolean, upload: Upload?): Boolean {
+    private fun respond(
+        request: RequestHead,
+        link: Upstream,
+        first: List<String>,
+        expectedWebSocketAccept: String?,
+        upload: Upload?,
+        initialInformational: Int,
+    ): Boolean {
         var response = try {
             parseResponse(first)
         } catch (violation: HttpViolation) {
             return badResponse(violation)
         }
-        var informational = 0
+        var informational = initialInformational
         while (response.status in INFORMATIONAL && response.status != SWITCHING_PROTOCOLS) {
             if (++informational > MAX_INFORMATIONAL) return badResponse(HttpViolation(HttpViolation.Kind.Malformed))
             if (response.status != EARLY_HINTS) {
@@ -299,7 +333,12 @@ internal class BridgeConnection(
         }
         if (response.status == SWITCHING_PROTOCOLS) {
             // The raw relay reads the client from here on, so an upload must be over by now.
-            if (!upgrade || !isWebSocketUpgrade(response.headers) || (upload != null && !upload.completed(0))) {
+            if (expectedWebSocketAccept == null ||
+                response.version != HTTP_11 ||
+                !isWebSocketUpgrade(response.headers) ||
+                !matchesWebSocketAccept(response.headers, expectedWebSocketAccept) ||
+                (upload != null && !upload.completed(0))
+            ) {
                 return badResponse(HttpViolation(HttpViolation.Kind.Malformed))
             }
             toClient.write(rewriter.response(response, close = false))
@@ -517,12 +556,48 @@ internal class BridgeConnection(
     private fun isSafeEntryTarget(target: String): Boolean =
         target.startsWith("/") && !target.startsWith("//") && !target.startsWith("/\\")
 
-    /** Whether [headers] request or confirm a `websocket` protocol upgrade. */
+    /**
+     * Expected RFC 6455 `Sec-WebSocket-Accept` value for [request] when it is a valid WebSocket
+     * upgrade request (`GET`, no body, `Upgrade: websocket`, `Connection: upgrade` without `close`,
+     * single `Sec-WebSocket-Version: 13`, single canonical 16-byte base64 `Sec-WebSocket-Key`);
+     * null otherwise.
+     */
+    private fun webSocketAcceptFor(request: RequestHead, framing: Framing): String? {
+        if (request.method != "GET" || framing != Framing.None || !isWebSocketUpgrade(request.headers)) return null
+        if (request.headers.values("Sec-WebSocket-Version") != listOf(WEBSOCKET_VERSION)) return null
+        val keys = request.headers.values("Sec-WebSocket-Key")
+        if (keys.size != 1) return null
+        val key = keys.single()
+        if (!isValidWebSocketKey(key)) return null
+        val digest = MessageDigest.getInstance("SHA-1")
+            .digest((key + WEBSOCKET_GUID).toByteArray(Charsets.US_ASCII))
+        return Base64.getEncoder().encodeToString(digest)
+    }
+
+    /** A canonical standard Base64 encoding of 16 random bytes (24 ASCII chars). */
+    private fun isValidWebSocketKey(key: String): Boolean {
+        if (key.length != WEBSOCKET_KEY_LENGTH) return false
+        val decoded = try {
+            Base64.getDecoder().decode(key)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        return decoded.size == WEBSOCKET_KEY_BYTES && Base64.getEncoder().encodeToString(decoded) == key
+    }
+
+    /** Whether [headers] carry a single `Sec-WebSocket-Accept` matching [expected]. */
+    private fun matchesWebSocketAccept(headers: List<Header>, expected: String): Boolean {
+        val accepts = headers.values("Sec-WebSocket-Accept")
+        return accepts.size == 1 && accepts.single() == expected
+    }
+
+    /** Whether [headers] request or confirm a `websocket` protocol upgrade without `Connection: close`. */
     private fun isWebSocketUpgrade(headers: List<Header>): Boolean {
         val upgrades = headers.values("Upgrade")
         if (upgrades.isEmpty()) return false
         val protocols = upgrades.flatMap { it.split(',') }.map { it.trim(' ', '\t').lowercase() }
-        return protocols == listOf(WEBSOCKET) && UPGRADE_TOKEN in headers.tokens("Connection")
+        val connection = headers.tokens("Connection")
+        return protocols == listOf(WEBSOCKET) && UPGRADE_TOKEN in connection && "close" !in connection
     }
 
     /** Requests are HTTP/1.1 only, so only `Connection: close` ends the connection. */
@@ -549,6 +624,10 @@ internal class BridgeConnection(
         val SAFE_METHODS = setOf("GET", "HEAD", "OPTIONS")
         val ENTRY_METHODS = setOf("GET", "HEAD")
         const val WEBSOCKET = "websocket"
+        const val WEBSOCKET_VERSION = "13"
+        const val WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        const val WEBSOCKET_KEY_BYTES = 16
+        const val WEBSOCKET_KEY_LENGTH = 24
         const val UPGRADE_TOKEN = "upgrade"
         const val MAX_INFORMATIONAL = 5
         const val NANOS_PER_MILLI = 1_000_000L

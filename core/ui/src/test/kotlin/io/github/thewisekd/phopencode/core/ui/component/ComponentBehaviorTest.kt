@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -476,7 +477,8 @@ class ComponentBehaviorTest {
     @Test
     fun `a long message scrolls vertically and keeps the host and action buttons on screen`() {
         var confirmed = 0
-        val longUrl = "https://docs.example.invalid/" + (1..120).joinToString("/") { "segment-$it" }
+        val host = "docs.example.invalid"
+        val longUrl = "https://$host/" + (1..120).joinToString("/") { "segment-$it" }
         compose.setThemedContent(fontScale = 2f) {
             ConfirmDialog(
                 title = SCREEN_TITLE,
@@ -494,6 +496,23 @@ class ComponentBehaviorTest {
         assertEquals(0f, range.value(), "the start of the message (where the host sits) stays at top")
 
         val bodyBounds = body.fetchSemanticsNode().boundsInRoot
+        val messageNode = compose.onNodeWithText(longUrl, useUnmergedTree = true).assertIsDisplayed()
+        val layout = messageNode.textLayout()
+        assertTrue(host in layout.layoutInput.text.text, "the rendered dialog message must contain the host")
+        val textOrigin = messageNode.fetchSemanticsNode().positionInRoot
+        val hostStart = longUrl.indexOf(host)
+        val hostEnd = hostStart + host.length - 1
+        val hostBoxes = (hostStart..hostEnd).map { layout.getBoundingBox(it) }
+        val hostTop = textOrigin.y + hostBoxes.minOf { it.top }
+        val hostBottom = textOrigin.y + hostBoxes.maxOf { it.bottom }
+        val hostLeft = textOrigin.x + hostBoxes.minOf { it.left }
+        val hostRight = textOrigin.x + hostBoxes.maxOf { it.right }
+        assertTrue(
+            hostTop >= bodyBounds.top - 1f && hostBottom <= bodyBounds.bottom + 1f &&
+                hostLeft >= bodyBounds.left - 1f && hostRight <= bodyBounds.right + 1f,
+            "host bounds ($hostLeft,$hostTop..$hostRight,$hostBottom) must lie inside visible body $bodyBounds",
+        )
+
         val confirm = compose.onNodeWithText(CONFIRM).assertIsDisplayed().assertTouchHeightIsAtLeast(touchTarget)
         val cancel = compose.onNodeWithText(CANCEL).assertIsDisplayed().assertTouchHeightIsAtLeast(touchTarget)
         assertTrue(
@@ -512,5 +531,52 @@ class ComponentBehaviorTest {
 
         confirm.performClick()
         compose.runOnIdle { assertEquals(1, confirmed) }
+    }
+
+    @Test
+    fun `replacing a long dialog message resets the scroll position to the top`() {
+        val firstMessage = "https://first.example.invalid/" + (1..120).joinToString("/") { "a-$it" }
+        val secondHost = "second.example.invalid"
+        val secondMessage = "https://$secondHost/" + (1..120).joinToString("/") { "b-$it" }
+        val currentMessage = mutableStateOf(firstMessage)
+
+        compose.setThemedContent(fontScale = 2f) {
+            ConfirmDialog(
+                title = SCREEN_TITLE,
+                message = currentMessage.value,
+                onConfirm = {},
+                onDismiss = {},
+            )
+        }
+        compose.waitForIdle()
+
+        val body = compose.onNodeWithTag(CONFIRM_DIALOG_BODY_TAG).assertIsDisplayed()
+        body.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 1_000_000f) }
+        compose.waitForIdle()
+        val scrolled = body.fetchSemanticsNode().config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
+        assertTrue(scrolled != null && scrolled.value() > 0f, "first message must scroll down before replacement")
+
+        compose.runOnUiThread { currentMessage.value = secondMessage }
+        compose.waitForIdle()
+
+        val nextBody = compose.onNodeWithTag(CONFIRM_DIALOG_BODY_TAG).assertIsDisplayed()
+        val reset = nextBody.fetchSemanticsNode().config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
+        assertTrue(reset != null && reset.maxValue() > 0f, "replacement message must scroll vertically: $reset")
+        assertEquals(0f, reset.value(), "replacement message must reset scroll offset to top")
+
+        val bodyBounds = nextBody.fetchSemanticsNode().boundsInRoot
+        val messageNode = compose.onNodeWithText(secondMessage, useUnmergedTree = true).assertIsDisplayed()
+        val layout = messageNode.textLayout()
+        assertTrue(secondHost in layout.layoutInput.text.text)
+        val textOrigin = messageNode.fetchSemanticsNode().positionInRoot
+        val hostStart = secondMessage.indexOf(secondHost)
+        val hostEnd = hostStart + secondHost.length - 1
+        val hostBoxes = (hostStart..hostEnd).map { layout.getBoundingBox(it) }
+        val hostTop = textOrigin.y + hostBoxes.minOf { it.top }
+        val hostBottom = textOrigin.y + hostBoxes.maxOf { it.bottom }
+        assertTrue(
+            hostTop >= bodyBounds.top - 1f && hostBottom <= bodyBounds.bottom + 1f,
+            "replacement host ($hostTop..$hostBottom) must lie inside visible body (${bodyBounds.top}..${bodyBounds.bottom})",
+        )
     }
 }

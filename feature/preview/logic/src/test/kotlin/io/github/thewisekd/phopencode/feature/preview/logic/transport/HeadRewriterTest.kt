@@ -89,6 +89,8 @@ class HeadRewriterTest {
             Header("Link", "<https://evil.example/preload.js>; rel=preload; as=script"),
             Header("link", "<https://evil.example/icon.png>; rel=preconnect"),
             Header("Clear-Site-Data", "\"cookies\", \"storage\""),
+            Header("Speculation-Rules", "\"/rules.json\""),
+            Header("speculation-rules", "\"https://evil.example/rules.json\""),
             Header("Content-Security-Policy-Report-Only", "default-src 'none'; report-uri https://evil.example/csp"),
             Header("Cache-Control", "no-cache"),
         )
@@ -102,6 +104,7 @@ class HeadRewriterTest {
             "nel",
             "link",
             "clear-site-data",
+            "speculation-rules",
             "content-security-policy-report-only",
         ).forEach { forbidden ->
             assertEquals(emptyList(), names.filter { it == forbidden }, "Header $forbidden survived")

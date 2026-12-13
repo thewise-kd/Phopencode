@@ -1,5 +1,12 @@
 package io.github.thewisekd.phopencode.feature.preview.ui.page
 
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.activity.ComponentActivity
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleKind
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadError
@@ -7,8 +14,12 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
+
+private const val TAP_HOLD_MS = 50L
+private const val TAP_RETRY_MS = 250L
 
 /** Another port of the phone's loopback: another app's server, or an older bridge. */
 private val OTHER_PORT_URL = "http://127.0.0.1:${TEST_ORIGIN.bridgePort + 1}/other.png"
@@ -38,6 +49,10 @@ class PreviewWebIsolationTest {
                 <a id="external" href="$EXTERNAL">docs</a>
                 <a id="intent" href="$INTENT">app</a>
                 <a id="same" href="/landed">same</a>
+            """.trimIndent(),
+            "/tap-external" to """
+                <title>tap-external</title>
+                <a id="external" href="$EXTERNAL" style="position:fixed;inset:0;display:block;">docs</a>
             """.trimIndent(),
             "/landed" to "<title>landed</title>",
         ),
@@ -71,13 +86,79 @@ class PreviewWebIsolationTest {
 
     @Test
     fun anotherHttpsAddressAsksAndTheWebViewStays() {
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            lateinit var activityView: RecordingWebView
+            scenario.onActivity { activity ->
+                activityView = PreviewWebViews.create(activity, host, site::serve) { RecordingWebView(it) } as RecordingWebView
+                activity.setContentView(
+                    activityView,
+                    ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            }
+            try {
+                loadAndWait(activityView, "/tap-external", "tap-external")
+                waitUntil("the WebView is attached and laid out") {
+                    activityView.isAttachedToWindow && activityView.width > 0 && activityView.height > 0
+                }
+                val deadline = System.currentTimeMillis() + WAIT_MS
+                while (!host.intents.contains(PageIntent.RequestExternal(EXTERNAL))) {
+                    if (System.currentTimeMillis() > deadline) {
+                        fail("Timed out waiting until a user tap asks for confirmation")
+                    }
+                    tapCenter(activityView)
+                    Thread.sleep(TAP_RETRY_MS)
+                }
+
+                assertEquals(TEST_ORIGIN.url + "/tap-external", onMain { activityView.url })
+                assertTrue(site.requested.none { it.startsWith(EXTERNAL) })
+            } finally {
+                onMain { PreviewWebViews.clearAndDestroy(activityView) }
+            }
+        }
+    }
+
+    @Test
+    fun scriptedExternalNavigationWithoutGestureIsRefused() {
         loadAndWait(view, "/links", "links")
 
         evaluate(view, "document.getElementById('external').click()")
-        waitUntil("the address waits for confirmation") { host.intents.contains(PageIntent.RequestExternal(EXTERNAL)) }
+        waitUntil("the scripted external navigation is refused") { host.refused().contains(EXTERNAL) }
 
+        assertTrue(host.intents.none { it is PageIntent.RequestExternal })
         assertEquals(TEST_ORIGIN.url + "/links", onMain { view.url })
         assertTrue(site.requested.none { it.startsWith(EXTERNAL) })
+    }
+
+    private fun tapCenter(target: WebView) {
+        val downTime = SystemClock.uptimeMillis()
+        onMain {
+            val x = target.width / 2f
+            val y = target.height / 2f
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            try {
+                target.dispatchTouchEvent(down)
+            } finally {
+                down.recycle()
+            }
+        }
+        Thread.sleep(TAP_HOLD_MS)
+        onMain {
+            val x = target.width / 2f
+            val y = target.height / 2f
+            val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            try {
+                target.dispatchTouchEvent(up)
+            } finally {
+                up.recycle()
+            }
+        }
     }
 
     @Test

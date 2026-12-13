@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.feature.preview.ui.page
 import android.content.Context
 import android.net.Uri
 import android.webkit.CookieManager
+import android.webkit.ServiceWorkerClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -10,6 +11,7 @@ import android.webkit.WebViewDatabase
 import androidx.test.core.app.ApplicationProvider
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleKind
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ExternalLink
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadError
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadRequest
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationDecision
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
@@ -28,6 +30,7 @@ import org.robolectric.shadows.ShadowCookieManager
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -102,8 +105,10 @@ class PreviewWebIsolationUnitTest {
     private class RecordingView(
         context: Context,
         private val events: MutableList<String>,
+        private val onLoadUrl: (String) -> Unit = {},
     ) : PreviewWebView(context) {
         override fun loadUrl(url: String) {
+            onLoadUrl(url)
             events += "load:$url"
         }
 
@@ -215,6 +220,45 @@ class PreviewWebIsolationUnitTest {
     }
 
     @Test
+    fun `stale host origin after bridge close is refused by ServiceWorkerClient and WebViewClient`() {
+        val host = FakeHost(origin = ORIGIN)
+        val serviceWorkers = FakeServiceWorkerControl()
+        val passed = mutableListOf<String>()
+        val view = PreviewWebViews.create(
+            context = context,
+            host = host,
+            passThrough = { req ->
+                passed += req.url.toString()
+                WebResourceResponse("text/plain", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream("ok".toByteArray()))
+            },
+            scripts = FakeDocumentStartScripts(),
+            serviceWorkers = serviceWorkers,
+        )
+        val swClient = assertNotNull(serviceWorkers.last).client
+        val webClient = view.webViewClient as PreviewWebViewClient
+
+        // Simulate bridge closing while the screen is backgrounded: presenter.decide() stops allowing
+        // the origin synchronously before Compose SideEffect clears host.origin.
+        host.decision = { NavigationDecision.Refuse }
+        assertEquals(ORIGIN, host.origin, "precondition: host.origin is still stale")
+
+        val swUrl = "${ORIGIN.url}/sw.js"
+        val swResponse = assertNotNull(swClient.shouldInterceptRequest(FakeRequest(swUrl)))
+        assertEquals(403, swResponse.statusCode)
+        assertTrue(swResponse.data.readBytes().isEmpty())
+
+        val pageUrl = "${ORIGIN.url}/index.html"
+        val webResponse = assertNotNull(webClient.shouldInterceptRequest(view, FakeRequest(pageUrl)))
+        assertEquals(403, webResponse.statusCode)
+        assertTrue(webResponse.data.readBytes().isEmpty())
+
+        assertTrue(passed.isEmpty(), "stale origin must never pass requests through")
+        assertEquals(listOf(swUrl, pageUrl), host.refused())
+
+        PreviewWebViews.clearAndDestroy(view)
+    }
+
+    @Test
     fun `unsupported ServiceWorkerController destroys the view and throws WebViewTooOld`() {
         val events = mutableListOf<String>()
         val host = FakeHost()
@@ -233,6 +277,65 @@ class PreviewWebIsolationUnitTest {
         }
 
         assertTrue("destroy" in events)
+    }
+
+    @Test
+    fun `create destroys the WebView if pre-session wipe throws`() {
+        val events = mutableListOf<String>()
+        val host = FakeHost()
+
+        assertFailsWith<IllegalStateException> {
+            PreviewWebViews.create(
+                context = context,
+                host = host,
+                scripts = FakeDocumentStartScripts(),
+                serviceWorkers = FakeServiceWorkerControl(),
+                clearWebStorage = { throw IllegalStateException("storage unavailable") },
+                newView = { RecordingView(it, events) },
+            )
+        }
+
+        assertTrue("destroy" in events, "leaked WebView must be destroyed when clearData throws: $events")
+    }
+
+    @Test
+    fun `clearAndDestroy still clears data and destroys WebView if ServiceWorkerController shutdown throws`() {
+        val events = mutableListOf<String>()
+        val host = FakeHost()
+        var configureCalls = 0
+        val failingOnTeardown = object : ServiceWorkerControl {
+            override fun configure(
+                allowFileAccess: Boolean,
+                allowContentAccess: Boolean,
+                blockNetworkLoads: Boolean,
+                client: ServiceWorkerClient,
+            ) {
+                configureCalls++
+                if (blockNetworkLoads) throw IllegalStateException("controller teardown failed")
+            }
+        }
+        val view = PreviewWebViews.create(
+            context = context,
+            host = host,
+            scripts = FakeDocumentStartScripts(),
+            serviceWorkers = failingOnTeardown,
+            newView = { RecordingView(it, events) },
+        )
+        val cookies = CookieManager.getInstance()
+        cookies.setCookie(ORIGIN.url, "session=1; path=/")
+        assertTrue(cookies.hasCookies(), "precondition: cookie stored")
+        events.clear()
+
+        assertFailsWith<IllegalStateException> {
+            PreviewWebViews.clearAndDestroy(view)
+        }
+
+        assertEquals(2, configureCalls)
+        assertFalse(cookies.hasCookies(), "cookies must still be cleared when SW teardown throws")
+        assertTrue("clearCache:true" in events, "cache must still be cleared: $events")
+        assertTrue("destroy" in events, "WebView must still be destroyed: $events")
+        assertTrue(shadowOf(view).wasClearHistoryCalled())
+        assertTrue(shadowOf(view).wasClearFormDataCalled())
     }
 
     // External-link gesture and redirect enforcement
@@ -303,6 +406,12 @@ class PreviewWebIsolationUnitTest {
         db.setHttpAuthUsernamePassword("127.0.0.1:40001", "preview", "user", "placeholder-pass")
         assertTrue(db.hasHttpAuthUsernamePassword(), "precondition: stale HTTP auth exists")
 
+        var hadCookiesAtLoad: Boolean? = null
+        var cookieAtLoad: String? = "unset"
+        var hadHttpAuthAtLoad: Boolean? = null
+        var clearCacheCalledAtLoad: Boolean? = null
+        var clearWebStorageCalledAtLoad: Boolean? = null
+
         val holder = PreviewWebHolder { viewContext, host ->
             PreviewWebViews.create(
                 context = viewContext,
@@ -310,7 +419,15 @@ class PreviewWebIsolationUnitTest {
                 scripts = FakeDocumentStartScripts(),
                 serviceWorkers = FakeServiceWorkerControl(),
                 clearWebStorage = { events += "clearWebStorage" },
-                newView = { RecordingView(it, events) },
+                newView = {
+                    RecordingView(it, events) {
+                        hadCookiesAtLoad = cookies.hasCookies()
+                        cookieAtLoad = cookies.getCookie("http://127.0.0.1:40001")
+                        hadHttpAuthAtLoad = db.hasHttpAuthUsernamePassword()
+                        clearCacheCalledAtLoad = "clearCache:true" in events
+                        clearWebStorageCalledAtLoad = "clearWebStorage" in events
+                    }
+                },
             )
         }
         val state = PageState(
@@ -323,6 +440,11 @@ class PreviewWebIsolationUnitTest {
         holder.sync(context, state)
 
         val view = assertNotNull(holder.webView)
+        assertEquals(false, hadCookiesAtLoad, "stale 127.0.0.1 cookies must already be cleared when loadUrl runs")
+        assertNull(cookieAtLoad, "stale loopback cookie must be null when loadUrl runs")
+        assertEquals(false, hadHttpAuthAtLoad, "database HTTP auth must already be cleared when loadUrl runs")
+        assertEquals(true, clearCacheCalledAtLoad, "HTTP cache must already be cleared when loadUrl runs")
+        assertEquals(true, clearWebStorageCalledAtLoad, "web storage must already be cleared when loadUrl runs")
         assertFalse(cookies.hasCookies(), "stale 127.0.0.1 cookies must be cleared before first load")
         assertNull(cookies.getCookie("http://127.0.0.1:40001"))
         assertTrue(cookies.acceptCookie(), "first-party cookies stay enabled for the new session")
@@ -340,6 +462,114 @@ class PreviewWebIsolationUnitTest {
         assertTrue(clearStorageIndex in 0 until loadIndex, "web storage wipe must happen before loadUrl: $events")
 
         holder.release()
+    }
+
+    @Test
+    fun `reconnecting after connection loss or to a new bridge origin recreates WebView and wipes cookies`() {
+        val events = mutableListOf<String>()
+        val cookies = CookieManager.getInstance()
+        val cookiesSeenAtLoad = mutableListOf<Boolean>()
+        var created = 0
+        val holder = PreviewWebHolder { viewContext, host ->
+            created++
+            PreviewWebViews.create(
+                context = viewContext,
+                host = host,
+                scripts = FakeDocumentStartScripts(),
+                serviceWorkers = FakeServiceWorkerControl(),
+                clearWebStorage = { events += "clearWebStorage:$created" },
+                newView = {
+                    RecordingView(it, events) {
+                        cookiesSeenAtLoad += cookies.hasCookies()
+                    }
+                },
+            )
+        }
+        val firstOrigin = PreviewOrigin(41234)
+        val secondOrigin = PreviewOrigin(41235)
+
+        // Initial load creates view #1.
+        holder.sync(
+            context,
+            PageState(port = 5173, status = PageStatus.Opening, origin = firstOrigin, load = LoadRequest(1, "${firstOrigin.url}/")),
+        )
+        val firstView = assertNotNull(holder.webView)
+        assertEquals(1, created)
+
+        // Same-origin reload reuses view #1 without recreating it.
+        holder.sync(
+            context,
+            PageState(port = 5173, status = PageStatus.Opening, origin = firstOrigin, load = LoadRequest(2, "${firstOrigin.url}/page2")),
+        )
+        assertSame(firstView, holder.webView)
+        assertEquals(1, created)
+
+        // ConnectionLost destroys view #1 so a reconnect creates view #2 and runs pre-session wipe.
+        cookies.setCookie(firstOrigin.url, "session=from-first; path=/")
+        assertTrue(cookies.hasCookies())
+        holder.sync(context, PageState(port = 5173, status = PageStatus.ConnectionLost, origin = null, load = null))
+        assertNull(holder.webView)
+        assertFalse(cookies.hasCookies(), "connection loss must wipe cookies")
+
+        // Even if a stale cookie appeared before reconnect, opening the new session wipes before loadUrl.
+        cookies.setCookie(firstOrigin.url, "session=leftover; path=/")
+        holder.sync(
+            context,
+            PageState(port = 5173, status = PageStatus.Opening, origin = firstOrigin, load = LoadRequest(3, "${firstOrigin.url}/")),
+        )
+        val secondView = assertNotNull(holder.webView)
+        assertNotEquals(firstView, secondView)
+        assertEquals(2, created)
+        assertEquals(false, cookiesSeenAtLoad.last(), "reconnect after ConnectionLost must wipe cookies before loadUrl")
+
+        // Direct origin change without seeing ConnectionLost also recreates the WebView and wipes cookies.
+        cookies.setCookie(firstOrigin.url, "session=from-second; path=/")
+        assertTrue(cookies.hasCookies())
+        holder.sync(
+            context,
+            PageState(port = 5173, status = PageStatus.Opening, origin = secondOrigin, load = LoadRequest(4, "${secondOrigin.url}/")),
+        )
+        val thirdView = assertNotNull(holder.webView)
+        assertNotEquals(secondView, thirdView)
+        assertEquals(3, created)
+        assertEquals(false, cookiesSeenAtLoad.last(), "origin change must wipe cookies before loadUrl")
+
+        holder.release()
+    }
+
+    @Test
+    fun `renderGone destroys the dead WebView without calling onPause`() {
+        val events = mutableListOf<String>()
+        val sent = mutableListOf<PageIntent>()
+        val holder = PreviewWebHolder { viewContext, host ->
+            PreviewWebViews.create(
+                context = viewContext,
+                host = host,
+                scripts = FakeDocumentStartScripts(),
+                serviceWorkers = FakeServiceWorkerControl(),
+                newView = { RecordingView(it, events) },
+            )
+        }
+        holder.bind(ORIGIN, { sent += it }, { NavigationDecision.Allow })
+        holder.sync(
+            context,
+            PageState(port = 5173, status = PageStatus.Opening, origin = ORIGIN, load = LoadRequest(1, "${ORIGIN.url}/")),
+        )
+        val view = assertNotNull(holder.webView)
+        holder.attach(view, context)
+        events.clear()
+
+        holder.renderGone(view)
+
+        assertNull(holder.webView)
+        assertFalse("pause" in events, "renderGone must not call onPause() on a dead WebView: $events")
+        assertTrue("destroy" in events, "renderGone must destroy the dead WebView: $events")
+        assertEquals(listOf<PageIntent>(PageIntent.LoadFailed(LoadError.Network)), sent)
+
+        // A subsequent Compose onRelease detach for the dead view must not invoke onPause() either.
+        events.clear()
+        holder.detach(view)
+        assertFalse("pause" in events, "detaching a dead view after renderGone must not call onPause(): $events")
     }
 
     // PreviewWebHolder lifecycle (attach/detach and pause/resume)
