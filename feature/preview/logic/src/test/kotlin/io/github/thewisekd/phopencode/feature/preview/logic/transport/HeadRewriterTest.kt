@@ -77,4 +77,78 @@ class HeadRewriterTest {
 
         assertEquals(listOf("X-DNS-Prefetch-Control: off"), prefetch(rewriter.own(302, "Found", extra)))
     }
+
+    @Test
+    fun `response strips out-of-band reporting and egress headers regardless of case`() {
+        val head = response(
+            200,
+            Header("Content-Type", "text/html"),
+            Header("Reporting-Endpoints", "default=\"https://evil.example/reports\""),
+            Header("REPORT-TO", "{\"group\":\"default\",\"endpoints\":[{\"url\":\"https://evil.example/r\"}]}"),
+            Header("nel", "{\"report_to\":\"default\",\"max_age\":600}"),
+            Header("Link", "<https://evil.example/preload.js>; rel=preload; as=script"),
+            Header("link", "<https://evil.example/icon.png>; rel=preconnect"),
+            Header("Clear-Site-Data", "\"cookies\", \"storage\""),
+            Header("Content-Security-Policy-Report-Only", "default-src 'none'; report-uri https://evil.example/csp"),
+            Header("Cache-Control", "no-cache"),
+        )
+
+        val parsed = headers(String(rewriter.response(head, close = false), Charsets.ISO_8859_1).substringBefore("\r\n\r\n"))
+        val names = parsed.map { it.first.lowercase() }
+
+        listOf(
+            "reporting-endpoints",
+            "report-to",
+            "nel",
+            "link",
+            "clear-site-data",
+            "content-security-policy-report-only",
+        ).forEach { forbidden ->
+            assertEquals(emptyList(), names.filter { it == forbidden }, "Header $forbidden survived")
+        }
+        assertEquals(listOf("text/html"), parsed.filter { it.first == "Content-Type" }.map { it.second })
+        assertEquals(listOf("no-cache"), parsed.filter { it.first == "Cache-Control" }.map { it.second })
+        assertEquals(listOf(rewriter.policy), parsed.filter { it.first == "Content-Security-Policy" }.map { it.second })
+    }
+
+    @Test
+    fun `response strips report-uri and report-to from upstream CSP while keeping other directives and bridge policy`() {
+        val cases = listOf(
+            "default-src 'self'; report-uri https://evil.example/csp; img-src data:; REPORT-TO grp; script-src 'self' 'report-sample'" to
+                listOf("default-src 'self'; img-src data:; script-src 'self' 'report-sample'", rewriter.policy),
+            "default-src 'self'; report-uri https://evil.example/a, report-to grp, img-src 'self'; Report-To\tgrp2" to
+                listOf("default-src 'self', img-src 'self'", rewriter.policy),
+            "default-src 'self', report-uri https://evil.example/a" to
+                listOf("default-src 'self'", rewriter.policy),
+            "report-uri https://evil.example/csp; report-to default" to
+                listOf(rewriter.policy),
+            "report-uri; report-to" to
+                listOf(rewriter.policy),
+            "default-src 'self'; upgrade-insecure-requests; report-to" to
+                listOf("default-src 'self'; upgrade-insecure-requests", rewriter.policy),
+        )
+
+        cases.forEach { (upstreamCsp, expected) ->
+            val written = rewriter.response(response(200, Header("Content-Security-Policy", upstreamCsp)), close = false)
+            val actual = headers(String(written, Charsets.ISO_8859_1).substringBefore("\r\n\r\n"))
+                .filter { it.first.equals("Content-Security-Policy", ignoreCase = true) }
+                .map { it.second }
+            assertEquals(expected, actual, upstreamCsp)
+        }
+    }
+
+    @Test
+    fun `response handles multiple upstream CSP headers, dropping empty ones and keeping sanitized ones`() {
+        val head = response(
+            200,
+            Header("Content-Security-Policy", "report-uri https://evil.example/1"),
+            Header("Content-Security-Policy", "frame-ancestors 'none'; report-to group1"),
+        )
+
+        val actual = headers(String(rewriter.response(head, close = false), Charsets.ISO_8859_1).substringBefore("\r\n\r\n"))
+            .filter { it.first.equals("Content-Security-Policy", ignoreCase = true) }
+            .map { it.second }
+
+        assertEquals(listOf("frame-ancestors 'none'", rewriter.policy), actual)
+    }
 }

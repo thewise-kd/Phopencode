@@ -87,6 +87,7 @@ internal class BridgeConnection(
     /** One request and its response; false when the connection ends after it. */
     private fun exchange(): Boolean {
         answeringHead = false
+        activeUpload = null
         val lines = try {
             fromClient.readHead(limits.maxHeadBytes, limits.maxHeaders, headDeadline())
         } catch (violation: HttpViolation) {
@@ -101,14 +102,26 @@ internal class BridgeConnection(
         // Only HTTP/1.1, which the WebView always speaks: responses are relayed with their framing
         // as is, and an HTTP/1.0 client cannot read chunked encoding.
         if (request.version != HTTP_11) return refuse(VERSION_NOT_SUPPORTED, "HTTP Version Not Supported")
-        when (val access = secret.check(request)) {
-            BridgeSecret.Access.Denied -> return refuse(FORBIDDEN, "Forbidden")
-            is BridgeSecret.Access.Granted -> access.withoutSecret?.let { return enter(request, it) }
+        val hosts = request.headers.values("Host")
+        if (hosts.size != 1 || !hosts.single().equals(rewriter.bridgeHost, ignoreCase = true)) {
+            return refuse(BAD_REQUEST, "Bad Request")
         }
         when {
             request.method == "CONNECT" -> return refuse(METHOD_NOT_ALLOWED, "Method Not Allowed")
             !request.target.startsWith("/") && !(request.target == "*" && request.method == "OPTIONS") ->
                 return refuse(BAD_REQUEST, "Bad Request")
+        }
+        val access = secret.check(request)
+        if (access !is BridgeSecret.Access.Granted) return refuse(FORBIDDEN, "Forbidden")
+        access.withoutSecret?.let { target ->
+            if (request.method !in ENTRY_METHODS) return refuse(FORBIDDEN, "Forbidden")
+            if (!isSafeEntryTarget(target)) return refuse(BAD_REQUEST, "Bad Request")
+            val framing = try {
+                requestFraming(request.headers)
+            } catch (violation: HttpViolation) {
+                return refuse(violation)
+            }
+            return enter(request, target, hasBody = framing != Framing.None)
         }
         val expect = request.headers.values("Expect")
         if (expect.any { !it.equals("100-continue", ignoreCase = true) }) return refuse(EXPECTATION_FAILED, "Expectation Failed")
@@ -122,8 +135,7 @@ internal class BridgeConnection(
     }
 
     /** The entry URL: the secret moves into the cookie and the WebView goes on without it in the address. */
-    private fun enter(request: RequestHead, target: String): Boolean {
-        val hasBody = request.headers.values("Content-Length").any { it != "0" } || request.headers.values("Transfer-Encoding").isNotEmpty()
+    private fun enter(request: RequestHead, target: String, hasBody: Boolean): Boolean {
         val close = hasBody || closesAfter(request)
         val extra = listOf(
             Header("Location", target),
@@ -138,7 +150,7 @@ internal class BridgeConnection(
 
     private fun relay(request: RequestHead, framing: Framing, continueFirst: Boolean): Boolean {
         val head = rewriter.request(request)
-        val upgrade = request.headers.values("Upgrade").isNotEmpty() && "upgrade" in request.headers.tokens("Connection")
+        val upgrade = request.method == "GET" && framing == Framing.None && isWebSocketUpgrade(request.headers)
         while (true) {
             val link = upstream ?: connect() ?: return false
             upstream = link
@@ -209,7 +221,14 @@ internal class BridgeConnection(
             client.soTimeout = limits.clientIdleMillis
             thread(isDaemon = true, name = UPLOAD_THREAD) {
                 try {
-                    relayBody(framing, fromClient, UpstreamOutput(link.output), Budget(limits.maxRequestBytes), limits.maxHeaders)
+                    relayBody(
+                        framing,
+                        fromClient,
+                        UpstreamOutput(link.output),
+                        Budget(limits.maxRequestBytes),
+                        limits.maxHeaders,
+                        uploadDeadline(),
+                    )
                 } catch (error: UpstreamWriteFailed) {
                     // The dev server stopped reading, often because it already answered (a 413,
                     // say). Uploading stops, but the socket stays open so that answer can still be
@@ -219,6 +238,7 @@ internal class BridgeConnection(
                 } catch (error: Exception) {
                     failure = error
                     runCatching { link.socket.close() }
+                    if (error !is HttpViolation) runCatching { client.close() }
                 } finally {
                     finished.countDown()
                 }
@@ -255,9 +275,13 @@ internal class BridgeConnection(
         } catch (violation: HttpViolation) {
             return badResponse(violation)
         }
+        var informational = 0
         while (response.status in INFORMATIONAL && response.status != SWITCHING_PROTOCOLS) {
-            toClient.write(rewriter.response(response, close = false))
-            toClient.flush()
+            if (++informational > MAX_INFORMATIONAL) return badResponse(HttpViolation(HttpViolation.Kind.Malformed))
+            if (response.status != EARLY_HINTS) {
+                toClient.write(rewriter.response(response, close = false))
+                toClient.flush()
+            }
             val lines = try {
                 link.input.readHead(limits.maxHeadBytes, limits.maxHeaders)
             } catch (violation: HttpViolation) {
@@ -275,7 +299,9 @@ internal class BridgeConnection(
         }
         if (response.status == SWITCHING_PROTOCOLS) {
             // The raw relay reads the client from here on, so an upload must be over by now.
-            if (!upgrade || (upload != null && !upload.completed(0))) return badResponse(HttpViolation(HttpViolation.Kind.Malformed))
+            if (!upgrade || !isWebSocketUpgrade(response.headers) || (upload != null && !upload.completed(0))) {
+                return badResponse(HttpViolation(HttpViolation.Kind.Malformed))
+            }
             toClient.write(rewriter.response(response, close = false))
             toClient.flush()
             rawRelay(link)
@@ -472,6 +498,33 @@ internal class BridgeConnection(
         }
     }
 
+    /**
+     * A total wall-clock deadline for one request body upload (`UPLOAD_DEADLINE_MULTIPLIER` times
+     * [BridgeLimits.clientIdleMillis], 90 s by default) alongside the per-read idle bound, so a
+     * client that trickles bytes faster than the idle timeout still cannot hold a slot forever.
+     */
+    private fun uploadDeadline(): () -> Unit {
+        val started = System.nanoTime()
+        val totalMillis = limits.clientIdleMillis.toLong() * UPLOAD_DEADLINE_MULTIPLIER
+        return {
+            val left = totalMillis - (System.nanoTime() - started) / NANOS_PER_MILLI
+            if (left <= 0) throw SocketTimeoutException("Request body timed out")
+            client.soTimeout = minOf(limits.clientIdleMillis.toLong(), left).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
+    }
+
+    /** Entry redirect targets must be relative paths on the preview origin, never scheme-relative. */
+    private fun isSafeEntryTarget(target: String): Boolean =
+        target.startsWith("/") && !target.startsWith("//") && !target.startsWith("/\\")
+
+    /** Whether [headers] request or confirm a `websocket` protocol upgrade. */
+    private fun isWebSocketUpgrade(headers: List<Header>): Boolean {
+        val upgrades = headers.values("Upgrade")
+        if (upgrades.isEmpty()) return false
+        val protocols = upgrades.flatMap { it.split(',') }.map { it.trim(' ', '\t').lowercase() }
+        return protocols == listOf(WEBSOCKET) && UPGRADE_TOKEN in headers.tokens("Connection")
+    }
+
     /** Requests are HTTP/1.1 only, so only `Connection: close` ends the connection. */
     private fun closesAfter(request: RequestHead): Boolean = "close" in request.headers.tokens("Connection")
 
@@ -491,12 +544,18 @@ internal class BridgeConnection(
         const val LINGER_MILLIS = 200L
         const val LINGER_BYTES = 64 * 1024
         const val UPLOAD_GRACE_MILLIS = 1_000L
+        const val UPLOAD_DEADLINE_MULTIPLIER = 3L
         const val UPLOAD_THREAD = "phopencode-bridge-upload"
         val SAFE_METHODS = setOf("GET", "HEAD", "OPTIONS")
+        val ENTRY_METHODS = setOf("GET", "HEAD")
+        const val WEBSOCKET = "websocket"
+        const val UPGRADE_TOKEN = "upgrade"
+        const val MAX_INFORMATIONAL = 5
         const val NANOS_PER_MILLI = 1_000_000L
         val INFORMATIONAL = 100..199
         const val CONTINUE = 100
         const val SWITCHING_PROTOCOLS = 101
+        const val EARLY_HINTS = 103
         const val FOUND = 302
         const val BAD_REQUEST = 400
         const val FORBIDDEN = 403

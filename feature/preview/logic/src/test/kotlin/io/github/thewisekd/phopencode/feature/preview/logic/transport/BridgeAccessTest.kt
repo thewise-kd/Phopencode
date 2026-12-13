@@ -20,6 +20,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -54,7 +55,7 @@ class BridgeAccessTest {
 
     /** Loads the entry URL and returns the `name=value` the bridge set as its cookie. */
     private fun cookieOf(bridge: PreviewBridge): String = Client(bridge.origin.bridgePort).use { client ->
-        client.send("GET ${entryTarget(bridge)} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        client.send("GET ${entryTarget(bridge)} HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
         val reply = client.reply()
         assertEquals(302, reply.status)
         reply.header("Set-Cookie")!!.substringBefore(';')
@@ -133,7 +134,7 @@ class BridgeAccessTest {
     fun `a HEAD without the secret gets the 403 head with its Content-Length and no body`() {
         val bridge = open()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            client.send("HEAD / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             val reply = client.reply(head = true)
             assertEquals(403, reply.status)
             assertEquals("Forbidden".length.toString(), reply.header("Content-Length"))
@@ -148,7 +149,7 @@ class BridgeAccessTest {
         val name = cookieOf(bridge).substringBefore('=')
         val wrong = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32))
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $name=$wrong\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $name=$wrong\r\n\r\n")
             assertRefused(client)
         }
         assertNothingReachedTheTunnel()
@@ -161,7 +162,7 @@ class BridgeAccessTest {
         val wrong = target.dropLast(1) + (if (target.last() == 'A') 'B' else 'A')
         listOf(wrong, target.substringBefore('=') + "=", target + "x", target.dropLast(1)).forEach { attempt ->
             Client(bridge.origin.bridgePort).use { client ->
-                client.send("GET $attempt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                client.send("GET $attempt HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
                 assertRefused(client)
             }
         }
@@ -175,11 +176,11 @@ class BridgeAccessTest {
         val cookie = cookieOf(first).substringAfter('=')
         val name = cookieOf(second).substringBefore('=')
         Client(second.origin.bridgePort).use { client ->
-            client.send("GET ${entryTarget(first)} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            client.send("GET ${entryTarget(first)} HTTP/1.1\r\nHost: ${second.hostHeader()}\r\n\r\n")
             assertRefused(client)
         }
         Client(second.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $name=$cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${second.hostHeader()}\r\nCookie: $name=$cookie\r\n\r\n")
             assertRefused(client)
         }
         assertNothingReachedTheTunnel()
@@ -198,7 +199,7 @@ class BridgeAccessTest {
     fun `the first URL sets the secret in an HttpOnly SameSite Strict cookie and drops it from the address`() {
         val bridge = open()
         val reply = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET ${entryTarget(bridge).replace("/?", "/app?x=1&")} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            client.send("GET ${entryTarget(bridge).replace("/?", "/app?x=1&")} HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             client.reply()
         }
 
@@ -218,14 +219,14 @@ class BridgeAccessTest {
     fun `a HEAD to the entry URL gets the redirect head with no body and the connection goes on`() {
         val bridge = open()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("HEAD ${entryTarget(bridge)} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            client.send("HEAD ${entryTarget(bridge)} HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             val reply = client.reply(head = true)
             assertEquals(302, reply.status)
             assertEquals("/", reply.header("Location"))
             val cookie = reply.header("Set-Cookie")!!.substringBefore(';')
             assertTrue(reply.header("Set-Cookie")!!.contains("HttpOnly"))
             // A body after the head would be read here as the start of the next response.
-            client.send("GET /next HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET /next HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             val next = client.reply()
             assertEquals(200, next.status)
             assertEquals("hello", next.text)
@@ -239,7 +240,7 @@ class BridgeAccessTest {
         val cookie = cookieOf(bridge)
         val secret = secretOf(bridge)
         val reply = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: theme=dark; $cookie; lang=tr\r\n\r\n")
+            client.send("GET /a HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: theme=dark; $cookie; lang=tr\r\n\r\n")
             client.reply()
         }
 
@@ -259,7 +260,7 @@ class BridgeAccessTest {
         val other = cookieOf(second)
         Client(first.origin.bridgePort).use { client ->
             // Cookies are not scoped by port: the WebView sends both bridges' cookies to each.
-            client.send("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $own; $other; PHOPENCODE_BRIDGE_1=x; theme=dark\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${first.hostHeader()}\r\nCookie: $own; $other; PHOPENCODE_BRIDGE_1=x; theme=dark\r\n\r\n")
             assertEquals(200, client.reply().status)
         }
 
@@ -274,9 +275,9 @@ class BridgeAccessTest {
         val bridge = open()
         val cookie = cookieOf(bridge)
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET /1 HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET /1 HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals(200, client.reply().status)
-            client.send("GET /2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            client.send("GET /2 HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             assertRefused(client)
         }
         assertEquals(1, seen.size)
@@ -318,7 +319,7 @@ class BridgeAccessTest {
         val bridge = open()
         val cookie = cookieOf(bridge)
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals(200, client.reply().status)
             bridge.close()
             assertTrue(
@@ -340,6 +341,119 @@ class BridgeAccessTest {
 
         assertNotEquals(first.origin.bridgePort, second.origin.bridgePort)
         assertNotEquals(secretOf(first), secretOf(second))
+    }
+
+    @Test
+    fun `CONNECT and non-origin-form targets carrying the entry secret are rejected before enter runs`() {
+        val bridge = open()
+        val secret = secretOf(bridge)
+        val host = bridge.hostHeader()
+        val cases = listOf(
+            "CONNECT evil.example:443?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n" to 405,
+            "GET http://evil.example/?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n" to 400,
+            "GET evil.example/?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n" to 400,
+            "OPTIONS *?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n" to 400,
+        )
+        cases.forEach { (request, expectedStatus) ->
+            Client(bridge.origin.bridgePort).use { client ->
+                client.send(request)
+                val reply = client.reply()
+                assertEquals(expectedStatus, reply.status, request)
+                assertNull(reply.header("Location"), request)
+                assertNull(reply.header("Set-Cookie"), request)
+                assertTrue(client.isClosedByPeer(), request)
+            }
+        }
+        assertNothingReachedTheTunnel()
+    }
+
+    @Test
+    fun `entry targets starting with double slash or slash-backslash are rejected instead of issuing an open redirect`() {
+        val bridge = open()
+        val secret = secretOf(bridge)
+        val host = bridge.hostHeader()
+        val targets = listOf(
+            "//evil.example/?${BridgeSecret.PARAM}=$secret",
+            "//evil.example?${BridgeSecret.PARAM}=$secret",
+            "/\\evil.example/?${BridgeSecret.PARAM}=$secret",
+            "/\\evil.example?${BridgeSecret.PARAM}=$secret",
+        )
+        listOf("GET", "HEAD").forEach { method ->
+            targets.forEach { target ->
+                Client(bridge.origin.bridgePort).use { client ->
+                    client.send("$method $target HTTP/1.1\r\nHost: $host\r\n\r\n")
+                    val reply = client.reply(head = method == "HEAD")
+                    assertEquals(400, reply.status, "$method $target")
+                    assertNull(reply.header("Location"), "$method $target")
+                    assertNull(reply.header("Set-Cookie"), "$method $target")
+                    assertTrue(client.isClosedByPeer(), "$method $target")
+                }
+            }
+        }
+        assertNothingReachedTheTunnel()
+    }
+
+    @Test
+    fun `non-GET and non-HEAD requests carrying the entry secret do not trigger enter and never leak the secret`() {
+        val bridge = open()
+        val secret = secretOf(bridge)
+        val cookie = cookieOf(bridge)
+        val host = bridge.hostHeader()
+        val requests = listOf(
+            "POST /submit?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\n\r\n",
+            "PUT /item?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\n\r\n",
+            "DELETE /item?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\n\r\n",
+            "POST /submit?${BridgeSecret.PARAM}=$secret HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 0\r\n\r\n",
+        )
+        requests.forEach { request ->
+            Client(bridge.origin.bridgePort).use { client ->
+                client.send(request)
+                val reply = client.reply()
+                assertEquals(403, reply.status, request)
+                assertNull(reply.header("Location"), request)
+                assertNull(reply.header("Set-Cookie"), request)
+                assertTrue(client.isClosedByPeer(), request)
+            }
+        }
+        assertNothingReachedTheTunnel()
+    }
+
+    @Test
+    fun `a cookie-authenticated request carrying a dummy phopencode_secret query parameter is forwarded normally`() {
+        val bridge = open()
+        val cookie = cookieOf(bridge)
+        val host = bridge.hostHeader()
+        Client(bridge.origin.bridgePort).use { client ->
+            client.send("GET /page?${BridgeSecret.PARAM}=dummy&a=1 HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n\r\n")
+            val getReply = client.reply()
+            assertEquals(200, getReply.status)
+            assertEquals("hello", getReply.text)
+            assertNull(getReply.header("Location"))
+
+            client.send("POST /api?${BridgeSecret.PARAM}=dummy HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nContent-Length: 0\r\n\r\n")
+            val postReply = client.reply()
+            assertEquals(200, postReply.status)
+            assertEquals("hello", postReply.text)
+            assertNull(postReply.header("Location"))
+        }
+        assertEquals(2, seen.size)
+        assertTrue(seen[0].startsWith("GET /page?${BridgeSecret.PARAM}=dummy&a=1 HTTP/1.1\r\n"))
+        assertTrue(seen[1].startsWith("POST /api?${BridgeSecret.PARAM}=dummy HTTP/1.1\r\n"))
+    }
+
+    @Test
+    fun `a cookie-authenticated GET carrying the real secret in the URL still runs enter and never forwards the secret`() {
+        val bridge = open()
+        val cookie = cookieOf(bridge)
+        val secret = secretOf(bridge)
+        val host = bridge.hostHeader()
+        val reply = Client(bridge.origin.bridgePort).use { client ->
+            client.send("GET /app?${BridgeSecret.PARAM}=$secret&k=v HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n\r\n")
+            client.reply()
+        }
+        assertEquals(302, reply.status)
+        assertEquals("/app?k=v", reply.header("Location"))
+        assertNothingReachedTheTunnel()
     }
 
     private fun factory(headTimeoutMillis: Long) =
