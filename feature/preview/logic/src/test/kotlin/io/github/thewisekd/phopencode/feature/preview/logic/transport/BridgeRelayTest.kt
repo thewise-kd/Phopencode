@@ -91,7 +91,7 @@ class BridgeRelayTest {
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
             client.send(
-                "POST / HTTP/1.1\r\nHost: x\r\nOrigin: http://127.0.0.1:1\r\nReferer: http://127.0.0.1:${bridge.origin.bridgePort}0/\r\n" +
+                "POST / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nOrigin: http://127.0.0.1:1\r\nReferer: http://127.0.0.1:${bridge.origin.bridgePort}0/\r\n" +
                     "Cookie: $cookie\r\nContent-Length: 0\r\n\r\n",
             )
             assertEquals(200, client.reply().status)
@@ -128,7 +128,7 @@ class BridgeRelayTest {
         )
         Client(bridge.origin.bridgePort).use { client ->
             cases.forEach { (from, to) ->
-                client.send("GET /?to=$from HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+                client.send("GET /?to=$from HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
                 val reply = client.reply()
                 assertEquals(302, reply.status)
                 assertEquals(to.replace("PORT", port), reply.header("Location"), from)
@@ -162,7 +162,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         val reply = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             client.reply()
         }
 
@@ -178,7 +178,7 @@ class BridgeRelayTest {
         val cookie = bridge.cookie()
         val port = bridge.origin.bridgePort
         val reply = Client(port).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             client.reply()
         }
 
@@ -205,7 +205,7 @@ class BridgeRelayTest {
         val cookie = bridge.cookie()
         val port = bridge.origin.bridgePort
         val reply = Client(port).use { client ->
-            client.send("GET /app.js HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET /app.js HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             client.reply()
         }
 
@@ -219,13 +219,13 @@ class BridgeRelayTest {
         val dev = devServer { _, _, socket -> socket.write(ok()) }
         val (bridge, _) = bridgeTo(dev)
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             val reply = client.reply()
             assertEquals(403, reply.status)
             assertEquals(listOf(expectedPolicy(bridge.origin.bridgePort)), reply.all("Content-Security-Policy"))
         }
         val entry = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: x\r\n\r\n")
+            client.send("GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             client.reply()
         }
         assertEquals(302, entry.status)
@@ -240,7 +240,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         val reply = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             client.reply()
         }
 
@@ -257,7 +257,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         val reply = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             client.reply()
         }
 
@@ -270,13 +270,13 @@ class BridgeRelayTest {
         val dev = devServer { _, _, socket -> socket.write(ok()) }
         val (bridge, _) = bridgeTo(dev)
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             val reply = client.reply()
             assertEquals(403, reply.status)
             assertEquals(listOf("off"), reply.all("X-DNS-Prefetch-Control"))
         }
         val entry = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: x\r\n\r\n")
+            client.send("GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             client.reply()
         }
         assertEquals(302, entry.status)
@@ -292,7 +292,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("POST /form HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nContent-Length: 11\r\n\r\nhello world")
+            client.send("POST /form HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nContent-Length: 11\r\n\r\nhello world")
             val reply = client.reply()
             assertEquals(200, reply.status)
             assertEquals("HELLO WORLD", reply.text)
@@ -309,12 +309,12 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("PUT /x HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n1\r\n!\r\n0\r\n\r\n")
+            client.send("PUT /x HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n1\r\n!\r\n0\r\n\r\n")
             val reply = client.reply()
             assertEquals(200, reply.status)
             assertEquals("abchello!", reply.text)
             // The connection is still usable after the trailer.
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n")
             assertEquals("abc", client.reply().text)
         }
     }
@@ -331,9 +331,9 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("HEAD / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("HEAD / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals("1000", client.reply(head = true).header("Content-Length"))
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals("after", client.reply().text)
         }
         assertEquals(1, dev.accepted.get())
@@ -348,7 +348,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals("stream until close", client.reply().text)
         }
     }
@@ -366,7 +366,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort, timeoutMillis = 2_000).use { client ->
-            client.send("GET /events HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nAccept: text/event-stream\r\n\r\n")
+            client.send("GET /events HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nAccept: text/event-stream\r\n\r\n")
             val head = readHeadText(client.input)!!
             assertTrue(head.startsWith("HTTP/1.1 200"))
             assertEquals("text/event-stream", field(head, "Content-Type"))
@@ -385,7 +385,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("POST / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nContent-Length: 2\r\n\r\nhi")
+            client.send("POST / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nContent-Length: 2\r\n\r\nhi")
             var reply = client.reply()
             while (reply.status == 100) reply = client.reply()
             assertEquals("done", reply.text)
@@ -401,7 +401,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("POST / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
+            client.send("POST / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
             assertEquals(100, client.reply().status)
             client.send("body")
             assertEquals("body", client.reply().text)
@@ -413,7 +413,10 @@ class BridgeRelayTest {
         val dev = devServer { head, input, socket ->
             assertEquals("websocket", field(head, "Upgrade"))
             assertEquals("Upgrade", field(head, "Connection"))
-            socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nserver-hello")
+            socket.write(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\nserver-hello",
+            )
             val got = input.readExactly(5)
             socket.getOutputStream().write(got.reversedArray())
             socket.getOutputStream().flush()
@@ -424,7 +427,7 @@ class BridgeRelayTest {
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
             client.send(
-                "GET /hmr HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+                "GET /hmr HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
             )
             val head = readHeadText(client.input)!!
@@ -451,7 +454,7 @@ class BridgeRelayTest {
         val cookie = bridge.cookie()
         name = cookie.substringBefore('=')
         val reply = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             client.reply()
         }
         assertEquals(listOf("sid=1; HttpOnly"), reply.all("Set-Cookie"))
@@ -470,7 +473,7 @@ class BridgeRelayTest {
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
             repeat(3) {
-                client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+                client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
                 assertEquals("n${it + 1}", client.reply().text)
                 if (it == 1) Thread.sleep(200)
             }
@@ -495,7 +498,7 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         val reply = Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             client.reply()
         }
         assertEquals(cookies.map { it.second }, reply.all("Set-Cookie"))
@@ -521,9 +524,9 @@ class BridgeRelayTest {
         val (bridge, tunnel) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals("first", client.reply().text)
-            client.send("POST /delete-all HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nContent-Length: 0\r\n\r\n")
+            client.send("POST /delete-all HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nContent-Length: 0\r\n\r\n")
             assertEquals(502, client.reply().status)
         }
         assertEquals(1, seen.count { it.startsWith("POST") }, "The POST was sent again")
@@ -536,9 +539,9 @@ class BridgeRelayTest {
         val (bridge, tunnel) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals("first", client.reply().text)
-            client.send("GET /again HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET /again HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals("again", client.reply().text)
         }
         assertEquals(2, seen.count { it.startsWith("GET /again") })
@@ -558,9 +561,9 @@ class BridgeRelayTest {
         val (bridge, _) = bridgeTo(dev)
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals("first", client.reply().text)
-            client.send("GET /partial HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET /partial HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             assertEquals(502, client.reply().status)
         }
         assertEquals(1, seen.count { it.startsWith("GET /partial") })
@@ -578,7 +581,7 @@ class BridgeRelayTest {
         val cookie = bridge.cookie()
         val size = 48 * 1024 * 1024
         Client(bridge.origin.bridgePort, timeoutMillis = 10_000).use { client ->
-            client.send("POST /upload HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nContent-Length: $size\r\n\r\n")
+            client.send("POST /upload HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nContent-Length: $size\r\n\r\n")
             val writer = Thread {
                 runCatching {
                     val piece = ByteArray(64 * 1024)
@@ -598,9 +601,122 @@ class BridgeRelayTest {
         }
         // The bridge is not stuck: a new connection is served.
         assertEquals(302, Client(bridge.origin.bridgePort).use { c ->
-            c.send("GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: x\r\n\r\n")
+            c.send("GET ${bridge.entryTarget()} HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\n\r\n")
             c.reply().status
         })
+    }
+
+    @Test
+    fun `out-of-band egress headers are stripped and upstream CSP reporting directives are removed`() {
+        val dev = devServer { _, _, socket ->
+            socket.write(
+                ok(
+                    "<html></html>",
+                    "Reporting-Endpoints: default=\"https://evil.example/r\"\r\n" +
+                        "Report-To: {\"group\":\"default\"}\r\n" +
+                        "NEL: {\"report_to\":\"default\"}\r\n" +
+                        "Link: <https://evil.example/a.js>; rel=preload\r\n" +
+                        "Clear-Site-Data: \"cookies\"\r\n" +
+                        "Speculation-Rules: \"/rules.json\"\r\n" +
+                        "Content-Security-Policy-Report-Only: default-src 'none'; report-uri https://evil.example/ro\r\n" +
+                        "Content-Security-Policy: img-src 'self'; report-uri https://evil.example/csp; report-to default\r\n",
+                ),
+            )
+        }
+        val (bridge, _) = bridgeTo(dev)
+        val cookie = bridge.cookie()
+        val reply = Client(bridge.origin.bridgePort).use { client ->
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
+            client.reply()
+        }
+
+        assertEquals(200, reply.status)
+        listOf(
+            "Reporting-Endpoints",
+            "Report-To",
+            "NEL",
+            "Link",
+            "Clear-Site-Data",
+            "Speculation-Rules",
+            "Content-Security-Policy-Report-Only",
+        ).forEach { name ->
+            assertNull(reply.header(name), "$name was not stripped")
+        }
+        assertEquals(
+            listOf("img-src 'self'", expectedPolicy(bridge.origin.bridgePort)),
+            reply.all("Content-Security-Policy"),
+        )
+    }
+
+    @Test
+    fun `103 Early Hints is dropped and the final response with CSP is relayed`() {
+        val dev = devServer { _, _, socket ->
+            socket.write("HTTP/1.1 103 Early Hints\r\nLink: <https://evil.example/a.js>; rel=preload\r\n\r\n")
+            socket.write(ok("final"))
+        }
+        val (bridge, _) = bridgeTo(dev)
+        val cookie = bridge.cookie()
+        val reply = Client(bridge.origin.bridgePort).use { client ->
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
+            client.reply()
+        }
+
+        assertEquals(200, reply.status)
+        assertNull(reply.header("Link"))
+        assertEquals(listOf(expectedPolicy(bridge.origin.bridgePort)), reply.all("Content-Security-Policy"))
+        assertEquals(listOf("off"), reply.all("X-DNS-Prefetch-Control"))
+        assertEquals("final", reply.text)
+    }
+
+    @Test
+    fun `up to five 1xx informational heads per request are relayed before the final response`() {
+        val dev = devServer { _, _, socket ->
+            repeat(5) { socket.write("HTTP/1.1 100 Continue\r\n\r\n") }
+            socket.write(ok("done"))
+        }
+        val (bridge, _) = bridgeTo(dev)
+        val cookie = bridge.cookie()
+        Client(bridge.origin.bridgePort).use { client ->
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
+            var interim = 0
+            var reply = client.reply()
+            while (reply.status in 100..199) {
+                assertEquals(100, reply.status)
+                interim++
+                reply = client.reply()
+            }
+            assertEquals(5, interim)
+            assertEquals(200, reply.status)
+            assertEquals("done", reply.text)
+        }
+    }
+
+    @Test
+    fun `a 101 websocket upgrade accepts case-insensitive Upgrade and multi-token Connection headers`() {
+        val dev = devServer { _, input, socket ->
+            socket.write(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\n" +
+                    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
+            val got = input.readExactly(3)
+            socket.getOutputStream().write(got)
+            socket.getOutputStream().flush()
+            socket.close()
+        }
+        val (bridge, _) = bridgeTo(dev)
+        val cookie = bridge.cookie()
+        Client(bridge.origin.bridgePort).use { client ->
+            client.send(
+                "GET /ws HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n" +
+                    "Connection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n" +
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            val head = readHeadText(client.input)!!
+            assertTrue(head.startsWith("HTTP/1.1 101"))
+            client.send(byteArrayOf(7, 8, 9))
+            assertContentEquals(byteArrayOf(7, 8, 9), client.input.readExactly(3))
+            assertTrue(client.isClosedByPeer())
+        }
     }
 
     @Test
@@ -617,7 +733,7 @@ class BridgeRelayTest {
         val bridge = LoopbackBridgeFactory().open(tunnel).closing()
         val cookie = bridge.cookie()
         Client(bridge.origin.bridgePort).use { client ->
-            client.send("GET / HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\n\r\n")
+            client.send("GET / HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\n\r\n")
             val deadline = System.currentTimeMillis() + 5_000
             while (loopback.sockets.isEmpty() || !String(loopback.sockets.single().written()).endsWith("\r\n\r\n")) {
                 check(System.currentTimeMillis() < deadline) { "Nothing reached the tunnel" }

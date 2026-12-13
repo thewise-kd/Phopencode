@@ -24,6 +24,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.Buffer
 
 /** A successful reply: a 2xx status and the whole body. */
 internal class HttpReply(val status: Int, val body: ByteArray) {
@@ -44,6 +45,8 @@ internal class HttpReply(val status: Int, val body: ByteArray) {
  *
  * @param baseUrl Where `opencode serve` listens, usually a tunnel's local end. A path prefix is
  *   kept. It must not carry a user name or password: those go in [credentials].
+ * @param maxResponseBytes Largest 2xx response body accepted, in bytes. Larger replies fail with
+ *   [ApiError.MalformedResponse] instead of buffering unbounded data.
  * @param configure Adjusts the client, for example its timeouts. Runs before the auth and log
  *   interceptors are added, and redirects are switched off after it. A network interceptor added
  *   here would see the `Authorization` header, so add none that logs.
@@ -52,6 +55,7 @@ internal class HttpTransport(
     baseUrl: HttpUrl,
     credentials: BasicCredentials,
     private val logger: HttpLogger = HttpLogger.None,
+    private val maxResponseBytes: Long = DEFAULT_MAX_RESPONSE_BYTES,
     configure: OkHttpClient.Builder.() -> Unit = {},
 ) : AutoCloseable {
     private val baseUrl: HttpUrl
@@ -69,6 +73,9 @@ internal class HttpTransport(
         // The message names no part of the URL: it may be printed.
         require(baseUrl.username.isEmpty() && baseUrl.password.isEmpty()) {
             "The server address must not contain credentials."
+        }
+        require(maxResponseBytes in 1L..Int.MAX_VALUE.toLong()) {
+            "maxResponseBytes must be in 1..Int.MAX_VALUE."
         }
         this.baseUrl = baseUrl.newBuilder().query(null).fragment(null).build()
     }
@@ -189,10 +196,18 @@ internal class HttpTransport(
 
         override fun onResponse(call: Call, response: Response) {
             forget(call)
-            runCatching { response.use(::readReply) }.fold(
-                onSuccess = { continuation.resume(it) },
-                onFailure = { continuation.resumeWithException(it.asApiException()) },
-            )
+            val reply = try {
+                response.use { readReply(call, it) }
+            } catch (e: Exception) {
+                continuation.resumeWithException(e.asApiException())
+                return
+            } catch (e: Throwable) {
+                // Non-Exception Throwables (such as Error subclasses) must not be turned into an
+                // ApiException or swallowed: propagate to the awaiting caller and rethrow here.
+                continuation.resumeWithException(e)
+                throw e
+            }
+            continuation.resume(reply)
         }
     }
 
@@ -244,9 +259,30 @@ internal class HttpTransport(
         if (closed) throw ApiException(ApiError.Closed)
     }
 
-    private fun readReply(response: Response): HttpReply {
+    private fun readReply(call: Call, response: Response): HttpReply {
         if (!response.isSuccessful) throw ApiException(errorFor(response))
-        return HttpReply(response.code, response.body.bytes())
+        val body = response.body
+        if (body.contentLength() > maxResponseBytes) {
+            call.cancel()
+            throw ApiException(ApiError.MalformedResponse)
+        }
+        val source = body.source()
+        val buffer = Buffer()
+        try {
+            var remaining = maxResponseBytes
+            while (true) {
+                val toRead = minOf(READ_CHUNK_BYTES, remaining + 1L)
+                val read = source.read(buffer, toRead)
+                if (read == -1L) return HttpReply(response.code, buffer.readByteArray())
+                if (read > remaining) {
+                    call.cancel()
+                    throw ApiException(ApiError.MalformedResponse)
+                }
+                remaining -= read
+            }
+        } finally {
+            buffer.clear()
+        }
     }
 
     private fun Throwable.asApiException(): ApiException =
@@ -264,11 +300,15 @@ internal class HttpTransport(
         null
     }
 
-    private companion object {
-        val JSON = "application/json; charset=utf-8".toMediaType()
-        val EMPTY_BODY: RequestBody = ByteArray(0).toRequestBody()
-        const val MAX_ERROR_BODY_BYTES: Long = 1024 * 1024
-        const val MAX_CALLS_PER_HOST: Int = 16
+    companion object {
+        private val JSON = "application/json; charset=utf-8".toMediaType()
+        private val EMPTY_BODY: RequestBody = ByteArray(0).toRequestBody()
+        private const val MAX_ERROR_BODY_BYTES: Long = 1024 * 1024
+        private const val READ_CHUNK_BYTES: Long = 8 * 1024
+        private const val MAX_CALLS_PER_HOST: Int = 16
+
+        /** Largest 2xx response body accepted; big enough for a full page or diff, small enough to bound memory. */
+        const val DEFAULT_MAX_RESPONSE_BYTES: Long = 16L * 1024 * 1024
     }
 }
 

@@ -115,7 +115,10 @@ class RemoteFileService(
 
     override suspend fun download(path: String, sink: OutputStream, onProgress: (Long) -> Unit): Long {
         val target = resolve(path)
-        return guarded { sftp.download(target, sink, onProgress) }
+        return guarded {
+            if (sftp.stat(target).type != FileEntryType.File) throw FileException(FileError.NotAFile)
+            sftp.download(target, sink, onProgress)
+        }
     }
 
     override suspend fun createDirectory(path: String, parents: Boolean) {
@@ -151,7 +154,7 @@ class RemoteFileService(
             fs.find(Location(folder), query, type, limit + 1)
         }
         val entries = found.mapNotNull { it.under(folder) }
-        return NameSearchResult(entries.take(limit), truncated = found.size > limit)
+        return NameSearchResult(entries.take(limit), truncated = entries.size > limit)
     }
 
     /**
@@ -168,10 +171,9 @@ class RemoteFileService(
 
     /** The entry with its path made absolute, or null for a path that would leave [folder]. */
     private fun FileEntry.under(folder: String): FileEntry? {
-        val relative = path.trimStart('/')
-        if (relative.isEmpty()) return null
+        if (path.isEmpty()) return null
         val absolute = try {
-            RemotePath.resolve(folder, relative)
+            RemotePath.resolve(folder, path)
         } catch (_: FileException) {
             return null
         }

@@ -3,6 +3,8 @@ package io.github.thewisekd.phopencode.core.session.sync
 import io.github.thewisekd.phopencode.core.api.ApiError
 import io.github.thewisekd.phopencode.core.api.ApiException
 import io.github.thewisekd.phopencode.core.api.MessageQuery
+import io.github.thewisekd.phopencode.core.api.Page
+import io.github.thewisekd.phopencode.core.api.PageCursor
 import io.github.thewisekd.phopencode.core.api.ServerEvent
 import io.github.thewisekd.phopencode.core.api.SessionUpdate
 import io.github.thewisekd.phopencode.core.api.SortOrder
@@ -436,5 +438,68 @@ class SessionSyncTest {
         val printed = f.sync.state.value.toString()
         assertTrue("secret" !in printed, printed)
         assertTrue("first title" !in printed, printed)
+    }
+
+    // Pagination caps
+
+    @Test
+    fun `history at the page and message caps succeeds`() = runTest {
+        // FakeMessageApi mirrors opencode: the last non-empty page still carries a cursor, so 5
+        // messages at pageSize 2 take 4 pages (2 + 2 + 1 + empty end page).
+        val f = SyncFixture(pageSize = 2, maxPages = 4, maxMessages = 5)
+        f.seedMessages(user(1), assistant(2, "two"), user(3), assistant(4, "four"), user(5))
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals(5, f.session.messages.size)
+        assertEquals(4, f.client.control.calls.count { it == "messages.list" })
+    }
+
+    @Test
+    fun `infinite distinct cursors stop at maxPages with MalformedResponse`() = runTest {
+        val f = SyncFixture(pageSize = 2, maxPages = 3, maxMessages = 100)
+        var calls = 0
+        f.messages.listOverride = {
+            calls++
+            Page(items = listOf(user(calls)), nextCursor = PageCursor("cursor_$calls"))
+        }
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        val retrying = assertIs<SyncPhase.Retrying>(f.phase)
+        assertEquals(ApiError.MalformedResponse, retrying.error)
+        assertEquals(3, calls, "stopped at maxPages without looping")
+        assertNull(f.sync.state.value.session)
+    }
+
+    @Test
+    fun `too many messages across pages fail with MalformedResponse`() = runTest {
+        val f = SyncFixture(pageSize = 2, maxPages = 10, maxMessages = 4)
+        f.seedMessages(user(1), user(2), user(3), user(4), user(5))
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        val retrying = assertIs<SyncPhase.Retrying>(f.phase)
+        assertEquals(ApiError.MalformedResponse, retrying.error)
+        assertNull(f.sync.state.value.session)
+    }
+
+    @Test
+    fun `a single oversized page ignoring limit fails with MalformedResponse`() = runTest {
+        val f = SyncFixture(pageSize = 2, maxPages = 10, maxMessages = 3)
+        f.messages.listOverride = {
+            Page(items = listOf(user(1), user(2), user(3), user(4)), nextCursor = null)
+        }
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        val retrying = assertIs<SyncPhase.Retrying>(f.phase)
+        assertEquals(ApiError.MalformedResponse, retrying.error)
+        assertNull(f.sync.state.value.session)
     }
 }

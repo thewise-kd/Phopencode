@@ -22,6 +22,9 @@ import java.net.URISyntaxException
  * Pure: it never blocks, logs or changes anything, so the WebView's callbacks may call it.
  */
 internal object NavigationPolicy {
+    /** Largest accepted URL length, before and after ASCII canonicalization (P16.2). */
+    const val MAX_URL_LENGTH = 4096
+
     private val SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.\\-]*:")
 
     fun decide(origin: PreviewOrigin?, url: String): NavigationDecision {
@@ -29,17 +32,30 @@ internal object NavigationPolicy {
         return if (origin != null && isOn(origin, uri)) {
             NavigationDecision.Allow
         } else {
-            NavigationDecision.AskExternal(ExternalLink(url))
+            NavigationDecision.AskExternal(ExternalLink(uri.toASCIIString()))
         }
     }
 
     /**
      * The path, query and fragment of [url] when it is on [origin], with the bridge's secret
-     * parameter dropped from the query; null when it is not on [origin].
+     * parameter dropped from the query; null when it is not on [origin] or exceeds [MAX_URL_LENGTH]
+     * before or after ASCII percent-encoding. Returns [pathOf] from the un-normalized [URI] so
+     * decomposed Unicode paths keep their exact characters.
      */
     fun pathOn(origin: PreviewOrigin, url: String): String? {
-        val uri = parseHttp(url)?.takeIf { isOn(origin, it) } ?: return null
+        val uri = parseRawHttp(url, maxLength = MAX_URL_LENGTH)?.takeIf { isOn(origin, it) } ?: return null
+        if (uri.toASCIIString().length > MAX_URL_LENGTH) return null
         return pathOf(uri)
+    }
+
+    /**
+     * Whether [url] is a valid `http` address on [origin], regardless of length: used when a page
+     * finishes loading an overlong URL on the preview origin that should not be stored in the
+     * address bar.
+     */
+    fun isOnOrigin(origin: PreviewOrigin, url: String): Boolean {
+        val uri = parseRawHttp(url, maxLength = null) ?: return false
+        return isOn(origin, uri)
     }
 
     /** [uri]'s raw path (`/` when empty), query without the secret and fragment, each only when non-empty. */
@@ -58,18 +74,53 @@ internal object NavigationPolicy {
     fun withoutSecret(query: String?): String? =
         query?.split('&')?.filter { it.substringBefore('=') != BridgeSecret.PARAM }?.joinToString("&")?.ifEmpty { null }
 
-    /** An absolute, hierarchical `http(s)` address with a host, or null. */
+    /**
+     * An absolute, hierarchical `http(s)` address with a host, canonicalized to US-ASCII via
+     * [URI.toASCIIString] (blocking BiDi control spoofing) and bounded to [MAX_URL_LENGTH], or null.
+     */
     fun parseHttp(url: String): URI? {
+        val parsed = parseRawHttp(url, maxLength = MAX_URL_LENGTH) ?: return null
+        val ascii = parsed.toASCIIString()
+        if (ascii.length > MAX_URL_LENGTH) return null
+        val canonical = try {
+            URI(ascii)
+        } catch (_: URISyntaxException) {
+            return null
+        }
+        if (canonical.isOpaque || canonical.host.isNullOrEmpty()) return null
+        return canonical
+    }
+
+    private fun parseRawHttp(url: String, maxLength: Int?): URI? {
+        if (maxLength != null && url.length > maxLength) return null
+        if (hasUnpairedSurrogate(url)) return null
         if (url.any { it.isWhitespace() || it.isISOControl() }) return null
         val scheme = SCHEME.find(url)?.value?.dropLast(1)?.lowercase() ?: return null
         if (scheme != "http" && scheme != "https") return null
-        val uri = try {
+        val parsed = try {
             URI(url)
         } catch (_: URISyntaxException) {
             return null
         }
-        if (uri.isOpaque || uri.host.isNullOrEmpty()) return null
-        return uri
+        if (parsed.isOpaque || parsed.host.isNullOrEmpty()) return null
+        return parsed
+    }
+
+    /** Rejects lone high/low UTF-16 surrogates before [URI.toASCIIString] can choke on them. */
+    private fun hasUnpairedSurrogate(text: String): Boolean {
+        var index = 0
+        while (index < text.length) {
+            val char = text[index]
+            when {
+                char.isHighSurrogate() -> {
+                    if (index + 1 >= text.length || !text[index + 1].isLowSurrogate()) return true
+                    index += 2
+                }
+                char.isLowSurrogate() -> return true
+                else -> index++
+            }
+        }
+        return false
     }
 
     fun isOn(origin: PreviewOrigin, uri: URI): Boolean =

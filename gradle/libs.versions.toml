@@ -19,8 +19,8 @@ compose-bom = "2026.09.00"
 navigation = "2.10.2"
 koin = "4.2.2"
 sshj = "0.41.2"
-# The version sshj 0.41.2 itself is built against.
-bouncycastle = "1.84"
+# Upgraded beyond sshj 0.41.2's 1.84 for CVE-2026-14682 and later security fixes (P16.6).
+bouncycastle = "1.87"
 okhttp = "5.5.1"
 serialization = "1.12.0"
 coroutines = "1.11.0"

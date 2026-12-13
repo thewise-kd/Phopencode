@@ -551,6 +551,25 @@ class SshjConnectorTest {
     }
 
     @Test
+    fun `checkAlive rejects non-positive and infinite timeouts`() = test {
+        val server = server()
+        val session = connect(server.target, password(), options = SshConnectOptions(keepAliveInterval = null))
+        val bad = listOf(Duration.ZERO, (-1).milliseconds, (-5).seconds, Duration.INFINITE, -Duration.INFINITE)
+        bad.forEach { timeout ->
+            assertFailsWith<IllegalArgumentException>("open session must reject $timeout") {
+                session.checkAlive(timeout)
+            }
+        }
+        assertTrue(session.connected.value, "invalid timeout must not drop the session")
+        session.close()
+        bad.forEach { timeout ->
+            assertFailsWith<IllegalArgumentException>("closed session must still reject $timeout") {
+                session.checkAlive(timeout)
+            }
+        }
+    }
+
+    @Test
     fun `a probe times out on real time even under a test dispatcher`() = runTest {
         val proxy = OneWayFreezeProxy(server().port).closeLater()
         val session = probed(proxy)

@@ -273,11 +273,18 @@ class SessionRequestTest {
     }
 
     @Test
-    fun `an ID with a slash stays one path segment`() = runTest {
+    fun `an ID with a slash is refused and query characters stay one path segment`() = runTest {
         TestServer().use { t ->
+            val api = HttpSessionApi(t.transport)
+            for (bad in listOf("a/b?c", "../other", "..%2Fother")) {
+                val error = io.github.thewisekd.phopencode.core.api_http.base.apiError { api.delete(SessionId(bad)) }
+                assertTrue(error is ApiError.BadRequest, bad)
+            }
+            assertEquals(0, t.server.requestCount)
+
             t.enqueue(204)
-            HttpSessionApi(t.transport).delete(SessionId("a/b?c"))
-            assertEquals("/api/session/a%2Fb%3Fc", t.server.takeRequest().target)
+            api.delete(SessionId("a?c"))
+            assertEquals("/api/session/a%3Fc", t.server.takeRequest().target)
         }
     }
 

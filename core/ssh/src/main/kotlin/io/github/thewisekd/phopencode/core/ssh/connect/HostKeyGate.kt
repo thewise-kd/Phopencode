@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.core.ssh.connect
 
+import com.hierynomus.sshj.userauth.certificate.Certificate
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
 import java.security.PublicKey
 import java.util.concurrent.CompletableFuture
@@ -27,6 +28,7 @@ internal class HostKeyGate : SshjHostKeyVerifier {
     private var accepted: HostKey? = null
 
     override fun verify(hostname: String?, port: Int, key: PublicKey): Boolean {
+        if (key is Certificate<*>) return false
         val hostKey = runCatching { hostKeyOf(key) }.getOrNull() ?: return false
         accepted?.let { return it == hostKey }
         if (!presented.complete(hostKey)) return false
@@ -54,8 +56,20 @@ internal class HostKeyGate : SshjHostKeyVerifier {
     }
 
     companion object {
-        /** The SSH wire form, which is what `HostKey` stores. */
-        fun hostKeyOf(key: PublicKey): HostKey =
-            HostKey(KeyType.fromKey(key).toString(), Buffer.PlainBuffer().putPublicKey(key).compactData)
+        private val ALLOWED_TYPES = setOf(
+            KeyType.ED25519,
+            KeyType.ECDSA256,
+            KeyType.ECDSA384,
+            KeyType.ECDSA521,
+            KeyType.RSA,
+        )
+
+        /** The SSH wire form, which is what `HostKey` stores. Rejects certificates, DSA and unknown types. */
+        fun hostKeyOf(key: PublicKey): HostKey {
+            require(key !is Certificate<*>) { "Certificate host keys are not supported" }
+            val type = KeyType.fromKey(key)
+            require(type in ALLOWED_TYPES) { "Unsupported host key type" }
+            return HostKey(type.toString(), Buffer.PlainBuffer().putPublicKey(key).compactData)
+        }
     }
 }

@@ -464,6 +464,27 @@ class MainLoopTest(MainLoopBase):
         self.assertEqual(self.result.get("code"), 0)
         self.finish()
 
+    def test_shutdown_aborts_ntfy_retries_without_firing_remaining_attempts(self):
+        server = self.opencode()
+        write_config(self.config_path, server.url)
+        self.ntfy.statuses = [503] * 5
+
+        def retrying_sender(cfg, sleep):
+            return ntfy.NtfySender(
+                cfg.ntfy_topic.reveal(), server=self.ntfy.url, timeout=5.0,
+                attempts=5, backoff=10.0, max_backoff=10.0, sleep=sleep,
+                allow_http=ntfy.ALLOW_HTTP_FOR_TESTS_ONLY)
+
+        self.start(sender_factory=retrying_sender)
+        self.assertTrue(wait_for(lambda: server.connections() == [200]))
+        server.events.put(form_event())
+        self.assertTrue(wait_for(lambda: self.ntfy.count() == 1))
+        time.sleep(0.15)  # sender is now waiting in retry backoff
+        started = time.monotonic()
+        self.assertEqual(self.finish(), 0)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(self.ntfy.count(), 1)
+
 
 class StartupTest(unittest.TestCase):
     def setUp(self):

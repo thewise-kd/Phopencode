@@ -403,5 +403,74 @@ class HttpEventStreamTest {
         }
     }
 
+    @Test
+    fun `channel byte cap applies backpressure without losing or reordering events`() = realTime { h ->
+        val body = h.stream()
+        val cap = 2_500L
+        val connector = HttpSseConnector(h.transport, maxEventBytes = 4_096, maxBufferedBytes = cap)
+        val connection = connector.open()
+        try {
+            val events = List(10) { i -> "${i.toString().padStart(2, '0')}:" + "x".repeat(997) }
+            events.forEach { body.event(it) }
+            // Wait until the reader has filled up to the 2-event byte cap, then verify it stops there.
+            withTimeout(5_000) { while (connector.bufferedBytesHighWater < 2_000L) delay(10) }
+            delay(100)
+            assertEquals(2_000L, connector.bufferedBytesHighWater)
+
+            val received = mutableListOf<String>()
+            withTimeout(5_000) {
+                while (received.size < events.size) {
+                    val item = connection.next()
+                    if (item is SseEvent) received += item.data
+                }
+            }
+            assertEquals(events, received)
+            assertTrue(
+                connector.bufferedBytesHighWater <= cap,
+                "buffered high water ${connector.bufferedBytesHighWater} exceeded $cap",
+            )
+        } finally {
+            connection.close()
+        }
+        assertEquals(0, connector.activeReaders)
+    }
+
+    @Test
+    fun `a single valid event larger than maxBufferedBytes does not deadlock`() = realTime { h ->
+        val body = h.stream()
+        val connector = HttpSseConnector(h.transport, maxEventBytes = 2_048, maxBufferedBytes = 512L)
+        val connection = connector.open()
+        try {
+            val payload = "z".repeat(1_000)
+            body.event(payload)
+            body.event("after")
+            val got = mutableListOf<String>()
+            withTimeout(5_000) {
+                while (got.size < 2) {
+                    val item = connection.next()
+                    if (item is SseEvent) got += item.data
+                }
+            }
+            assertEquals(listOf(payload, "after"), got)
+        } finally {
+            connection.close()
+        }
+        assertEquals(0, connector.activeReaders)
+    }
+
+    @Test
+    fun `closing a backpressured SSE connection finishes promptly and leaves no reader`() = realTime { h ->
+        val body = h.stream()
+        val connector = HttpSseConnector(h.transport, maxEventBytes = 4_096, maxBufferedBytes = 1_000L)
+        val connection = connector.open()
+        repeat(8) { body.event("y".repeat(1_000)) }
+        withTimeout(5_000) { while (connector.bufferedBytesHighWater < 1_000L) delay(10) }
+        delay(100)
+        assertEquals(1_000L, connector.bufferedBytesHighWater)
+
+        withTimeout(5_000) { connection.close() }
+        assertEquals(0, connector.activeReaders)
+    }
+
     private fun Long.toDuration(): Duration = this.toDouble().let { (it / 1_000_000).milliseconds }
 }

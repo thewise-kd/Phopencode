@@ -244,12 +244,15 @@ internal class Client(port: Int, timeoutMillis: Int = 5_000) : AutoCloseable {
     override fun close() = socket.close()
 }
 
+/** The exact `Host` header value this bridge requires on every HTTP/1.1 request. */
+internal fun PreviewBridge.hostHeader(): String = "127.0.0.1:${origin.bridgePort}"
+
 /** The entry URL's path and query, as the WebView sends them. */
 internal fun PreviewBridge.entryTarget(): String = entry.url.removePrefix(origin.url)
 
 /** Loads the entry URL, as the WebView does first, and returns the cookie the bridge set, as `name=value`. */
 internal fun PreviewBridge.cookie(): String = Client(origin.bridgePort).use { client ->
-    client.send("GET ${entryTarget()} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    client.send("GET ${entryTarget()} HTTP/1.1\r\nHost: ${hostHeader()}\r\n\r\n")
     val reply = client.reply()
     check(reply.status == 302) { "Entry answered ${reply.status}" }
     reply.header("Set-Cookie")!!.substringBefore(';')

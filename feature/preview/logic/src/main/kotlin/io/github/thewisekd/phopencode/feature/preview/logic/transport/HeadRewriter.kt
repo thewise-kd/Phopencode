@@ -8,6 +8,8 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewOrig
  * a browser on the server would send and the WebView sees answers on its own origin.
  */
 internal class HeadRewriter(bridgePort: Int, private val devPort: Int, private val secret: BridgeSecret) {
+    /** The exact `Host` header value every HTTP/1.1 request to this bridge must carry. */
+    val bridgeHost = "${PreviewOrigin.HOST}:$bridgePort"
     private val previewOrigin = PreviewOrigin(bridgePort).url
     private val devAuthority = "localhost:$devPort"
     private val devOrigin = "http://$devAuthority"
@@ -46,6 +48,7 @@ internal class HeadRewriter(bridgePort: Int, private val devPort: Int, private v
         head.headers.forEach { header ->
             when (header.name.lowercase()) {
                 "host", "expect", "proxy-connection", "cookie" -> Unit
+                "transfer-encoding" -> headers += Header("Transfer-Encoding", "chunked")
                 "origin" -> headers += Header(header.name, if (header.value.equals(previewOrigin, ignoreCase = true)) devOrigin else header.value)
                 "referer" -> headers += Header(header.name, toDev(header.value))
                 else -> headers += header
@@ -57,9 +60,13 @@ internal class HeadRewriter(bridgePort: Int, private val devPort: Int, private v
 
     /**
      * The response head for the WebView: loopback `Location`s on the dev port point back to the
-     * preview origin, a `Set-Cookie` of the bridge's own cookie is dropped, the policy is added to
-     * every final response, [DNS_PREFETCH_OFF] replaces the page's own prefetch control on every
-     * response, and [close] ends the connection after it.
+     * preview origin, a `Set-Cookie` of the bridge's own cookie is dropped, out-of-band reporting
+     * and egress headers (`Reporting-Endpoints`, `Report-To`, `NEL`, `Link`, `Clear-Site-Data`,
+     * `Speculation-Rules`, `Content-Security-Policy-Report-Only`) are stripped, `report-uri` and
+     * `report-to` directives are stripped from any upstream `Content-Security-Policy` header while
+     * keeping its other directives, the bridge's policy is added to every final response, [DNS_PREFETCH_OFF]
+     * replaces the page's own prefetch control on every response, and [close] ends the connection
+     * after it.
      */
     fun response(head: ResponseHead, close: Boolean): ByteArray {
         val headers = ArrayList<Header>(head.headers.size + 3)
@@ -69,7 +76,8 @@ internal class HeadRewriter(bridgePort: Int, private val devPort: Int, private v
                 "location" -> headers += Header(header.name, location(header.value))
                 "set-cookie" -> if (!secret.setsBridgeCookie(header.value)) headers += Header(header.name, hostOnly(header.value))
                 "connection", "keep-alive" -> if (!close) headers += header
-                DNS_PREFETCH_CONTROL -> Unit
+                "content-security-policy" -> stripCspReporting(header.value)?.let { headers += Header(header.name, it) }
+                in STRIPPED_RESPONSE_HEADERS -> Unit
                 else -> headers += header
             }
         }
@@ -162,11 +170,51 @@ internal class HeadRewriter(bridgePort: Int, private val devPort: Int, private v
         return host to digits.toInt()
     }
 
+    /**
+     * Removes `report-uri` and `report-to` directives from every comma-separated policy in an
+     * upstream `Content-Security-Policy` field value, keeping all other directives intact. Returns
+     * null when no directives remain.
+     */
+    private fun stripCspReporting(value: String): String? {
+        val policies = value.split(',').mapNotNull { policy ->
+            val kept = policy.split(';').mapNotNull { raw ->
+                val directive = raw.trim { it.isCspWhitespace() }
+                if (directive.isEmpty()) return@mapNotNull null
+                val nameEnd = directive.indexOfFirst { it.isCspWhitespace() }.let { if (it < 0) directive.length else it }
+                val name = directive.substring(0, nameEnd).lowercase()
+                if (name in STRIPPED_CSP_DIRECTIVES) null else directive
+            }
+            if (kept.isEmpty()) null else kept.joinToString("; ")
+        }
+        return if (policies.isEmpty()) null else policies.joinToString(", ")
+    }
+
+    private fun Char.isCspWhitespace(): Boolean =
+        this == ' ' || this == '\t' || this == '\n' || this == '\r' || this == '\u000c'
+
     override fun toString(): String = "HeadRewriter"
 
     private companion object {
         /** The header's name in lower case, as [response] compares names. */
         const val DNS_PREFETCH_CONTROL = "x-dns-prefetch-control"
+
+        /**
+         * Out-of-band reporting, prefetch/preload hints, and state-clearing response headers that
+         * the bridge strips from every upstream response.
+         */
+        val STRIPPED_RESPONSE_HEADERS = setOf(
+            "reporting-endpoints",
+            "report-to",
+            "nel",
+            "link",
+            "clear-site-data",
+            "speculation-rules",
+            "content-security-policy-report-only",
+            DNS_PREFETCH_CONTROL,
+        )
+
+        /** Reporting directives stripped from upstream `Content-Security-Policy` headers. */
+        val STRIPPED_CSP_DIRECTIVES = setOf("report-uri", "report-to")
 
         /**
          * Asks the WebView not to resolve, ahead of a click, the host names of the page's links:

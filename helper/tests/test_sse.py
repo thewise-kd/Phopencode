@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import socket
+import ssl
 import threading
 import time
 import unittest
@@ -478,6 +479,86 @@ class ConfigValidationTest(unittest.TestCase):
         encoded = base64.b64encode(("opencode:" + PASSWORD).encode("utf-8")).decode()
         self.assertNotIn(encoded, repr(c))
         self.assertNotIn(encoded, repr(vars(c)) if hasattr(c, "__dict__") else "")
+
+    def test_allows_http_on_loopback_and_https_anywhere(self):
+        for url in (
+            "http://127.0.0.1:4096",
+            "http://[::1]:4096",
+            "http://localhost:4096",
+            "http://LOCALHOST:4096",
+            "https://opencode.example.org:4096",
+            "https://192.0.2.1:4096",
+        ):
+            with self.subTest(url=url):
+                sse.SseClient(url, password=PASSWORD)
+
+    def test_rejects_plaintext_http_for_non_loopback_hosts(self):
+        for url in (
+            "http://opencode.example.org:4096",
+            "http://192.0.2.1:4096",
+            "http://198.51.100.1:4096",
+            "http://0.0.0.0:4096",
+            "http://[::]:4096",
+            "http://[::2]:4096",
+            "http://[2001:db8::1]:4096",
+            "http://localhost.example.org:4096",
+            "http://[::1%25lo]:4096",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError) as ctx:
+                    sse.SseClient(url, password=PASSWORD)
+                self.assertNotIn(url, str(ctx.exception))
+                self.assertNotIn(PASSWORD, str(ctx.exception))
+
+    def test_rejects_non_ascii_and_control_urls(self):
+        for url in (
+            "http://127.0.0.1:4096/caf\u00e9",
+            "https://caf\u00e9.example.org:4096",
+            "http://127.0.0.1:4096/\u202e",
+            "http://127.0.0.1:4096/a\nb",
+            "http://127.0.0.1:4096/a\\b",
+            "http://127.0.0.1:0",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError) as ctx:
+                    sse.SseClient(url, password=PASSWORD)
+                self.assertNotIn(url, str(ctx.exception))
+
+    def test_default_tls_context_requires_tls_1_2(self):
+        c = sse.SseClient("https://opencode.example.org:4096", password=PASSWORD)
+        conn = c._new_connection()
+        self.assertIsInstance(conn, http.client.HTTPSConnection)
+        self.assertEqual(conn._context.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+
+class LineReaderTest(unittest.TestCase):
+    class _ChunkedResponse:
+        def __init__(self, chunks):
+            self._chunks = iter(chunks)
+
+        def read1(self, n=-1):
+            return next(self._chunks, b"")
+
+    def test_uses_bytearray_and_reads_large_chunked_line_in_linear_time(self):
+        chunk = b"x" * 1024
+        count = 2048
+        chunks = [chunk] * count + [b"\r", b"\nsecond\n"]
+        reader = sse._LineReader(self._ChunkedResponse(chunks), limit=count * len(chunk))
+        self.assertIsInstance(reader._buffer, bytearray)
+        started = time.monotonic()
+        first = reader.read_line()
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(first), count * len(chunk))
+        self.assertEqual(first, "x" * (count * len(chunk)))
+        self.assertLess(elapsed, 1.5, "line reader took %.2fs (O(N^2) regression?)" % elapsed)
+        self.assertEqual(reader.read_line(), "second")
+        self.assertIsNone(reader.read_line())
+
+    def test_rejects_line_exceeding_limit_and_clears_buffer(self):
+        reader = sse._LineReader(self._ChunkedResponse([b"a" * 6, b"b" * 6]), limit=10)
+        with self.assertRaises(sse.SseError):
+            reader.read_line()
+        self.assertEqual(len(reader._buffer), 0)
 
 
 class BackoffTest(unittest.TestCase):

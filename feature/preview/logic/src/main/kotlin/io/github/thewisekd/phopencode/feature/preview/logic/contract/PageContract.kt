@@ -148,6 +148,9 @@ sealed interface PageIntent {
 
     data object DismissExternal : PageIntent
 
+    /** The system WebView cannot isolate the preview; close the bridge and tunnel while keeping the screen open. */
+    data object WebViewTooOld : PageIntent
+
     data object Close : PageIntent
 }
 

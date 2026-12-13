@@ -62,14 +62,15 @@ internal class SftpReader(
     private val sftp: SFTPClient,
     root: String,
     private val connected: () -> Boolean = { true },
+    realRoot: SftpRoot? = null,
     private val onClose: () -> Unit = {},
 ) : AutoCloseable {
     private val paths = SftpRoot.of(root)
     private val closed = AtomicBoolean()
 
-    /** Bound to the real root, found on the server at the first read that needs it. */
+    /** Bound to the real root, shared with [SftpWriter] when opened together or found at the first read. */
     @Volatile
-    private var realPaths: RealPaths? = null
+    private var realPaths: RealPaths? = realRoot?.let { RealPaths(sftp.sftpEngine, RealPaths.Bounds(it, paths)) }
 
     val root: String get() = paths.path
 
@@ -127,12 +128,24 @@ internal class SftpReader(
         val folder = paths.resolve(path)
         return remote {
             sftpCall { sftp.sftpEngine.openDir(locate(folder, followLast = true)) }.closing { directory ->
-                val untilCancelled = RemoteResourceSelector {
-                    if (isActive) RemoteResourceSelector.Result.ACCEPT else RemoteResourceSelector.Result.BREAK
+                var invalidName = false
+                val selector = RemoteResourceSelector { info ->
+                    when {
+                        !isActive -> RemoteResourceSelector.Result.BREAK
+                        isInvalidEntryName(info.name) -> {
+                            invalidName = true
+                            RemoteResourceSelector.Result.BREAK
+                        }
+                        else -> RemoteResourceSelector.Result.ACCEPT
+                    }
                 }
-                val entries = sftpCall { directory.scan(untilCancelled) }
+                val entries = sftpCall { directory.scan(selector) }
                 ensureActive()
-                entries.filter { it.name != "." && it.name != ".." }.map { entry(child(folder, it.name), it.attributes) }
+                if (invalidName) throw SshException.Sftp(SftpFailure.Failed)
+                entries.filter { it.name != "." && it.name != ".." }.map {
+                    if (isInvalidEntryName(it.name)) throw SshException.Sftp(SftpFailure.Failed)
+                    entry(child(folder, it.name), it.attributes)
+                }
             }
         }
     }
@@ -324,6 +337,25 @@ internal class SftpReader(
         fun tooLarge() = SshException.Sftp(SftpFailure.TooLarge)
 
         fun child(folder: String, name: String): String = if (folder == "/") "/$name" else "$folder/$name"
+
+        /** Rejects server-returned names that are empty or contain `/`, NUL or lone UTF-16 surrogates. */
+        fun isInvalidEntryName(name: String): Boolean {
+            if (name.isEmpty()) return true
+            var index = 0
+            while (index < name.length) {
+                val char = name[index]
+                when {
+                    char == '/' || char == '\u0000' -> return true
+                    char.isHighSurrogate() -> {
+                        if (index + 1 >= name.length || !name[index + 1].isLowSurrogate()) return true
+                        index++
+                    }
+                    char.isLowSurrogate() -> return true
+                }
+                index++
+            }
+            return false
+        }
 
         fun entry(path: String, attributes: FileAttributes): FileEntry = FileEntry(
             path = path,

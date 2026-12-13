@@ -22,6 +22,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshState
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -40,6 +41,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.core.ui.component.ConfirmDialog
@@ -110,14 +114,33 @@ internal fun PageScreenContent(
     newHolder: () -> PreviewWebHolder,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val holder = viewModel(key = WEB_HOLDER_KEY) { newHolder() }
     SideEffect {
         holder.bind(state.origin, onIntent, decide)
         holder.sync(context, state)
     }
+    DisposableEffect(holder, lifecycleOwner) {
+        val lifecycle = lifecycleOwner.lifecycle
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            holder.onPause()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> holder.onResume()
+                Lifecycle.Event.ON_PAUSE -> holder.onPause()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            holder.onPause()
+        }
+    }
     var openFailed by rememberSaveable { mutableStateOf(false) }
     var consoleOpen by rememberSaveable { mutableStateOf(false) }
-    val canReload = state.status != PageStatus.Closed
+    val canReload = state.status != PageStatus.Closed && !holder.webViewTooOld
     val reload = { onIntent(PageIntent.Reload) }
 
     PhopencodeScaffold(

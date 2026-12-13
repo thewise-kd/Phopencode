@@ -90,9 +90,17 @@ safe_path() {
         *) return 1 ;;
     esac
     case $1 in
-        *[!A-Za-z0-9._/+@-]*) return 1 ;;
+        /|*[!A-Za-z0-9._/+@-]*|*//*|*/.|*/..|*/./*|*/../*) return 1 ;;
     esac
     return 0
+}
+
+make_work() {
+    if [ -z "$WORK" ]; then
+        tmp_base=${TMPDIR:-/tmp}
+        while [ "${tmp_base%/}" != "$tmp_base" ]; do tmp_base=${tmp_base%/}; done
+        WORK=$(mktemp -d "${tmp_base:-/tmp}/phopencode-uninstall.XXXXXX")
+    fi
 }
 
 case $# in
@@ -113,15 +121,16 @@ esac
 
 # Paths, the same rules as install.sh and notifyd's config.default_path().
 HOME_DIR=${HOME:-}
+while [ "${HOME_DIR%/}" != "$HOME_DIR" ]; do HOME_DIR=${HOME_DIR%/}; done
 safe_path "$HOME_DIR" || fail 8 "HOME must be an absolute path made of A-Z a-z 0-9 . _ / + @ -"
 CONFIG_BASE=${XDG_CONFIG_HOME:-}
 case $CONFIG_BASE in
-    /*) ;;
+    /*) while [ "${CONFIG_BASE%/}" != "$CONFIG_BASE" ]; do CONFIG_BASE=${CONFIG_BASE%/}; done ;;
     *) CONFIG_BASE=$HOME_DIR/.config ;;
 esac
 DATA_BASE=${XDG_DATA_HOME:-}
 case $DATA_BASE in
-    /*) ;;
+    /*) while [ "${DATA_BASE%/}" != "$DATA_BASE" ]; do DATA_BASE=${DATA_BASE%/}; done ;;
     *) DATA_BASE=$HOME_DIR/.local/share ;;
 esac
 safe_path "$CONFIG_BASE" || fail 8 "XDG_CONFIG_HOME has unsupported characters"
@@ -152,7 +161,9 @@ case $rc in
 esac
 
 # 1. The config file goes first: that is what makes notifyd exit.
-rm -f "$CONFIG"
+if [ ! -L "$CONFIG_DIR" ]; then
+    rm -f "$CONFIG"
+fi
 
 USER_ID=$(id -u)
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$USER_ID" ]; then
@@ -161,7 +172,7 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$USER_ID" ]; then
 fi
 
 PYZ_PATTERN=$(printf '%s\n' "$PYZ" | sed 's/[.+]/\\&/g')
-PATTERN="^[^ ]*python[^ ]* +$PYZ_PATTERN( |\$)"
+PATTERN="^[^ ]*python[^ ]* +(-I +)?$PYZ_PATTERN( |\$)"
 HAVE_PGREP=
 if command -v pgrep >/dev/null 2>&1; then
     HAVE_PGREP=yes
@@ -237,7 +248,12 @@ if [ -n "$HAVE_UNIT" ]; then
         systemctl --user disable "$UNIT_NAME" >/dev/null 2>&1 \
             || say "warning: systemctl --user disable $UNIT_NAME failed; its files are removed"
     fi
-    rm -f "$WANTS_LINK" "$UNIT"
+    if [ ! -L "$UNIT_DIR" ]; then
+        if [ ! -L "$UNIT_DIR/default.target.wants" ]; then
+            rm -f "$WANTS_LINK"
+        fi
+        rm -f "$UNIT"
+    fi
     if [ -n "$SYSTEMD" ]; then
         systemctl --user daemon-reload >/dev/null 2>&1 \
             || say "warning: systemctl --user daemon-reload failed"
@@ -250,7 +266,7 @@ cron_failed() {
     say "warning: $*; remove the crontab line ending with ' $MARKER' by hand"
 }
 if command -v crontab >/dev/null 2>&1; then
-    WORK=$(mktemp -d "${TMPDIR:-/tmp}/phopencode-uninstall.XXXXXX")
+    make_work
     rc=0
     crontab -l >"$WORK/current" 2>"$WORK/crontab.err" || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -287,21 +303,37 @@ else
 fi
 
 # 4. Files and the directories install.sh created, each only if empty.
-CREATED=
-if [ -f "$DIRS_FILE" ]; then
-    CREATED=$(sed -n '1!G;h;$p' "$DIRS_FILE")
-fi
-rm -f "$PYZ" "$LOG" "$DIRS_FILE" "$DATA"/.notifyd.pyz.*
-for dir in "$DATA" "$CONFIG_DIR" $CREATED; do
-    safe_path "$dir" || continue
+remove_if_empty_dir() {
+    dir=$1
+    safe_path "$dir" || return 0
     case $dir in
         "$HOME_DIR"/*|"$CONFIG_BASE"|"$CONFIG_BASE"/*|"$DATA_BASE"|"$DATA_BASE"/*) ;;
-        *) continue ;;
+        *) return 0 ;;
     esac
     if [ -d "$dir" ] && [ ! -L "$dir" ]; then
         rmdir "$dir" 2>/dev/null || true
     fi
-done
+}
+
+REVERSED_DIRS=
+if [ -f "$DIRS_FILE" ] && [ ! -L "$DIRS_FILE" ]; then
+    make_work
+    sed -n '1!G;h;$p' "$DIRS_FILE" >"$WORK/dirs"
+    REVERSED_DIRS=$WORK/dirs
+fi
+if [ -d "$DATA" ] && [ ! -L "$DATA" ]; then
+    rm -f "$PYZ" "$LOG" "$DIRS_FILE" "$DATA"/.notifyd.pyz.*
+fi
+if [ -d "$UNIT_DIR" ] && [ ! -L "$UNIT_DIR" ]; then
+    rm -f "$UNIT_DIR/.$UNIT_NAME."*
+fi
+remove_if_empty_dir "$DATA"
+remove_if_empty_dir "$CONFIG_DIR"
+if [ -n "$REVERSED_DIRS" ]; then
+    while IFS= read -r dir || [ -n "$dir" ]; do
+        remove_if_empty_dir "$dir"
+    done <"$REVERSED_DIRS"
+fi
 
 case $STATE in
     running)

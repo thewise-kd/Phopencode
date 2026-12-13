@@ -212,6 +212,77 @@ class DefaultPagePresenterTest {
     }
 
     @Test
+    fun `an overlong finished URL on the origin marks the page loaded and entered without storing it`() = runTest {
+        val presenter = opened()
+        val origin = bridges.opened.single().origin
+        val overlongOnOrigin = "${origin.url}/app?blob=" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH)
+
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/", presenter.state.value.addressText)
+
+        // The session is marked entered, so Reload reloads the safe currentPath instead of re-entering,
+        // and never loads the overlong URL.
+        presenter.onIntent(PageIntent.Reload)
+        assertEquals("${origin.url}/", presenter.state.value.load?.url)
+        assertEquals("/", presenter.state.value.addressText)
+
+        // Navigating to a normal path then finishing an overlong URL preserves the previous safe path.
+        presenter.onIntent(PageIntent.LoadFinished("${origin.url}/before"))
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+        presenter.onIntent(PageIntent.Reload)
+        assertEquals("${origin.url}/before", presenter.state.value.load?.url)
+    }
+
+    @Test
+    fun `an overlong finished URL on the origin restores the address bar from an unsubmitted draft`() = runTest {
+        val presenter = loaded("/before")
+        val origin = bridges.opened.single().origin
+        val overlongOnOrigin = "${origin.url}/app?blob=" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH)
+
+        // Transitioning Opening -> Loaded restores addressText to currentPath.
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.EditAddress("/unsubmitted-draft"))
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+
+        // Finishing while already Loaded also restores addressText to currentPath.
+        presenter.onIntent(PageIntent.EditAddress("/draft-while-loaded"))
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+
+        // Finishing while LoadFailed keeps the failure status and restores addressText to currentPath.
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.LoadFailed(LoadError.HttpStatus(404)))
+        presenter.onIntent(PageIntent.EditAddress("/draft-while-failed"))
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+        assertEquals(PageStatus.LoadFailed(LoadError.HttpStatus(404)), presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+    }
+
+    @Test
+    fun `an overlong finished URL off the origin changes nothing`() = runTest {
+        val presenter = opened()
+        val origin = bridges.opened.single().origin
+
+        listOf(
+            "https://example.com/" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH),
+            "http://127.0.0.1:${origin.bridgePort}@evil.example/" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH),
+        ).forEach { url ->
+            presenter.onIntent(PageIntent.LoadFinished(url))
+            assertEquals(PageStatus.Opening, presenter.status)
+            assertEquals("/", presenter.state.value.addressText)
+        }
+    }
+
+    @Test
     fun `a new navigation from a loaded page is opening again`() = runTest {
         val presenter = loaded()
 
@@ -696,6 +767,121 @@ class DefaultPagePresenterTest {
             presenter.onIntent(PageIntent.RequestExternal(it))
             assertNull(presenter.state.value.pendingExternal, it)
         }
+    }
+
+    @Test
+    fun `a new external request while a confirmation is open is ignored so the link cannot be swapped`() = runTest {
+        val presenter = loaded()
+        val first = "https://docs.example.invalid/guide"
+        val swapped = "https://attacker.example.invalid/phish"
+        val next = "https://second.example.invalid/page"
+
+        presenter.events.test {
+            presenter.onIntent(PageIntent.RequestExternal(first))
+            assertEquals(ExternalLink(first), presenter.state.value.pendingExternal)
+
+            // A second request arriving while the dialog is open must never overwrite the shown URL.
+            presenter.onIntent(PageIntent.RequestExternal(swapped))
+            assertEquals(ExternalLink(first), presenter.state.value.pendingExternal)
+
+            presenter.onIntent(PageIntent.ConfirmExternal)
+            assertEquals(PageEvent.OpenExternal(ExternalLink(first)), awaitItem())
+            assertNull(presenter.state.value.pendingExternal)
+
+            // Once confirmed or dismissed, a later request can open a new dialog.
+            presenter.onIntent(PageIntent.RequestExternal(next))
+            assertEquals(ExternalLink(next), presenter.state.value.pendingExternal)
+            presenter.onIntent(PageIntent.DismissExternal)
+            assertNull(presenter.state.value.pendingExternal)
+            presenter.onIntent(PageIntent.RequestExternal(swapped))
+            assertEquals(ExternalLink(swapped), presenter.state.value.pendingExternal)
+        }
+    }
+
+    @Test
+    fun `an external request is canonicalized to ASCII and overlong URLs are ignored`() = runTest {
+        val presenter = loaded()
+        val raw = "https://evil.example.invalid/\u202Emoc.elgoog"
+        val canonical = "https://evil.example.invalid/%E2%80%AEmoc.elgoog"
+        val overlong = "https://example.invalid/" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH)
+
+        presenter.onIntent(PageIntent.RequestExternal(overlong))
+        assertNull(presenter.state.value.pendingExternal)
+
+        presenter.events.test {
+            presenter.onIntent(PageIntent.RequestExternal(raw))
+            assertEquals(ExternalLink(canonical), presenter.state.value.pendingExternal)
+
+            presenter.onIntent(PageIntent.ConfirmExternal)
+            assertEquals(PageEvent.OpenExternal(ExternalLink(canonical)), awaitItem())
+        }
+    }
+
+    @Test
+    fun `WebViewTooOld closes the bridge and SSH tunnel at once while staying on the screen`() = runTest {
+        val presenter = opened()
+        val tunnel = tunnels.opened.single()
+        val bridge = bridges.opened.single()
+        presenter.onIntent(PageIntent.RequestExternal("https://example.invalid/"))
+
+        presenter.events.test {
+            presenter.onIntent(PageIntent.WebViewTooOld)
+
+            assertTrue(bridge.closed, "bridge must close immediately")
+            assertTrue(tunnel.closed, "tunnel must close immediately")
+            val state = presenter.state.value
+            assertEquals(PageStatus.Opening, state.status)
+            assertNull(state.origin)
+            assertNull(state.load)
+            assertNull(state.pendingExternal)
+            assertEquals(NavigationDecision.Refuse, presenter.decide("https://example.invalid/"))
+            expectNoEvents()
+
+            // Reloading or switching viewport never opens another tunnel or bridge.
+            tunnels.opens()
+            presenter.onIntent(PageIntent.Reload)
+            presenter.onIntent(PageIntent.SetViewport(ViewportMode.Desktop))
+            presenter.onIntent(PageIntent.RequestExternal("https://example.invalid/"))
+            runCurrent()
+            assertEquals(1, tunnels.ports.size)
+            assertEquals(1, bridges.opened.size)
+            assertNull(presenter.state.value.origin)
+            assertNull(presenter.state.value.load)
+            assertNull(presenter.state.value.pendingExternal)
+            expectNoEvents()
+
+            // Back (Close) still closes the screen cleanly.
+            presenter.onIntent(PageIntent.Close)
+            assertEquals(PageStatus.Closed, presenter.status)
+            assertEquals(PageEvent.Close, awaitItem())
+        }
+    }
+
+    @Test
+    fun `WebViewTooOld while a tunnel is still opening cancels it and opens no bridge`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        tunnels.held(gate)
+        val presenter = presenter()
+        runCurrent()
+
+        presenter.onIntent(PageIntent.WebViewTooOld)
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals(emptyList(), bridges.opened)
+        tunnels.opened.forEach { assertTrue(it.closed) }
+        assertNull(presenter.state.value.origin)
+        assertNull(presenter.state.value.load)
+    }
+
+    @Test
+    fun `WebViewTooOld after Close leaves the page closed`() = runTest {
+        val presenter = loaded()
+        presenter.onIntent(PageIntent.Close)
+
+        presenter.onIntent(PageIntent.WebViewTooOld)
+
+        assertEquals(PageStatus.Closed, presenter.status)
     }
 
     // Viewport (P13.15)
