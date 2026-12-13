@@ -333,21 +333,15 @@ class DefaultPagePresenter(
         val path = NavigationPolicy.pathOn(origin, url)
         if (path == null) {
             if (!NavigationPolicy.isOnOrigin(origin, url)) return@liveEdit state
-            entered = true
-            return@liveEdit if (state.status == PageStatus.Opening) {
-                nothingListens = false
-                state.copy(status = PageStatus.Loaded)
-            } else {
-                state
-            }
+        } else {
+            currentPath = path
         }
         entered = true
-        currentPath = path
         if (state.status == PageStatus.Opening) {
             nothingListens = false
-            state.copy(status = PageStatus.Loaded, addressText = path)
+            state.copy(status = PageStatus.Loaded, addressText = currentPath)
         } else {
-            state.copy(addressText = path)
+            state.copy(addressText = currentPath)
         }
     }
 

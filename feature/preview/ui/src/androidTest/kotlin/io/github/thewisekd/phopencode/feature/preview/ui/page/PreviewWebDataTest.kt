@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadError
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadRequest
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageState
@@ -204,7 +205,7 @@ class PreviewWebDataTest {
 
         assertNull(holder.webView)
         assertTrue(view.calls.contains("destroy"))
-        assertTrue(sent.last() is PageIntent.LoadFailed)
+        assertEquals(PageIntent.LoadFailed(LoadError.Network), sent.last())
 
         // The same request is not replayed on a new WebView by itself: a page that kills its renderer
         // would loop. Only the page logic's next request, after the user reloads, loads again.

@@ -8,6 +8,8 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewFail
 import java.io.InputStream
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -665,8 +667,17 @@ class BridgeLimitsTest {
     fun `a 101 Switching Protocols response is refused unless both request and response upgrade to websocket`() {
         data class UpgradeCase(val name: String, val request: (host: String, cookie: String) -> String, val response: String)
 
+        fun webSocketAccept(key: String): String {
+            val digest = MessageDigest.getInstance("SHA-1")
+                .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII))
+            return Base64.getEncoder().encodeToString(digest)
+        }
+
         val validKey = "dGhlIHNhbXBsZSBub25jZQ=="
         val validAccept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        assertEquals(validAccept, webSocketAccept(validKey))
+        val malformedKey = "not-sixteen-bytes"
+        val malformedKeyAccept = webSocketAccept(malformedKey)
         val validWsHeaders = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: $validKey\r\nSec-WebSocket-Version: 13\r\n"
         val validWsReply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $validAccept\r\n\r\n"
 
@@ -674,9 +685,10 @@ class BridgeLimitsTest {
             UpgradeCase(
                 name = "non-websocket request upgrade (h2c)",
                 request = { host, cookie ->
-                    "GET / HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+                    "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n" +
+                        "Sec-WebSocket-Key: $validKey\r\nSec-WebSocket-Version: 13\r\n\r\n"
                 },
-                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+                response = validWsReply,
             ),
             UpgradeCase(
                 name = "non-GET websocket upgrade",
@@ -731,9 +743,10 @@ class BridgeLimitsTest {
                 name = "request with malformed Sec-WebSocket-Key",
                 request = { host, cookie ->
                     "GET /ws HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
-                        "Sec-WebSocket-Key: not-sixteen-bytes\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        "Sec-WebSocket-Key: $malformedKey\r\nSec-WebSocket-Version: 13\r\n\r\n"
                 },
-                response = validWsReply,
+                response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: $malformedKeyAccept\r\n\r\n",
             ),
             UpgradeCase(
                 name = "request with duplicate Sec-WebSocket-Key",

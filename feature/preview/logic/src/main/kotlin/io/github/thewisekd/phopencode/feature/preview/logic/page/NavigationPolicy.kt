@@ -38,12 +38,13 @@ internal object NavigationPolicy {
 
     /**
      * The path, query and fragment of [url] when it is on [origin], with the bridge's secret
-     * parameter dropped from the query; null when it is not on [origin] or exceeds [MAX_URL_LENGTH].
-     * Parses without [URI.toASCIIString] NFC normalization so decomposed Unicode paths keep their
-     * exact characters.
+     * parameter dropped from the query; null when it is not on [origin] or exceeds [MAX_URL_LENGTH]
+     * before or after ASCII percent-encoding. Returns [pathOf] from the un-normalized [URI] so
+     * decomposed Unicode paths keep their exact characters.
      */
     fun pathOn(origin: PreviewOrigin, url: String): String? {
         val uri = parseRawHttp(url, maxLength = MAX_URL_LENGTH)?.takeIf { isOn(origin, it) } ?: return null
+        if (uri.toASCIIString().length > MAX_URL_LENGTH) return null
         return pathOf(uri)
     }
 

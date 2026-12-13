@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.feature.preview.logic.page
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ExternalLink
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationDecision
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewOrigin
+import java.net.URI
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -177,6 +178,33 @@ class NavigationPolicyTest {
     fun `same-origin pathOn keeps decomposed Unicode without NFC normalization`() {
         val nfdPath = "/cafe\u0301?q=e\u0301#a\u0301"
         assertEquals(nfdPath, NavigationPolicy.pathOn(origin, "${origin.url}$nfdPath"))
+    }
+
+    @Test
+    fun `same-origin pathOn rejects Unicode URLs that expand past the maximum URL length after ASCII encoding`() {
+        val prefix = "${origin.url}/"
+        // "\u00E9" is 1 UTF-16 char raw and 6 ASCII chars ("%C3%A9") after percent-encoding.
+        val unicodeCount = 100
+        val padding = NavigationPolicy.MAX_URL_LENGTH - prefix.length - (unicodeCount * 6)
+        val atLimit = prefix + "\u00E9".repeat(unicodeCount) + "a".repeat(padding)
+        assertTrue(atLimit.length < NavigationPolicy.MAX_URL_LENGTH)
+        assertEquals(NavigationPolicy.MAX_URL_LENGTH, URI(atLimit).toASCIIString().length)
+        assertEquals("/" + "\u00E9".repeat(unicodeCount) + "a".repeat(padding), NavigationPolicy.pathOn(origin, atLimit))
+        assertEquals(NavigationDecision.Allow, NavigationPolicy.decide(origin, atLimit))
+
+        val overByOne = atLimit + "a"
+        assertTrue(overByOne.length < NavigationPolicy.MAX_URL_LENGTH)
+        assertEquals(NavigationPolicy.MAX_URL_LENGTH + 1, URI(overByOne).toASCIIString().length)
+        assertNull(NavigationPolicy.pathOn(origin, overByOne))
+        assertEquals(NavigationDecision.Refuse, NavigationPolicy.decide(origin, overByOne))
+        assertTrue(NavigationPolicy.isOnOrigin(origin, overByOne))
+
+        val nfdOverLimit = prefix + "e\u0301".repeat((NavigationPolicy.MAX_URL_LENGTH / 6) + 1)
+        assertTrue(nfdOverLimit.length < NavigationPolicy.MAX_URL_LENGTH)
+        assertTrue(URI(nfdOverLimit).toASCIIString().length > NavigationPolicy.MAX_URL_LENGTH)
+        assertNull(NavigationPolicy.pathOn(origin, nfdOverLimit))
+        assertEquals(NavigationDecision.Refuse, NavigationPolicy.decide(origin, nfdOverLimit))
+        assertTrue(NavigationPolicy.isOnOrigin(origin, nfdOverLimit))
     }
 
     @Test

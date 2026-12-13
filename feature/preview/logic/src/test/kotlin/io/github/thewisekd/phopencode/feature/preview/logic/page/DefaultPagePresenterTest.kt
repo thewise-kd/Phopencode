@@ -240,6 +240,34 @@ class DefaultPagePresenterTest {
     }
 
     @Test
+    fun `an overlong finished URL on the origin restores the address bar from an unsubmitted draft`() = runTest {
+        val presenter = loaded("/before")
+        val origin = bridges.opened.single().origin
+        val overlongOnOrigin = "${origin.url}/app?blob=" + "a".repeat(NavigationPolicy.MAX_URL_LENGTH)
+
+        // Transitioning Opening -> Loaded restores addressText to currentPath.
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.EditAddress("/unsubmitted-draft"))
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+
+        // Finishing while already Loaded also restores addressText to currentPath.
+        presenter.onIntent(PageIntent.EditAddress("/draft-while-loaded"))
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+
+        // Finishing while LoadFailed keeps the failure status and restores addressText to currentPath.
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.LoadFailed(LoadError.HttpStatus(404)))
+        presenter.onIntent(PageIntent.EditAddress("/draft-while-failed"))
+        presenter.onIntent(PageIntent.LoadFinished(overlongOnOrigin))
+        assertEquals(PageStatus.LoadFailed(LoadError.HttpStatus(404)), presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+    }
+
+    @Test
     fun `an overlong finished URL off the origin changes nothing`() = runTest {
         val presenter = opened()
         val origin = bridges.opened.single().origin
