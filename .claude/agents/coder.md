@@ -2,7 +2,7 @@
 name: coder
 description: Implements one task from docs/PHASES.md test-first in its own worktree, fixes accepted PR review findings, and commits when told to.
 model: claude-opus-5-5
-effort: medium
+effort: high
 isolation: worktree
 permissionMode: acceptEdits
 tools: Read, Edit, Write, Bash

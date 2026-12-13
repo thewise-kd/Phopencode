@@ -21,21 +21,21 @@ The task list is in `docs/PHASES.md`; IDs have the form `P<phase>.<number>` (e.g
 
 ## Agents
 
-- `orchestrator`: writes no code; assigns tasks (in parallel when possible), manages the PR branch, pushes completed tasks, and triages Kerpeten PR review findings on GitHub.
-- `coder`: writes tests and code in an isolated worktree, fixes accepted review findings, and commits when told to.
+- `orchestrator`: inherits the main session's model and effort (`model: inherit`); writes no code; assigns tasks (in parallel when possible), manages the PR branch, pushes completed tasks, and triages Kerpeten PR review findings on GitHub.
+- `coder`: runs on `claude-opus-5-5` with `effort: high`; writes tests and code in an isolated worktree, fixes accepted review findings, and commits when told to.
 
 Code and security review happen on the GitHub PR via Kerpeten, following `REVIEW.md` and `.kerpeten.yml`.
 
 ## Task flow
 
-1. Create one branch and one GitHub PR per assigned unit of work (a single task gets a task branch/PR such as `task/p16.1`; a phase or parallel group gets a phase/group branch/PR such as `phase/p16`). Never push directly to `master`.
+1. Create one branch from `development` and one GitHub PR against `development` per assigned unit of work (a single task gets a task branch/PR such as `task/p16.1`; a phase or parallel group gets a phase/group branch/PR such as `phase/p16`). Never push to `master` or directly to `development`; only push to branches created from `development`.
 2. `orchestrator` assigns tasks from `docs/PHASES.md` to `coder`. Independent tasks in the same parallel group run concurrently in separate worktrees.
 3. `coder`: test first, then code, strictly inside the task's owned paths, and run the relevant tests.
-4. `orchestrator` verifies scope and diff, has `coder` make one commit per task (not per test), brings the commit onto the PR branch, pushes the branch, and opens or updates the PR against `master`.
+4. `orchestrator` verifies scope and diff, has `coder` make one commit per task (not per test), brings the commit onto the PR branch, pushes the branch, and opens or updates the PR against `development`.
 5. Kerpeten reviews the PR on GitHub. `orchestrator` inspects Kerpeten's comments:
    - Real issues worth fixing: `orchestrator` sends them to `coder`, verifies tests and scope, commits and pushes the fix to the PR branch, and rechecks Kerpeten's review.
    - Findings not worth fixing: `orchestrator` does not change code; it replies briefly on the GitHub PR comment with the reason and notes them in the summary to the user.
-6. Leave the PR open once review is settled; the user merges the PR on GitHub. Never push directly to `master` or merge the PR automatically.
+6. Leave the PR open once review is settled; never merge a PR without the user's explicit approval, and never push to `master` or directly to `development`.
 
 ## Rules
 

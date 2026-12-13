@@ -290,7 +290,7 @@ class AllowedTodayTest(GuardCase):
 
 
 class PushPolicyTest(GuardCase):
-    """Non-force pushes of feature/PR branches pass; master/main, tags, deletes and force stay blocked."""
+    """Non-force pushes of feature/PR branches pass; master/main/development, tags, deletes and force stay blocked."""
 
     def switch_to_feature(self, name="task/p16.1"):
         self.git("checkout", "-q", "-b", name)
@@ -314,7 +314,7 @@ class PushPolicyTest(GuardCase):
         self.assert_allowed("git push -u origin task/p16.1")
 
     def test_protected_branches_are_blocked(self):
-        for protected in ("master", "main"):
+        for protected in ("master", "main", "development"):
             self.git("checkout", "-q", "-B", protected)
             for command in (
                 "git push",
@@ -328,19 +328,23 @@ class PushPolicyTest(GuardCase):
         for command in (
             "git push origin master",
             "git push origin main",
+            "git push origin development",
             "git push origin HEAD:master",
             "git push origin HEAD:main",
+            "git push origin HEAD:development",
             "git push origin HEAD:refs/heads/master",
             "git push origin phase/p16:refs/heads/main",
+            "git push origin phase/p16:refs/heads/development",
         ):
             self.assert_blocked(command, fragment="push")
 
     def test_feature_branch_tracking_protected_upstream_is_blocked(self):
         self.switch_to_feature("task/p16.1")
-        self.git("config", "branch.task/p16.1.remote", "origin")
-        self.git("config", "branch.task/p16.1.merge", "refs/heads/master")
-        self.assert_blocked("git push", fragment="master")
-        self.assert_blocked("git push origin", fragment="master")
+        for protected in ("master", "development"):
+            self.git("config", "branch.task/p16.1.remote", "origin")
+            self.git("config", "branch.task/p16.1.merge", f"refs/heads/{protected}")
+            self.assert_blocked("git push", fragment=protected)
+            self.assert_blocked("git push origin", fragment=protected)
         # Explicit target to feature branch still works.
         self.assert_allowed("git push -u origin task/p16.1")
 
