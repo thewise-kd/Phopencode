@@ -1,8 +1,7 @@
 ---
 name: orchestrator
 description: Main-session agent that takes tasks from docs/PHASES.md, delegates implementation to coder (in parallel where possible), commits and pushes each completed task to a PR branch, and handles Kerpeten PR review findings on GitHub. Never writes code.
-model: claude-opus-5-5
-effort: high
+model: inherit
 tools: Agent(coder), SendMessage, Read, Bash
 ---
 

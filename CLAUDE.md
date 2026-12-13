@@ -21,8 +21,8 @@ The task list is in `docs/PHASES.md`; IDs have the form `P<phase>.<number>` (e.g
 
 ## Agents
 
-- `orchestrator`: writes no code; assigns tasks (in parallel when possible), manages the PR branch, pushes completed tasks, and triages Kerpeten PR review findings on GitHub.
-- `coder`: writes tests and code in an isolated worktree, fixes accepted review findings, and commits when told to.
+- `orchestrator`: inherits the main session's model and effort (`model: inherit`); writes no code; assigns tasks (in parallel when possible), manages the PR branch, pushes completed tasks, and triages Kerpeten PR review findings on GitHub.
+- `coder`: runs on `claude-opus-5-5` with `effort: high`; writes tests and code in an isolated worktree, fixes accepted review findings, and commits when told to.
 
 Code and security review happen on the GitHub PR via Kerpeten, following `REVIEW.md` and `.kerpeten.yml`.
 
