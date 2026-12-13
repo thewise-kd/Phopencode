@@ -16,6 +16,10 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
 
 /**
  * A tool part's `input` and a part's `metadata` come from the model and the tools, so they can be
@@ -133,5 +137,33 @@ class WireValuesDepthTest {
         var innermost = actual
         repeat(depth) { innermost = assertIs<DataValue.Items>(assertIs<DataValue.Fields>(innermost).values.getValue("a")).values.single() }
         assertEquals(listOf("z", "a", "m", "n", "big"), assertIs<DataValue.Fields>(innermost).values.keys.toList())
+    }
+
+    @Test
+    fun `toDataValue handles deeply nested JsonElements on the heap without stack overflow`() {
+        val depth = 10_000
+        var element: JsonElement = JsonPrimitive(0)
+        repeat(depth) { element = JsonArray(listOf(element)) }
+
+        var converted = element.toDataValue()
+        repeat(depth) { converted = assertIs<DataValue.Items>(converted).values.single() }
+        assertEquals(DataValue.Num(BigDecimal.ZERO), converted)
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun `toDataValue bounds BigDecimal text length and scale`() {
+        val tooLong = JsonUnquotedLiteral("9".repeat(2_000))
+        val tinyScale = JsonUnquotedLiteral("1e-100000000")
+        val hugeScale = JsonUnquotedLiteral("1e100000000")
+        val overMinScale = JsonUnquotedLiteral("1e-401")
+        val overMaxScale = JsonUnquotedLiteral("1e401")
+        for (bad in listOf(tooLong, tinyScale, hugeScale, overMinScale, overMaxScale)) {
+            assertEquals(DataValue.Null, bad.toDataValue(), bad.content)
+        }
+
+        for (good in listOf("1e-400", "1e400", "5e-324", "1.7976931348623157e308", "0.100000000000000000000000000001")) {
+            assertEquals(DataValue.Num(BigDecimal(good)), JsonUnquotedLiteral(good).toDataValue(), good)
+        }
     }
 }

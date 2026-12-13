@@ -2,6 +2,8 @@ package io.github.thewisekd.phopencode.core.session.sync
 
 import io.github.thewisekd.phopencode.core.api.ApiError
 import io.github.thewisekd.phopencode.core.api.ApiException
+import io.github.thewisekd.phopencode.core.api.EventDurable
+import io.github.thewisekd.phopencode.core.api.EventMeta
 import io.github.thewisekd.phopencode.core.api.InboxItem
 import io.github.thewisekd.phopencode.core.api.InteractionApi
 import io.github.thewisekd.phopencode.core.api.MessageApi
@@ -22,9 +24,11 @@ import io.github.thewisekd.phopencode.core.model.SessionStatus
 import io.github.thewisekd.phopencode.core.session.reducer.SeenEvents
 import io.github.thewisekd.phopencode.core.session.reducer.SessionReducer
 import io.github.thewisekd.phopencode.core.session.reducer.SessionState
+import io.github.thewisekd.phopencode.core.session.reducer.Stamp
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration
+import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -90,6 +94,8 @@ import kotlinx.coroutines.yield
  *   gives it: a [ServerEvent.Connected] starts each connection. [run] collects it once.
  * @param pageSize Messages asked for per page.
  * @param maxBuffered The most events held while a fetch runs; see the rules above.
+ * @param maxPages The most message pages fetched in one resync before failing as malformed.
+ * @param maxMessages The most total messages fetched in one resync before failing as malformed.
  */
 class SessionSync(
     val sessionId: SessionId,
@@ -100,6 +106,8 @@ class SessionSync(
     private val retryDelays: RetryDelays = RetryDelays(),
     private val pageSize: Int = DEFAULT_PAGE_SIZE,
     private val maxBuffered: Int = DEFAULT_MAX_BUFFERED,
+    private val maxPages: Int = DEFAULT_MAX_PAGES,
+    private val maxMessages: Int = DEFAULT_MAX_MESSAGES,
 ) {
     /** Follows [sessionId] on [client], over a connection of its own. */
     constructor(
@@ -108,6 +116,8 @@ class SessionSync(
         retryDelays: RetryDelays = RetryDelays(),
         pageSize: Int = DEFAULT_PAGE_SIZE,
         maxBuffered: Int = DEFAULT_MAX_BUFFERED,
+        maxPages: Int = DEFAULT_MAX_PAGES,
+        maxMessages: Int = DEFAULT_MAX_MESSAGES,
     ) : this(
         sessionId,
         client.sessions,
@@ -117,11 +127,15 @@ class SessionSync(
         retryDelays,
         pageSize,
         maxBuffered,
+        maxPages,
+        maxMessages,
     )
 
     init {
         require(pageSize > 0) { "pageSize must be positive" }
         require(maxBuffered > 0) { "maxBuffered must be positive" }
+        require(maxPages > 0) { "maxPages must be positive" }
+        require(maxMessages > 0) { "maxMessages must be positive" }
     }
 
     private val mutableState = MutableStateFlow(SyncState())
@@ -173,6 +187,15 @@ class SessionSync(
 
     private class Held(val seq: Long, val event: SessionEvent)
 
+    /**
+     * Mirror of [SessionReducer]'s `statusStamp` with its raw ordering fields, so applying the
+     * fetched [SessionActivity] during resync never downgrades `statusStamp` to `Stamp(null, null)`.
+     */
+    private class StatusMark(val stamp: Stamp, val seq: Long?, val createdAt: Instant?) {
+        val hasOrder: Boolean
+            get() = seq != null || createdAt != null
+    }
+
     /** One try at fetching. Its fetch runs apart from the loop, so what both touch is volatile. */
     private class Attempt {
         lateinit var result: Deferred<Fetched>
@@ -198,6 +221,8 @@ class SessionSync(
         private var reducer: SessionReducer? = null
         private var fetch: Attempt? = null
         private var attempt = 0
+        private var lastStatusMark: StatusMark? = null
+        private var syntheticStatusIds = 0L
 
         /** This session's events since the connection came up, for the fetch to take. */
         private val buffered = ArrayList<Held>()
@@ -249,7 +274,10 @@ class SessionSync(
                     if (event.sessionId != sessionId || !seen.firstTime(event.meta)) return
                     fetch?.let { hold(it, Held(item.seq, event)) }
                     val current = reducer ?: return
-                    if (current.apply(event)) publish(phase = null)
+                    if (current.apply(event)) {
+                        if (event.writesStatus()) recordLastStatusMark(statusMarkOf(event.meta))
+                        publish(phase = null)
+                    }
                 }
                 else -> Unit
             }
@@ -295,13 +323,67 @@ class SessionSync(
             fetch = null
             val truth = checkNotNull(current.done)
             val (before, after) = buffered.partition { it.seq <= current.statusMark }
+            var reducerMark: StatusMark? = null
+            var beforeLastOrdered: StatusMark? = null
             reducer = seed(truth).apply {
-                before.forEach { apply(it.event) }
-                statusOf(truth.activity)?.let { apply(ServerEvent.SessionStatusChanged(sessionId, it)) }
-                after.forEach { apply(it.event) }
+                before.forEach { held ->
+                    if (apply(held.event) && held.event.writesStatus()) {
+                        reducerMark = advanceStatusMark(reducerMark, held.event.meta)
+                        if (reducerMark!!.hasOrder) beforeLastOrdered = reducerMark
+                    }
+                }
+                val truthMark = statusMarkForTruth(reducerMark, beforeLastOrdered, lastStatusMark)
+                statusOf(truth.activity)?.let { status ->
+                    apply(ServerEvent.SessionStatusChanged(sessionId, status, statusMetaOf(truthMark)))
+                    if (truthMark != null) reducerMark = truthMark
+                }
+                after.forEach { held ->
+                    if (apply(held.event) && held.event.writesStatus()) {
+                        reducerMark = advanceStatusMark(reducerMark, held.event.meta)
+                    }
+                }
             }
+            (reducerMark?.takeIf { it.hasOrder } ?: beforeLastOrdered)?.let(::recordLastStatusMark)
             buffered.clear()
             publish(SyncPhase.Live)
+        }
+
+        private fun statusMarkOf(meta: EventMeta): StatusMark = StatusMark(
+            stamp = Stamp.of(meta, sessionId),
+            seq = meta.durable?.takeIf { it.aggregateId == sessionId.value }?.seq,
+            createdAt = meta.createdAt,
+        )
+
+        private fun advanceStatusMark(current: StatusMark?, meta: EventMeta): StatusMark {
+            val next = statusMarkOf(meta)
+            return if (current != null && next.stamp.isOlderThan(current.stamp)) current else next
+        }
+
+        private fun recordLastStatusMark(candidate: StatusMark) {
+            if (!candidate.hasOrder) return
+            val prior = lastStatusMark
+            if (prior == null || !candidate.stamp.isOlderThan(prior.stamp)) lastStatusMark = candidate
+        }
+
+        private fun statusMarkForTruth(
+            reducerMark: StatusMark?,
+            beforeLastOrdered: StatusMark?,
+            priorMark: StatusMark?,
+        ): StatusMark? {
+            val fromBefore = reducerMark?.takeIf { it.hasOrder } ?: beforeLastOrdered
+            if (priorMark == null || !priorMark.hasOrder) return fromBefore
+            if (reducerMark != null && priorMark.stamp.isOlderThan(reducerMark.stamp)) return fromBefore
+            if (fromBefore == null) return priorMark
+            return if (fromBefore.stamp.isOlderThan(priorMark.stamp)) priorMark else fromBefore
+        }
+
+        private fun statusMetaOf(mark: StatusMark?): EventMeta {
+            if (mark == null || !mark.hasOrder) return EventMeta()
+            val durable = mark.seq?.let { EventDurable(sessionId.value, seq = it, version = 0) }
+            // A synthetic ID lets SeenEvents accept this status event even if the before-event had
+            // no ID and already registered `seq:<session>:<seq>`.
+            val id = if (durable != null) "phopencode:sync-status:${++syntheticStatusIds}" else null
+            return EventMeta(id = id, createdAt = mark.createdAt, durable = durable)
         }
 
         private fun abandonFetch() {
@@ -352,14 +434,21 @@ class SessionSync(
         is SessionActivity.Unknown -> null
     }
 
-    /** Every page, oldest first. A cursor the server hands out twice would loop, so it fails. */
+    /**
+     * Every page, oldest first. A cursor the server hands out twice, or a history that exceeds
+     * [maxPages] or [maxMessages], fails with [ApiError.MalformedResponse] so a misbehaving server
+     * cannot loop or fill memory.
+     */
     private suspend fun allMessages(): List<Message> {
         val all = ArrayList<Message>()
         val cursors = HashSet<PageCursor>()
         var cursor: PageCursor? = null
+        var pages = 0
         while (true) {
+            if (++pages > maxPages) throw ApiException(ApiError.MalformedResponse)
             val query = MessageQuery(limit = pageSize, order = SortOrder.Ascending, cursor = cursor)
             val page = messages.list(sessionId, query)
+            if (page.items.size > maxMessages - all.size) throw ApiException(ApiError.MalformedResponse)
             all += page.items
             val next = page.nextCursor
             if (page.isEnd || next == null) return all
@@ -371,7 +460,21 @@ class SessionSync(
     companion object {
         const val DEFAULT_PAGE_SIZE: Int = 100
         const val DEFAULT_MAX_BUFFERED: Int = 4_096
+        const val DEFAULT_MAX_PAGES: Int = 200
+        const val DEFAULT_MAX_MESSAGES: Int = 10_000
     }
+}
+
+private fun SessionEvent.writesStatus(): Boolean = when (this) {
+    is ServerEvent.SessionStatusChanged,
+    is ServerEvent.ExecutionStarted,
+    is ServerEvent.ExecutionSucceeded,
+    is ServerEvent.ExecutionFailed,
+    is ServerEvent.ExecutionInterrupted,
+    is ServerEvent.RetryScheduled,
+    is ServerEvent.StepStarted,
+    -> true
+    else -> false
 }
 
 /** Whether fetching again later can succeed. */

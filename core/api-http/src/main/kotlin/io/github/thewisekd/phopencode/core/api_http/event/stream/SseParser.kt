@@ -42,7 +42,11 @@ internal data object SseLineRead : SseItem
  *   joining newlines included: exactly this many pass. A larger one fails with [ApiError.MalformedResponse], so a broken server cannot fill the memory.
  */
 internal class SseParser(private val maxEventBytes: Int = DEFAULT_MAX_EVENT_BYTES) {
-    private val data = StringBuilder()
+    private var data = StringBuilder()
+
+    /** Current backing capacity of the line accumulator; for tests. */
+    internal val bufferCapacity: Int
+        get() = data.capacity()
 
     /** UTF-8 size of [data], its final newline included. */
     private var dataBytes = 0L
@@ -93,7 +97,11 @@ internal class SseParser(private val maxEventBytes: Int = DEFAULT_MAX_EVENT_BYTE
     }
 
     private fun reset() {
-        data.setLength(0)
+        if (data.capacity() > MAX_RETAINED_BUFFER_CHARS) {
+            data = StringBuilder()
+        } else {
+            data.setLength(0)
+        }
         dataBytes = 0
         type = null
     }
@@ -102,7 +110,13 @@ internal class SseParser(private val maxEventBytes: Int = DEFAULT_MAX_EVENT_BYTE
         /** Large enough for a tool reply that quotes a big file. */
         const val DEFAULT_MAX_EVENT_BYTES: Int = 8 * 1024 * 1024
 
-        private const val BOM = "﻿"
+        /**
+         * Largest backing capacity retained on the data buffer across events: one big tool event
+         * must not keep a multi-megabyte buffer pinned for the rest of a long-lived stream.
+         */
+        internal const val MAX_RETAINED_BUFFER_CHARS: Int = 16 * 1024
+
+        private const val BOM = "\uFEFF"
     }
 }
 
@@ -110,7 +124,7 @@ internal class SseParser(private val maxEventBytes: Int = DEFAULT_MAX_EVENT_BYTE
  * The UTF-8 size of [text], without encoding it. Text read off the wire as UTF-8 holds no lone
  * surrogate; one would count as the 3 bytes of the replacement character, as the encoder writes it.
  */
-private fun utf8Size(text: String): Long {
+internal fun utf8Size(text: String): Long {
     var bytes = 0L
     var i = 0
     while (i < text.length) {
