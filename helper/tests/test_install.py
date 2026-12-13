@@ -500,6 +500,12 @@ class ScriptSourceTest(unittest.TestCase):
                     continue
                 self.assertIsNone(reads.search(line), line)
 
+    def test_install_uses_mktemp_instead_of_pid_temp_files(self):
+        text = INSTALL.read_text()
+        self.assertNotIn(".$$", text)
+        self.assertIn('mktemp "$DATA/.notifyd.pyz.', text)
+        self.assertIn('mktemp "$UNIT_DIR/.$UNIT_NAME.', text)
+
 
 class InstallTest(unittest.TestCase):
 
@@ -518,7 +524,7 @@ class InstallTest(unittest.TestCase):
         line = lines[0]
         self.assertRegex(line, r"^@reboot /bin/sh -c '[^']*' " + MARKER + "$")
         self.assertNotIn("#", line)
-        self.assertIn(str(box.pyz), line)
+        self.assertIn("-I " + str(box.pyz), line)
         self.assertIn("--config " + str(box.config), line)
         self.assertIn(str(box.log), line)
         return line
@@ -531,8 +537,8 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(result.out, "installed systemd\n")
         self.assert_private_install(box)
         unit = box.unit.read_text()
-        self.assertIn("\nExecStart=%s %s --config %s\n" % (box.stubs / "python3", box.pyz,
-                                                           box.config), unit)
+        self.assertIn("\nExecStart=%s -I %s --config %s\n" % (box.stubs / "python3", box.pyz,
+                                                              box.config), unit)
         self.assertIn("\nRestart=on-failure\n", unit)
         self.assertIn("\nWantedBy=default.target\n", unit)
         for sentinel in SENTINELS:
@@ -557,7 +563,7 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(box.unit.exists())
         nohup = [c for c in result.calls if c["cmd"] == "nohup"]
         self.assertEqual(len(nohup), 1)
-        self.assertEqual(nohup[0]["args"][1:], [str(box.pyz), "--config", str(box.config)])
+        self.assertEqual(nohup[0]["args"][1:], ["-I", str(box.pyz), "--config", str(box.config)])
         self.assertTrue(os.path.isabs(nohup[0]["args"][0]))
         self.assertEqual(stat.S_IMODE(os.stat(str(box.log)).st_mode), 0o600)
 
@@ -1405,6 +1411,303 @@ class MissingCrontabUninstallTest(unittest.TestCase):
         result = box.uninstall()
         self.assertEqual(result.returncode, UNINSTALL_EXIT["cron_unreadable"], result.err)
         self.assertEqual(result.out, "uninstalled\n")
+
+
+class HardeningTest(unittest.TestCase):
+    """P16.5 hardening for install.sh and uninstall.sh."""
+
+    def test_cron_line_runs_python_in_isolated_mode(self):
+        box = Sandbox(self)
+        poison = box.root / "poison"
+        poison.mkdir()
+        (poison / "json.py").write_text("raise RuntimeError('poisoned PYTHONPATH imported')\n")
+        mark = box.root / "isolated"
+        box.source.write_text(
+            "import json, os, sys\n"
+            "with open(os.environ['PHOPENCODE_TEST_MARK'], 'w') as f:\n"
+            "    f.write(json.dumps({'isolated': sys.flags.isolated, 'argv': sys.argv[1:]}))\n")
+        box.write_config()
+        result = box.install()
+        self.assertEqual(result.returncode, 0, result.err)
+        line = box.crontab().decode().splitlines()[0]
+        command = line[len("@reboot "):]
+        env = box.env({"PYTHONPATH": str(poison), "PHOPENCODE_TEST_MARK": str(mark)})
+        run = subprocess.run([SHELL, "-c", command], env=env, cwd=str(poison),
+                             capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        data = json.loads(mark.read_text())
+        self.assertEqual(data["isolated"], 1)
+        self.assertEqual(data["argv"], ["--config", str(box.config)])
+
+    def test_pgrep_pattern_matches_with_and_without_isolated_flag(self):
+        box = Sandbox(self)
+        box.write_config()
+        inst = box.install()
+        self.assertEqual(inst.returncode, 0, inst.err)
+        uninst = box.uninstall()
+        self.assertEqual(uninst.returncode, 0, uninst.err)
+
+        for label, calls in (("install.sh", inst.calls), ("uninstall.sh", uninst.calls)):
+            pgrep_calls = commands(calls, "pgrep")
+            self.assertTrue(pgrep_calls, label)
+            pattern = pgrep_calls[0][-1]
+            pyz = str(box.pyz)
+            # Both legacy (without -I) and isolated (with -I) launches must match.
+            self.assertRegex("/usr/bin/python3 %s --config /x" % pyz, pattern, label)
+            self.assertRegex("/usr/bin/python3 -I %s --config /x" % pyz, pattern, label)
+            self.assertRegex("/usr/bin/python3 -I %s" % pyz, pattern, label)
+            self.assertNotRegex("/usr/bin/python3 -I %s.bak" % pyz, pattern, label)
+            self.assertNotRegex("/usr/bin/python3 -c %s" % pyz, pattern, label)
+            self.assertNotRegex("/usr/bin/vim %s" % pyz, pattern, label)
+
+    @unittest.skipUnless(os.path.isdir("/proc") and shutil.which("pgrep", path="/usr/bin:/bin"),
+                         "needs /proc and pgrep")
+    def test_real_pgrep_matches_legacy_and_isolated_processes(self):
+        for extra_flags in ([], ["-I"]):
+            with self.subTest(flags=extra_flags):
+                box = Sandbox(self, real=("pgrep",))
+                box.data.mkdir(parents=True, exist_ok=True, mode=0o700)
+                box.pyz.write_text("import time\ntime.sleep(60)\n")
+                box.pyz.chmod(0o600)
+                proc = subprocess.Popen(
+                    [shutil.which("python3", path="/usr/bin:/bin")] + extra_flags + [str(box.pyz)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(self._stop_proc, proc)
+                time.sleep(0.2)
+                status = box.install("--status")
+                self.assertEqual(status.out, "status none running\n", status.err)
+                box.write_config()
+                refused = box.install()
+                self.assertEqual(refused.returncode, INSTALL_EXIT["running"], refused.err)
+                self._stop_proc(proc)
+
+    @staticmethod
+    def _stop_proc(proc):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_install_rejects_symlinks_on_data_unit_dir_and_log(self):
+        # Symlink on $DATA (to directory and dangling)
+        for dangling in (False, True):
+            with self.subTest(target="DATA", dangling=dangling):
+                box = Sandbox(self)
+                box.write_config()
+                outside = box.root / "outside-data"
+                if not dangling:
+                    outside.mkdir(mode=0o755)
+                box.data.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(str(outside), str(box.data))
+                result = box.install()
+                self.assertEqual(result.returncode, INSTALL_EXIT["bad_path"], result.err)
+                if not dangling:
+                    self.assertEqual(os.listdir(str(outside)), [])
+                    self.assertEqual(stat.S_IMODE(os.stat(str(outside)).st_mode), 0o755)
+                self.assertIsNone(box.crontab())
+
+        # Symlink on $UNIT_DIR (both systemd and cron modes, to directory and dangling)
+        for systemctl, linger in (("ok", "yes"), ("absent", "no")):
+            for dangling in (False, True):
+                with self.subTest(target="UNIT_DIR", systemctl=systemctl, dangling=dangling):
+                    box = Sandbox(self, systemctl=systemctl, linger=linger)
+                    box.write_config()
+                    outside = box.root / "outside-unit"
+                    if not dangling:
+                        outside.mkdir(mode=0o755)
+                    box.unit.parent.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(str(outside), str(box.unit.parent))
+                    result = box.install()
+                    self.assertEqual(result.returncode, INSTALL_EXIT["bad_path"], result.err)
+                    if not dangling:
+                        self.assertEqual(os.listdir(str(outside)), [])
+                    self.assertFalse(box.pyz.exists())
+                    self.assertIsNone(box.crontab())
+
+        # Symlink on $LOG (to existing file and dangling)
+        for dangling in (False, True):
+            with self.subTest(target="LOG", dangling=dangling):
+                box = Sandbox(self)
+                box.write_config()
+                victim = box.root / "victim.txt"
+                if not dangling:
+                    victim.write_text("keep")
+                    victim.chmod(0o644)
+                box.data.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.symlink(str(victim), str(box.log))
+                result = box.install()
+                self.assertEqual(result.returncode, INSTALL_EXIT["bad_path"], result.err)
+                if not dangling:
+                    self.assertEqual(victim.read_text(), "keep")
+                    self.assertEqual(stat.S_IMODE(os.stat(str(victim)).st_mode), 0o644)
+                else:
+                    self.assertFalse(victim.exists())
+                self.assertIsNone(box.crontab())
+
+        # Symlink on $DIRS_FILE
+        box = Sandbox(self)
+        box.write_config()
+        victim = box.root / "victim-dirs.txt"
+        victim.write_text("untouched")
+        box.data.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.symlink(str(victim), str(box.data / "installed-dirs"))
+        result = box.install()
+        self.assertEqual(result.returncode, INSTALL_EXIT["bad_path"], result.err)
+        self.assertEqual(victim.read_text(), "untouched")
+
+    @unittest.skipUnless(os.path.isdir("/proc") and shutil.which("pgrep", path="/usr/bin:/bin"),
+                         "needs /proc and pgrep")
+    def test_cron_install_guards_missing_nohup_and_setsid(self):
+        for missing in (("nohup",), ("nohup", "setsid")):
+            with self.subTest(missing=missing):
+                real = ["pgrep"]
+                if "setsid" not in missing and shutil.which("setsid", path="/usr/bin:/bin"):
+                    real.append("setsid")
+                box = Sandbox(self, systemctl="absent", real=tuple(real))
+                self.addCleanup(EndToEndTest._reap, box.root)
+                for tool in missing:
+                    os.unlink(str(box.stubs / tool))
+                mark = box.root / "started.json"
+                box.source.write_text(
+                    "import json, os, signal, sys, time\n"
+                    "cfg = sys.argv[sys.argv.index('--config') + 1]\n"
+                    "with open(%r, 'w') as f:\n"
+                    "    json.dump({'isolated': sys.flags.isolated, "
+                    "'hup': int(signal.getsignal(signal.SIGHUP))}, f)\n"
+                    "deadline = time.monotonic() + 60\n"
+                    "while os.path.exists(cfg) and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.05)\n" % str(mark)
+                )
+                box.write_config()
+                result = box.install()
+                self.assertEqual(result.returncode, 0, result.err)
+                self.assertEqual(result.out, "installed cron\n")
+                self.assertTrue(mark.exists(), box.log.read_text() if box.log.exists() else "")
+                info = json.loads(mark.read_text())
+                self.assertEqual(info["isolated"], 1)
+                self.assertEqual(info["hup"], int(signal.SIG_IGN))
+                uninst = box.uninstall(extra={"PHOPENCODE_UNINSTALL_WAIT": "10"})
+                self.assertEqual(uninst.returncode, 0, uninst.err)
+                self.assertEqual(uninst.out, "uninstalled\n")
+
+    def test_strips_trailing_slashes_on_home_xdg_and_tmpdir(self):
+        for systemctl, linger in (("absent", "no"), ("ok", "yes")):
+            with self.subTest(systemctl=systemctl):
+                box = Sandbox(self, systemctl=systemctl, linger=linger, xdg=True)
+                box.write_config()
+                extra = {
+                    "HOME": str(box.home) + "///",
+                    "XDG_CONFIG_HOME": str(box.config_home) + "//",
+                    "XDG_DATA_HOME": str(box.data_home) + "///",
+                    "TMPDIR": str(box.tmp) + "///",
+                }
+                result = box.install(extra=extra)
+                self.assertEqual(result.returncode, 0, result.err)
+                pgrep_pattern = commands(result.calls, "pgrep")[0][-1]
+                self.assertNotIn("//", pgrep_pattern)
+                if systemctl == "ok":
+                    self.assertNotIn("//", box.unit.read_text())
+                else:
+                    self.assertNotIn("//", box.crontab().decode())
+                dirs_file = box.data / "installed-dirs"
+                if dirs_file.exists():
+                    self.assertNotIn("//", dirs_file.read_text())
+                status = box.install("--status")
+                self.assertIn("running\n", status.out)
+                uninst = box.uninstall(extra=extra)
+                self.assertEqual(uninst.returncode, 0, uninst.err)
+                self.assertEqual(uninst.out, "uninstalled\n")
+                self.assertFalse(box.data.exists())
+
+    def test_rejects_dot_dotdot_and_double_slash_paths(self):
+        for bad_var in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+            for suffix in ("/.", "/..", "/./sub", "/../sub", "//sub"):
+                with self.subTest(var=bad_var, suffix=suffix):
+                    box = Sandbox(self, xdg=True)
+                    box.write_config()
+                    bad_val = str(box.home) + suffix
+                    inst = box.install(extra={bad_var: bad_val})
+                    self.assertEqual(inst.returncode, INSTALL_EXIT["bad_path"], inst.err)
+                    uninst = box.uninstall(extra={bad_var: bad_val})
+                    self.assertEqual(uninst.returncode, UNINSTALL_EXIT["bad_path"], uninst.err)
+                    self.assertTrue(box.config.exists())
+        for root_val in ("/", "///"):
+            with self.subTest(root_val=root_val):
+                box = Sandbox(self)
+                box.write_config()
+                self.assertEqual(box.install(extra={"HOME": root_val}).returncode,
+                                 INSTALL_EXIT["bad_path"])
+                self.assertEqual(box.uninstall(extra={"HOME": root_val}).returncode,
+                                 UNINSTALL_EXIT["bad_path"])
+
+    def test_uninstall_reads_installed_dirs_without_glob_expansion(self):
+        box = Sandbox(self)
+        box.write_config()
+        self.assertEqual(box.install().returncode, 0)
+        victim_a = box.home / "victim-a"
+        victim_a.mkdir()
+        victim_b = box.home / "other-empty"
+        victim_b.mkdir()
+        dirs_file = box.data / "installed-dirs"
+        dirs_file.write_text(
+            dirs_file.read_text()
+            + "%s/*\n%s/victim-?\n%s/[a-z]*\n" % (box.home, box.home, box.home)
+        )
+        result = box.uninstall()
+        self.assertEqual(result.returncode, 0, result.err)
+        self.assertTrue(victim_a.is_dir(), "glob pattern in installed-dirs removed victim-a")
+        self.assertTrue(victim_b.is_dir(), "glob pattern in installed-dirs removed other-empty")
+        self.assertFalse(box.data.exists())
+
+    def test_uninstall_rejects_dot_dotdot_and_double_slash_in_installed_dirs(self):
+        box = Sandbox(self)
+        box.write_config()
+        self.assertEqual(box.install().returncode, 0)
+        outside = box.root / "outside-empty"
+        outside.mkdir()
+        inside = box.home / "inside-empty"
+        inside.mkdir()
+        dirs_file = box.data / "installed-dirs"
+        dirs_file.write_text(
+            dirs_file.read_text()
+            + "\n".join([
+                "%s/../outside-empty" % box.home,
+                "%s/inside-empty/../../outside-empty" % box.home,
+                "%s/./inside-empty" % box.home,
+                "%s//inside-empty" % box.home,
+                "%s/inside-empty/." % box.home,
+                "%s/inside-empty/.." % box.home,
+            ]) + "\n"
+        )
+        result = box.uninstall()
+        self.assertEqual(result.returncode, 0, result.err)
+        self.assertTrue(outside.is_dir(), "traversal in installed-dirs removed outside dir")
+        self.assertTrue(inside.is_dir(), "dot/double-slash in installed-dirs removed inside dir")
+
+    def test_uninstall_cleans_leftover_unit_temp_files(self):
+        # Case 1: after a systemd install, with a leftover temp unit file alongside the unit
+        box = Sandbox(self, systemctl="ok", linger="yes")
+        tree = snapshot(box.home)
+        box.write_config()
+        self.assertEqual(box.install().returncode, 0)
+        leftover = box.unit.parent / (".%s.AbCdEf" % UNIT_NAME)
+        leftover.write_text("partial unit\n")
+        result = box.uninstall()
+        self.assertEqual(result.returncode, 0, result.err)
+        self.assertFalse(leftover.exists())
+        self.assertEqual(snapshot(box.home), tree)
+
+        # Case 2: crash left only the temp unit file (no final UNIT file exists)
+        box2 = Sandbox(self, systemctl="ok", linger="yes")
+        box2.unit.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        leftover2 = box2.unit.parent / (".%s.XyZ123" % UNIT_NAME)
+        leftover2.write_text("partial unit\n")
+        result2 = box2.uninstall()
+        self.assertEqual(result2.returncode, 0, result2.err)
+        self.assertFalse(leftover2.exists())
 
 
 def _closed_port():

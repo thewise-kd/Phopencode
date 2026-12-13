@@ -231,6 +231,54 @@ class ConfigFileTest(unittest.TestCase):
                 fields["server_url"] = url
                 self.assert_rejected(self.write(fields), "server_url")
 
+    def test_server_url_allows_http_on_loopback_and_https_anywhere(self):
+        for url in (
+            "http://127.0.0.1:4096",
+            "http://[::1]:4096",
+            "http://localhost:4096",
+            "http://LOCALHOST:4096",
+            "https://opencode.example.org:4096",
+            "https://192.0.2.1:4096",
+            "https://127.0.0.1:4096",
+        ):
+            with self.subTest(url=url):
+                fields = valid_fields()
+                fields["server_url"] = url
+                loaded = config.load(self.write(fields))
+                self.assertEqual(loaded.server_url, url)
+
+    def test_server_url_rejects_plaintext_http_for_non_loopback_hosts(self):
+        for url in (
+            "http://opencode.example.org:4096",
+            "http://192.0.2.1:4096",
+            "http://198.51.100.1:4096",
+            "http://0.0.0.0:4096",
+            "http://[::]:4096",
+            "http://[::2]:4096",
+            "http://[2001:db8::1]:4096",
+            "http://localhost.example.org:4096",
+            "http://[::1%25lo]:4096",
+        ):
+            with self.subTest(url=url):
+                fields = valid_fields()
+                fields["server_url"] = url
+                error = self.assert_rejected(self.write(fields), "server_url", "https")
+                self.assertNotIn(url, str(error))
+
+    def test_non_ascii_urls_are_rejected(self):
+        for field, url in (
+            ("server_url", "http://127.0.0.1:4096/caf\u00e9"),
+            ("server_url", "https://caf\u00e9.example.org:4096"),
+            ("server_url", "http://127.0.0.1:4096/\u202e"),
+            ("ntfy_server", "https://ntfy.example.org/caf\u00e9"),
+            ("ntfy_server", "https://caf\u00e9.example.org"),
+        ):
+            with self.subTest(field=field, url=url):
+                fields = valid_fields()
+                fields[field] = url
+                error = self.assert_rejected(self.write(fields), field)
+                self.assertNotIn(url, str(error))
+
     def test_urls_with_credentials_are_rejected_without_echoing_them(self):
         for field, url in (
             ("server_url", "http://user:%s@127.0.0.1:4096" % SENTINEL_PASSWORD),
@@ -379,8 +427,8 @@ class SourceTest(unittest.TestCase):
     def test_imports_only_the_standard_library(self):
         source = Path(config.__file__).read_text(encoding="utf-8")
         allowed = {
-            "__future__", "errno", "hmac", "json", "os", "pathlib", "re", "stat", "typing",
-            "urllib",
+            "__future__", "errno", "hmac", "ipaddress", "json", "os", "pathlib", "re", "stat",
+            "typing", "urllib",
         }
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.Import):
