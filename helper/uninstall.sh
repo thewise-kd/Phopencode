@@ -347,18 +347,19 @@ remove_if_empty_dir() {
     case $dir in
         "$HOME_DIR"|"$CONFIG_BASE") return 0 ;;
         "$CONFIG_BASE/systemd"|"$UNIT_DIR"|"$WANTS_DIR") real_unit_path || return 0 ;;
-        "$CONFIG_DIR"|"$DATA"|"$DATA_BASE") ;;
+        "$CONFIG_DIR"|"$DATA") ;;
         "$HOME_DIR"/*|"$CONFIG_BASE"/*)
             case $DATA_BASE in
-                "$dir"/*) ;;
+                "$dir"|"$dir"/*) ;;
                 *) return 0 ;;
             esac
-            # A recorded data parent must not lead through a link below either base.
+            # Check the data base itself as well as its recorded parents for linked ancestors.
             parent=${dir%/*}
             while [ "$parent" != "$HOME_DIR" ] && [ "$parent" != "$CONFIG_BASE" ]; do
                 [ ! -L "$parent" ] || return 0
                 parent=${parent%/*}
             done ;;
+        "$DATA_BASE") ;; # External data base, outside both trees.
         *) return 0 ;;
     esac
     if [ ! -L "$dir" ] && [ -d "$dir" ]; then
@@ -389,6 +390,8 @@ if [ -n "$REVERSED_DIRS" ]; then
     while IFS= read -r dir || [ -n "$dir" ]; do
         remove_if_empty_dir "$dir"
     done <"$REVERSED_DIRS"
+    # Removing nested data parents may just have emptied the config directory.
+    remove_if_empty_dir "$CONFIG_DIR"
 fi
 
 if [ -n "$INCOMPLETE" ]; then exit 8; fi

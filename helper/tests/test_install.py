@@ -859,36 +859,51 @@ class UninstallTest(unittest.TestCase):
         self.assertFalse(box.data.exists())
         self.assertFalse(box.unit.parent.exists())
 
-    def test_removes_only_recorded_data_parents_under_external_config_base(self):
+    def test_removes_only_recorded_data_parents_under_config_base(self):
+        for xdg in (False, True):
+            with self.subTest(xdg=xdg):
+                box = Sandbox(self, xdg=xdg)
+                box.write_config()
+                local = box.config_home / "local"
+                extra = {"XDG_DATA_HOME": str(local / "share")}
+                result = box.install(extra=extra)
+                self.assertEqual(result.returncode, 0, result.err)
+                manifest = local / "share" / "phopencode" / "installed-dirs"
+                self.assertIn(str(local), manifest.read_text().splitlines())
+                # Process the forged entry last, when the pre-existing config base is empty.
+                manifest.write_text(str(box.config_home) + "\n" + manifest.read_text())
+                result = box.uninstall(extra=extra)
+                self.assertEqual(result.returncode, 0, result.err)
+                self.assertEqual(list(box.config_home.iterdir()), [])
+
+    def test_removes_config_dir_when_recorded_data_parents_were_inside_it(self):
         box = Sandbox(self, xdg=True)
         box.write_config()
-        local = box.config_home / "local"
-        extra = {"XDG_DATA_HOME": str(local / "share")}
+        extra = {"XDG_DATA_HOME": str(box.config.parent / "local" / "share")}
         result = box.install(extra=extra)
         self.assertEqual(result.returncode, 0, result.err)
-        manifest = local / "share" / "phopencode" / "installed-dirs"
-        self.assertIn(str(local), manifest.read_text().splitlines())
-        # Even a forged entry for the pre-existing config base must be ignored.
-        manifest.write_text(str(box.config_home) + "\n" + manifest.read_text())
         result = box.uninstall(extra=extra)
         self.assertEqual(result.returncode, 0, result.err)
         self.assertEqual(list(box.config_home.iterdir()), [])
 
-    def test_manifest_cannot_remove_data_parent_through_link_in_config_tree(self):
-        box = Sandbox(self, xdg=True)
-        box.write_config()
-        outside = box.root / "outside"
-        outside.mkdir()
-        link = box.config_home / "link"
-        link.symlink_to(outside)
-        parent = link / "local"
-        data_home = parent / "share"
-        data = data_home / "phopencode"
-        data.mkdir(parents=True)
-        (data / "installed-dirs").write_text("%s\n%s\n" % (parent, data_home))
-        result = box.uninstall(extra={"XDG_DATA_HOME": str(data_home)})
-        self.assertEqual(result.returncode, 0, result.err)
-        self.assertTrue((outside / "local").is_dir())
+    def test_manifest_cannot_remove_data_parents_through_link_under_home_or_config(self):
+        for base in ("home", "config_home"):
+            with self.subTest(base=base):
+                box = Sandbox(self, xdg=True)
+                box.write_config()
+                outside = box.root / "outside"
+                outside.mkdir()
+                link = getattr(box, base) / "link"
+                link.symlink_to(outside)
+                parent = link / "local"
+                data_home = parent / "share"
+                data = data_home / "phopencode"
+                data.mkdir(parents=True)
+                (data / "installed-dirs").write_text("%s\n%s\n" % (parent, data_home))
+                result = box.uninstall(extra={"XDG_DATA_HOME": str(data_home)})
+                self.assertEqual(result.returncode, 0, result.err)
+                self.assertTrue((outside / "local").is_dir())
+                self.assertTrue((outside / "local" / "share").is_dir())
 
     def test_systemd_mkdir_failure_preserves_records_for_uninstall(self):
         for component in ("systemd", "user"):
