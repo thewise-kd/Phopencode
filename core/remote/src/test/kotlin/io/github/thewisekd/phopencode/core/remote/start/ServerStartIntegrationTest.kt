@@ -194,6 +194,19 @@ class ServerStartIntegrationTest {
     }
 
     @Test
+    fun `an early launcher exit stops children in its detached group before reporting failure`() {
+        home.resolve("child").writeText("")
+        for (mode in listOf("exit", "inuse")) {
+            givenFake(mode)
+            val port = freePort()
+            val failure = start(ServerStartOptions(port = port, timeout = 10.seconds)).exceptionOrNull()
+            if (mode == "exit") assertIs<ServerStartException.Exited>(failure) else assertIs<ServerStartException.PortInUse>(failure)
+            awaitGone(record.resolve("pid-child.$port").readText().trim().toLong())
+            assertFalse(stateDir.resolve("server.state").exists())
+        }
+    }
+
+    @Test
     fun `a silent server times out and is stopped`() {
         givenFake("silent")
         val failure = start(ServerStartOptions(port = freePort(), timeout = 2.seconds)).exceptionOrNull()
@@ -218,6 +231,22 @@ class ServerStartIntegrationTest {
         val started = start(ServerStartOptions(timeout = 20.seconds)).getOrThrow()
         assertEquals(4096, started.port)
         assertEquals(listOf("serve", "--hostname", "127.0.0.1"), record.resolve("argv").readLines())
+    }
+
+    @Test
+    fun `the script recognizes ANSI inside and after the readiness phrase`() {
+        givenFake("color")
+        val started = start(ServerStartOptions(timeout = 3.seconds)).getOrThrow()
+        assertEquals(4096, started.port)
+    }
+
+    @Test
+    fun `a complete decorated line one byte too long cannot report a prefix of the port`() {
+        givenFake("decorated")
+        val failure = start(ServerStartOptions(timeout = 3.seconds)).exceptionOrNull()
+        assertIs<ServerStartException.UnexpectedOutput>(failure)
+        awaitGone(recordedPid()!!)
+        assertFalse(stateDir.resolve("server.state").exists())
     }
 
     @Test
@@ -443,6 +472,8 @@ class ServerStartIntegrationTest {
             if [ -f "${'$'}HOME/child" ]; then sleep 300 & echo ${'$'}! > "${'$'}rec/pid-child.${'$'}port"; fi
             case ${'$'}mode in
               ok) echo "opencode starting"; echo "server listening on http://127.0.0.1:${'$'}port" ;;
+              color) printf '\033[32mserver listen\033[1ming on\033[0m http://127.0.0.1:4096\n' ;;
+              decorated) printf '\033]%0469d\007server listening on http://127.0.0.1:4096\n' 0 ;;
               wide) echo "server listening on http://0.0.0.0:${'$'}port" ;;
               inuse) echo "error: Failed to start server. Is port ${'$'}port in use? EADDRINUSE" >&2; exit 1 ;;
               exit) echo "fatal: no config" >&2; exit 3 ;;

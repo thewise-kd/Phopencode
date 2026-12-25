@@ -111,6 +111,17 @@ class SshjRemoteExecTest {
     }
 
     @Test
+    fun `a large escaped command near the Linux argument limit preserves binary stdin`() = test {
+        val value = "é".repeat(65_000) + " !1 \$HOME `id` \$(id) ' \\ \nç"
+        val input = byteArrayOf(0, 10, -1, 92, 13, 0)
+        val command = "printf %s ${ShellQuote.quote(value)}\ncat\n\n"
+        assertTrue(command.encodeToByteArray().size < 128 * 1024)
+        val result = session().exec.run(ExecRequest(command, input))
+        assertEquals(0, result.exitCode)
+        assertContentEquals(value.encodeToByteArray() + input, result.stdout)
+    }
+
+    @Test
     fun `stderr written before the PID line, beyond the channel window, cannot block the start`() = test {
         val size = 4 * 1024 * 1024
         val server = ExecTestServer(startupStderrBytes = size).closeLater()

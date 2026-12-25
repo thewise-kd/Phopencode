@@ -360,8 +360,11 @@ class ServerStarterTest {
     }
 
     @Test
-    fun `the script prints only a bounded ready line`() {
-        assertTrue("cut -c1-${StartScript.MAX_READY_CHARS}" in StartScript.SCRIPT)
+    fun `only bounded ready lines are accepted even after stripping decorations`() {
+        val ready = "server listening on http://127.0.0.1:4096"
+        val atLimit = "\u001B]" + "x".repeat(StartScript.MAX_READY_CHARS - ready.length - 3) + "\u0007" + ready
+        assertEquals(4096, StartScript.readyPort(atLimit, null))
+        assertEquals(null, StartScript.readyPort(" $atLimit", null))
         assertTrue(StartScript.MAX_READY_CHARS < ServerStarter.MAX_OUTPUT_BYTES / 4)
     }
 

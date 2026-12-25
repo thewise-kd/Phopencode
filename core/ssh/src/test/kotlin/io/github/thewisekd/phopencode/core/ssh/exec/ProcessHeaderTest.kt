@@ -11,8 +11,12 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.junit.jupiter.api.io.TempDir
 
 class ProcessHeaderTest {
+    @TempDir
+    lateinit var dir: Path
+
     private fun read(text: String) = ByteArrayInputStream(text.encodeToByteArray()).let { input ->
         val header = ProcessHeader.read(input)
         Triple(header.pid, header.leftover.decodeToString(), input.readBytes().decodeToString())
@@ -54,7 +58,7 @@ class ProcessHeaderTest {
     @Test
     fun `the wrapper passes the inner command with no quotes, backslashes, whitespace or newlines`() {
         val hostile = "echo 'a\\' \"b\" \\\\ \$HOME \$(id) `id` !1\nline2\t\rçğıöşü İI"
-        val wrapped = ProcessHeader.wrap(hostile)
+        val wrapped = ProcessHeader.wrap(hostile).commandLine
         val marker = " phopencode-exec "
         val idx = wrapped.indexOf(marker)
         assertTrue(idx > 0, "Expected phopencode-exec argument in: $wrapped")
@@ -92,6 +96,7 @@ class ProcessHeaderTest {
             "printf '%s' '!1 ~ * ? [a] {b,c} \$HOME \$(id) `id` çğıöşü İI'",
             "printf 'line1\\n'\nprintf 'line2\\n'\n\n",
             "printf '%s' \"\$IFS\"",
+            "printf '%s' \"\$_p\"",
             "true",
         )
         val shells = listOf(
@@ -104,7 +109,7 @@ class ProcessHeaderTest {
         assertTrue(shells.isNotEmpty(), "Precondition: at least /bin/sh must exist")
 
         for (command in commands) {
-            val wrapped = ProcessHeader.wrap(command)
+            val wrapped = ProcessHeader.wrap(command).commandLine
             val expected = runShell(listOf("/bin/sh", "-c", command))
             assertEquals(0, expected.exitCode, "Test command failed in /bin/sh: $command -> ${expected.stderr.decodeToString()}")
             for (shell in shells) {
@@ -152,14 +157,33 @@ class ProcessHeaderTest {
 
     private data class ShellOut(val stdout: ByteArray, val stderr: ByteArray, val exitCode: Int)
 
+    @Test
+    fun `the shell helper supplies EOF and drains stderr even with stdout open`() {
+        val result = runShell(listOf("sh", "-c", "cat; head -c 1048576 /dev/zero >&2; printf done"))
+        assertEquals(0, result.exitCode)
+        assertEquals("done", result.stdout.decodeToString())
+        assertEquals(1048576, result.stderr.size)
+    }
+
     private fun runShell(argv: List<String>): ShellOut {
+        val stdout = dir.resolve("stdout")
+        val stderr = dir.resolve("stderr")
         val proc = ProcessBuilder(argv).apply {
             environment()["IFS"] = " \t\n"
+            environment()["_p"] = "inherited ç"
+            redirectOutput(stdout.toFile())
+            redirectError(stderr.toFile())
         }.start()
-        val stdout = proc.inputStream.readAllBytes()
-        val stderr = proc.errorStream.readAllBytes()
-        assertTrue(proc.waitFor(10, TimeUnit.SECONDS), "Command timed out: $argv")
-        return ShellOut(stdout, stderr, proc.exitValue())
+        try {
+            proc.outputStream.close()
+            assertTrue(proc.waitFor(10, TimeUnit.SECONDS), "Command timed out: ${argv.first()}")
+            return ShellOut(Files.readAllBytes(stdout), Files.readAllBytes(stderr), proc.exitValue())
+        } finally {
+            if (proc.isAlive) {
+                proc.descendants().use { children -> children.forEach { it.destroyForcibly() } }
+                proc.destroyForcibly().waitFor(5, TimeUnit.SECONDS)
+            }
+        }
     }
 
     /**

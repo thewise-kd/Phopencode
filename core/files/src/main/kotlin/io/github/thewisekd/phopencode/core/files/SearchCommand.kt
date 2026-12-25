@@ -99,12 +99,13 @@ internal object SearchCommand {
             if (!line.startsWith(MARKER_PREFIX)) continue
             val body = line.removePrefix(MARKER_PREFIX)
             if (body == NONE) {
+                if (unavailable) return Outcome.Unknown
                 unavailable = true
                 continue
             }
             val parts = body.split(' ')
-            val value = parts.getOrNull(1)?.toIntOrNull()
-            if (parts.size != 2 || value == null || value < 0) return Outcome.Unknown
+            if (parts.size != 2 || parts[1].any { it !in '0'..'9' }) return Outcome.Unknown
+            val value = parts[1].toIntOrNull() ?: return Outcome.Unknown
             when (parts[0]) {
                 RG -> {
                     if (tool != null) return Outcome.Unknown

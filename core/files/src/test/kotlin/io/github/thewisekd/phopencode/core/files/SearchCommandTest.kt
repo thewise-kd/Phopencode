@@ -33,6 +33,16 @@ class SearchCommandTest {
         assertEquals(SearchCommand.Outcome.Unknown, SearchCommand.outcome("${prefix}rg nope\n${prefix}head 0\n".encodeToByteArray()))
         assertEquals(SearchCommand.Outcome.Unknown, SearchCommand.outcome("${prefix}rg -1\n${prefix}head 0\n".encodeToByteArray()))
         assertEquals(SearchCommand.Outcome.Unknown, SearchCommand.outcome("${prefix}rg 0\n${prefix}grep 0\n${prefix}head 0\n".encodeToByteArray()))
+        assertEquals(SearchCommand.Outcome.Unknown, SearchCommand.outcome("${prefix}rg 0\n${prefix}head 1\n${prefix}head 0\n".encodeToByteArray()))
+        assertEquals(SearchCommand.Outcome.Unknown, SearchCommand.outcome("${prefix}none\n${prefix}none\n".encodeToByteArray()))
         assertEquals(SearchCommand.Outcome.Unknown, SearchCommand.outcome("${prefix}none\n${prefix}rg 0\n${prefix}head 0\n".encodeToByteArray()))
+    }
+
+    @Test
+    fun `only unsigned ASCII decimal statuses are valid`() {
+        for (bad in listOf("-0", "+0", "٠", "2147483648")) {
+            assertEquals(SearchCommand.Outcome.Unknown, SearchCommand.outcome("${prefix}rg $bad\n${prefix}head 0\n".encodeToByteArray()))
+            assertEquals(SearchCommand.Outcome.Unknown, SearchCommand.outcome("${prefix}grep 0\n${prefix}head $bad\n".encodeToByteArray()))
+        }
     }
 }

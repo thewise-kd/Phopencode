@@ -14,9 +14,9 @@ import java.io.InputStream
  * The login shell may not be POSIX `sh` (for example `fish`, where single quotes unescape `\'` and
  * `\\`, or `csh`/`tcsh`, where single quotes cannot span newlines and `2>/dev/null` is not stderr
  * redirection). Both [wrap] and [killCommand] therefore hand off to `exec sh -c '...'` using only
- * single-quoted scripts free of `'`, `\\`, `\'`, `!` and newlines, and [wrap] encodes the inner
- * command using only `[A-Za-z0-9._/-]` so the login shell sees no quotes, backslashes, whitespace
- * or newlines in it. The inner `sh` decodes it with POSIX shell builtins alone (no external binary
+ * single-quoted scripts free of `'`, `\\`, `\'`, `!` and newlines. [wrap] sends the command as a
+ * `[A-Za-z0-9._/-]` token or, when that would overflow the login shell's argument, a separate
+ * stdin record. The inner `sh` decodes it with POSIX shell builtins alone (no external binary
  * and no modification to the command's `IFS` or environment).
  */
 internal object ProcessHeader {
@@ -26,12 +26,29 @@ internal object ProcessHeader {
     private const val NEWLINE = '\n'.code
 
     private val WRAPPER_SCRIPT: String = $$$"""
-        echo $$${PREFIX}$$; _p=$(set -f; IFS=_; set -- $1; _h=$1; shift; _t=; [ $# -gt 0 ] && _t=$(printf "\134%s" "$@"); printf %b "$_h$_t"); _p=${_p#x}; set -- "${_p%x}"; unset _p; exec sh -c "$1" sh
+        echo $$${PREFIX}$$; set -- "$(set -f; IFS=_; set -- $1; _h=$1; shift; _t=; [ $# -gt 0 ] && _t=$(printf "\134%s" "$@"); printf %b "$_h$_t")"; set -- "${1#x}"; exec sh -c "${1%x}" sh
     """.trimIndent()
 
-    fun wrap(command: String): String {
+    // Linux MAX_ARG_STRLEN on 4 KiB pages, including the terminating NUL. The wrapper is ASCII.
+    private const val ARGUMENT_BYTES = 128 * 1024
+
+    // Read exactly one complete record and check its byte count before decoding. Only the
+    // substitution changes locale or assigns a variable; the command inherits the original env.
+    private val STDIN_SCRIPT: String = $$$"""
+        echo $$${PREFIX}$$; set -- "$(LC_ALL=C; IFS= read -r _line && [ "${#_line}" = "$1" ] && printf %b "$_line")"; [ -n "$1" ] || exit 1; exec sh -c "${1%x}" sh
+    """.trimIndent()
+
+    class Wrapped(val commandLine: String, val stdinPrefix: ByteArray? = null)
+
+    fun wrap(command: String): Wrapped {
         require('\u0000' !in command) { "Command contains a NUL byte" }
-        return "exec sh -c '$WRAPPER_SCRIPT' phopencode-exec ${encode(command)}"
+        val inline = "exec sh -c '$WRAPPER_SCRIPT' phopencode-exec ${encode(command)}"
+        if (inline.length < ARGUMENT_BYTES) return Wrapped(inline)
+
+        // The record bypasses the login shell. Escape only printf %b's escape character and
+        // the record delimiter; the final x protects trailing newlines in command substitution.
+        val record = (command.replace("\\", "\\\\").replace("\n", "\\n") + "x\n").encodeToByteArray()
+        return Wrapped("exec sh -c '$STDIN_SCRIPT' phopencode-exec ${record.size - 1}", record)
     }
 
     /**
