@@ -44,10 +44,10 @@ import net.schmizz.sshj.sftp.SFTPException
  *
  * Paths: [SftpRoot] checks the text before any request. Then, on the server, [RealPaths] finds
  * where the folder that holds the changed name really is, and every symlink on the way must land
- * inside the real root, so a symlinked folder cannot lead a change outside. This costs one `lstat`
- * per path segment. [writeAtomic] also follows a symlink at the target itself, under the same rule.
- * The checks and the change are separate requests: something else that swaps a folder for a
- * symlink in between can still win that race.
+ * inside the real root. [writeAtomic] also follows a symlink at the target itself, under the same
+ * rule. We recheck resolved directories before following a link in [mkdir] with parents and before
+ * committing an upload. Checks and changes are separate requests: a swap after the last check can
+ * still win the race. If the temporary file's folder is no longer safe, cleanup may leave it behind.
  *
  * [writeAtomic] writes `.phopencode-<128 random bits>.tmp` in the target's real folder, created
  * exclusively and owner-only, syncs it with `fsync@openssh.com` when the server offers it, gives it
@@ -123,6 +123,7 @@ internal class SftpWriter private constructor(
             }
             io {
                 out.flush()
+                verifyDirectory(folder) { ensureActive() }
                 val mode = options.permissions ?: existing?.permissions() ?: defaultMode(folder)
                 open.remote.setAttributes(FileAttributes.Builder().withPermissions(mode).build())
                 if (engine.supportsServerExtension(FSYNC, OPENSSH)) {
@@ -131,10 +132,12 @@ internal class SftpWriter private constructor(
                 }
                 open.remote.close()
                 file = null
+                verifyDirectory(folder) { ensureActive() }
+                if (options.overwrite) rejectNewLink(lstatOrNull(target.path))
             }
             // Once the rename is on its way, its outcome is the outcome: no cancellation between.
             io(NonCancellable) {
-                replace(temp, target.path, options.overwrite)
+                replace(temp, target.path, options.overwrite, preserveLinks = true)
                 committed = true
                 hooks.afterCommit()
             }
@@ -146,7 +149,10 @@ internal class SftpWriter private constructor(
             if (!committed) {
                 withContext(NonCancellable + Dispatchers.IO) {
                     file?.let { runCatching { it.remote.close() } }
-                    runCatching { engine.remove(temp) }
+                    runCatching {
+                        verifyDirectory(folder)
+                        engine.remove(temp)
+                    }
                 }
             }
         }
@@ -225,8 +231,21 @@ internal class SftpWriter private constructor(
 
     // Paths
 
+    /** lstat follows intermediate links, so check each prefix of a previously resolved folder. */
+    private fun verifyDirectory(folder: String, checkpoint: () -> Unit = {}) {
+        var current = "/"
+        for (name in folder.split('/')) {
+            if (name.isEmpty()) continue
+            current = child(current, name)
+            checkpoint()
+            if (lstatOrNull(current)?.type != FileMode.Type.DIRECTORY) throw rejected()
+        }
+    }
+
     /** An existing link occupies the name unless it resolves to a directory. */
     private fun mkdirLinkTarget(link: String, hops: RealPaths.Hops): String {
+        // Recheck only at a link, without replaying logical links or resetting the hop budget.
+        verifyDirectory(parentOf(link), hops.checkpoint)
         val target = try {
             real.locateLink(link, hops)
         } catch (e: SshException.Sftp) {
@@ -259,10 +278,14 @@ internal class SftpWriter private constructor(
         val context = currentCoroutineContext()
         val resolved = real.locate(logical, followLast = true) { context.ensureActive() }
         val attributes = lstatOrNull(resolved)
-        // A link appeared after resolution. Never inherit its mode or rename over it.
-        if (attributes?.type == FileMode.Type.SYMLINK) throw SshException.Sftp(SftpFailure.Failed)
+        rejectNewLink(attributes)
         if (resolved == realRoot.path && attributes?.type != FileMode.Type.DIRECTORY) throw rejected()
         return Target(resolved, attributes)
+    }
+
+    /** A link observed after resolution is neither a source of permissions nor ours to replace. */
+    private fun rejectNewLink(attributes: FileAttributes?) {
+        if (attributes?.type == FileMode.Type.SYMLINK) throw SshException.Sftp(SftpFailure.Failed)
     }
 
     // Requests
@@ -304,7 +327,7 @@ internal class SftpWriter private constructor(
      * Renames [from] to [to]. Without [overwrite] an existing [to] fails. With it, `posix-rename`
      * replaces at once, or else the old [to] goes aside first (see the class comment).
      */
-    private suspend fun replace(from: String, to: String, overwrite: Boolean) {
+    private suspend fun replace(from: String, to: String, overwrite: Boolean, preserveLinks: Boolean = false) {
         if (overwrite && engine.supportsServerExtension(POSIX_RENAME, OPENSSH)) {
             val charset = engine.subsystem.remoteCharset
             engine.newExtendedRequest("$POSIX_RENAME@$OPENSSH").putString(from, charset).putString(to, charset)
@@ -315,8 +338,10 @@ internal class SftpWriter private constructor(
             engine.rename(from, to, emptySet())
             return
         } catch (e: SFTPException) {
+            if (overwrite && preserveLinks) verifyDirectory(parentOf(to))
             val existing = lstatOrNull(to) ?: throw e
             if (!overwrite) throw SshException.Sftp(SftpFailure.AlreadyExists, null)
+            if (preserveLinks) rejectNewLink(existing)
             moveAside(from, to, existing, e)
         }
     }
