@@ -250,6 +250,25 @@ class SyncBufferAndStatusTest {
     }
 
     @Test
+    fun `a lower sequence can carry the latest time covered by the snapshot`() = runTest {
+        val f = SyncFixture()
+        f.client.sessions.setActivity(SESSION, SessionActivity.Running)
+        f.client.control.stall()
+        f.start(backgroundScope)
+        runCurrent()
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_first", 10, 50)))
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_later_time", 9, 60)))
+        runCurrent()
+        f.client.control.resume()
+        runCurrent()
+        assertEquals(SyncPhase.Live, f.phase)
+
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, meta("evt_delayed", 55)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
+    }
+
+    @Test
     fun `a snapshot retains both the highest sequence and the latest time across mixed stamps`() = runTest {
         val f = SyncFixture()
         f.client.sessions.setActivity(SESSION, SessionActivity.Running)
@@ -273,6 +292,32 @@ class SyncBufferAndStatusTest {
         f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_new_seq", 12, 35)))
         runCurrent()
         assertEquals(SessionStatus.Idle, f.session.status)
+        f.emit(ServerEvent.ExecutionStarted(SESSION, meta("evt_delayed_start", 55)))
+        runCurrent()
+        assertEquals(SessionStatus.Idle, f.session.status)
+
+        f.emit(ServerEvent.ExecutionStarted(SESSION, meta("evt_new_time", 65)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_delayed_end", 9, 75)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
+    }
+
+    @Test
+    fun `live writes after the snapshot compare by the last accepted event rather than both maxima`() = runTest {
+        val f = SyncFixture()
+        f.start(backgroundScope)
+        runCurrent()
+        assertEquals(SyncPhase.Live, f.phase)
+
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start", 10, 60)))
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_end", 11, 40)))
+        runCurrent()
+        assertEquals(SessionStatus.Idle, f.session.status)
+        f.emit(ServerEvent.ExecutionStarted(SESSION, meta("evt_next", 50)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
     }
 
     private fun TestScope.restartFirstFetch(

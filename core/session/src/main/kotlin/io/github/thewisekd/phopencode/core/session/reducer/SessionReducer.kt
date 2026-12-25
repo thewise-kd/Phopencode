@@ -129,6 +129,7 @@ class SessionReducer(
 
     private var titleStamp: Stamp? = null
     private var archiveStamp: Stamp? = null
+    private var fetchedStatusWatermark: Stamp? = null
     private var statusStamp: Stamp? = null
     private var outcomeStamp: Stamp? = null
     private var usageStamp: Stamp? = null
@@ -203,7 +204,8 @@ class SessionReducer(
     /** A fetched answer supersedes earlier events but has no stream identity of its own. */
     internal fun applyFetchedStatus(answer: SessionStatus, watermark: Stamp?) {
         status = answer
-        statusStamp = watermark
+        fetchedStatusWatermark = watermark
+        statusStamp = null
         snapshot = null
     }
 
@@ -449,7 +451,8 @@ class SessionReducer(
     }
 
     private fun setStatus(stamp: Stamp, next: SessionStatus) {
-        if (!newer(stamp, statusStamp)) return
+        // The snapshot covers both maxima. Live writes still compare with the last accepted event.
+        if (!newer(stamp, fetchedStatusWatermark) || !newer(stamp, statusStamp)) return
         statusStamp = stamp
         status = next
     }

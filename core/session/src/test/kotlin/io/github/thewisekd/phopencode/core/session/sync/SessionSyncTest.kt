@@ -554,14 +554,37 @@ class SessionSyncTest {
     }
 
     @Test
+    fun `a failed probe capped at five retries the same cursor at the working limit of four`() = runTest {
+        val f = SyncFixture(pageSize = 5, maxPages = 5)
+        val history = (1..16).map { user(it) }
+        val requests = mutableListOf<Pair<Int, Int>>()
+        f.messages.listOverride = { query ->
+            val offset = query.cursor?.value?.toInt() ?: 0
+            val limit = checkNotNull(query.limit)
+            requests += offset to limit
+            if (limit > 4) throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            val end = minOf(offset + limit, history.size)
+            val next = if (end == history.size) null else PageCursor(end.toString())
+            Page(items = history.subList(offset, end), nextCursor = next)
+        }
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        assertTrue(listOf(4 to 4, 8 to 5, 8 to 4) in requests.windowed(3), "requests: $requests")
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals(history, f.session.messages)
+    }
+
+    @Test
     fun `persistently oversized pages back off growth probes and still stop at the page cap`() = runTest {
         val f = SyncFixture(pageSize = 8, maxPages = 64)
         var pages = 0
-        var oversized = 0
+        val oversizedAt = mutableListOf<Int>()
         f.messages.listOverride = { query ->
             assertEquals(pages, query.cursor?.value?.toInt() ?: 0)
             if (query.limit != 1) {
-                oversized++
+                oversizedAt += pages
                 throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
             }
             pages++
@@ -570,7 +593,10 @@ class SessionSyncTest {
 
         assertTrue(assertLimitFailure(f).responseTooLarge)
         assertEquals(64, pages)
-        assertTrue(oversized <= 12, "too many oversized requests: $oversized")
+        assertTrue(oversizedAt.size <= 12, "too many oversized requests: $oversizedAt")
+        val probes = oversizedAt.filter { it > 0 }
+        assertTrue(probes.size >= 2, "growth must resume after a failed probe: $probes")
+        assertTrue(probes[1] - probes[0] > probes[0], "the second probe should wait longer: $probes")
     }
 
     @Test
