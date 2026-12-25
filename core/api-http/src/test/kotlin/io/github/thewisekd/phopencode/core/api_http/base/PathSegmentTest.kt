@@ -79,6 +79,20 @@ class PathSegmentTest {
     }
 
     @Test
+    fun `the final stabilizing decode still checks for forbidden characters`() = runTest {
+        // The eighth pass must see a stable value, so up to seven layers can be valid.
+        for (depth in 1..7) {
+            val prefix = "a%" + "25".repeat(depth - 1)
+            val safe = "${prefix}20b"
+            assertEquals(safe, PathSegments.checked(safe))
+            for (code in listOf("2f", "5C", "00", "0a", "1f", "7F")) {
+                val segment = "$prefix${code}b"
+                assertIs<ApiError.BadRequest>(apiError { PathSegments.checked(segment) }, segment)
+            }
+        }
+    }
+
+    @Test
     fun `every ASCII control code is refused raw and percent-encoded`() {
         val controls = (0x00..0x1F).toList() + 0x7F
         for (code in controls) {

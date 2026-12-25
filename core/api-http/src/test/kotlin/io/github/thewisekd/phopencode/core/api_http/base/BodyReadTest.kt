@@ -22,10 +22,13 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.builtins.serializer
 import mockwebserver3.MockResponse
 import mockwebserver3.MockResponseBody
+import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
+import okhttp3.Call
 import okhttp3.Dispatcher
 import okhttp3.MediaType
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
 import okio.BufferedSink
 import okio.BufferedSource
@@ -163,8 +166,49 @@ class BodyReadTest {
     }
 
     @Test
-    fun `default max response cap is explicitly bounded`() {
-        assertTrue(HttpTransport.DEFAULT_MAX_RESPONSE_BYTES in (1L * 1024 * 1024)..(64L * 1024 * 1024))
+    fun `the default transport aborts a response one byte over 16 MiB`() = runTest {
+        val cap = 16L * 1024 * 1024
+        assertEquals(cap, HttpTransport.DEFAULT_MAX_RESPONSE_BYTES)
+        MockWebServer().use { server ->
+            server.start()
+            val call = AtomicReference<Call>()
+            val transport = HttpTransport(server.url("/"), BasicCredentials(TEST_PASSWORD)) {
+                addInterceptor { chain ->
+                    call.set(chain.call())
+                    chain.proceed(chain.request())
+                }
+            }
+            transport.use {
+                val body = object : MockResponseBody {
+                    override val contentLength = cap + 1
+
+                    override fun writeTo(sink: BufferedSink) {
+                        val chunk = ByteArray(8192)
+                        repeat((cap / chunk.size).toInt()) { sink.write(chunk) }
+                        sink.writeByte(0)
+                    }
+                }
+                server.enqueue(MockResponse.Builder().body(body).build())
+                apiError { transport.execute(info) }
+                assertTrue(call.get().isCanceled(), "the size cap must abort the call")
+            }
+        }
+    }
+
+    @Test
+    fun `normal EOF must match the length declared by a replacement body`() = runTest {
+        for (declared in listOf(1L, 10L)) {
+            TestServer {
+                addInterceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    val body = response.body.source().asResponseBody(contentLength = declared)
+                    response.newBuilder().body(body).build()
+                }
+            }.use { t ->
+                t.enqueue(body = "[]")
+                assertEquals(ApiError.Network, apiError { t.transport.execute(info) }, "declared $declared")
+            }
+        }
     }
 
     @Test

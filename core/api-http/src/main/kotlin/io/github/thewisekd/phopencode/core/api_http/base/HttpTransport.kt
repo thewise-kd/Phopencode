@@ -9,6 +9,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.SerializationException
@@ -68,6 +71,9 @@ internal class HttpTransport(
 
     /** Every call made here and not yet collected; [close] cancels them all. */
     private val calls: MutableSet<Call> = Collections.newSetFromMap(WeakHashMap())
+
+    /** Cancelling the socket alone cannot wake a stream reader suspended on its queue. */
+    val streamReaders = CoroutineScope(SupervisorJob())
 
     init {
         // The message names no part of the URL: it may be printed.
@@ -241,6 +247,7 @@ internal class HttpTransport(
             closed = true
             calls.toList()
         }
+        runCatching { streamReaders.cancel() }
         runCatching {
             started.forEach { it.cancel() }
             client.dispatcher.cancelAll()
@@ -262,7 +269,8 @@ internal class HttpTransport(
     private fun readReply(call: Call, response: Response): HttpReply {
         if (!response.isSuccessful) throw ApiException(errorFor(response))
         val body = response.body
-        if (body.contentLength() > maxResponseBytes) {
+        val declared = body.contentLength()
+        if (declared > maxResponseBytes) {
             call.cancel()
             throw ApiException(ApiError.MalformedResponse)
         }
@@ -273,7 +281,11 @@ internal class HttpTransport(
             while (true) {
                 val toRead = minOf(READ_CHUNK_BYTES, remaining + 1L)
                 val read = source.read(buffer, toRead)
-                if (read == -1L) return HttpReply(response.code, buffer.readByteArray())
+                if (read == -1L) {
+                    // Like ResponseBody.bytes(), also check bodies replaced by interceptors.
+                    if (declared >= 0 && declared != buffer.size) throw IOException("Content-Length mismatch")
+                    return HttpReply(response.code, buffer.readByteArray())
+                }
                 if (read > remaining) {
                     call.cancel()
                     throw ApiException(ApiError.MalformedResponse)

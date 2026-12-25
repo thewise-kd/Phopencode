@@ -4,6 +4,7 @@ import io.github.thewisekd.phopencode.core.api.ApiError
 import io.github.thewisekd.phopencode.core.api.ApiException
 import io.github.thewisekd.phopencode.core.api_http.base.TEST_PASSWORD
 import io.github.thewisekd.phopencode.core.api_http.base.TestServer
+import io.github.thewisekd.phopencode.core.api_http.base.apiError
 import io.github.thewisekd.phopencode.core.api_http.base.fixture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -32,6 +33,9 @@ import mockwebserver3.MockResponse
 import mockwebserver3.RecordedRequest
 import mockwebserver3.SocketEffect
 import okhttp3.Credentials
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.ForwardingSource
+import okio.buffer
 
 /** The stream against a real HTTP server, in real time. */
 class HttpEventStreamTest {
@@ -404,31 +408,46 @@ class HttpEventStreamTest {
     }
 
     @Test
+    fun `a retained id is measured only once but charged on every event`() {
+        val id = "é".repeat(8_192)
+        var scans = 0
+        val sizer = SseItemSizer { text ->
+            if (text === id) scans++
+            utf8Size(text)
+        }
+        repeat(100) { assertEquals(16_385L, sizer.bytes(SseEvent(null, id, "x"))) }
+        assertEquals(1, scans)
+        assertEquals(5L, sizer.bytes(SseEvent(null, "🙂", "x")))
+        assertEquals(1L, sizer.bytes(SseEvent(null, "", "x")))
+    }
+
+    @Test
     fun `channel byte cap applies backpressure without losing or reordering events`() = realTime { h ->
         val body = h.stream()
         val cap = 2_500L
         val connector = HttpSseConnector(h.transport, maxEventBytes = 4_096, maxBufferedBytes = cap)
         val connection = connector.open()
         try {
-            val events = List(10) { i -> "${i.toString().padStart(2, '0')}:" + "x".repeat(997) }
-            events.forEach { body.event(it) }
-            // Wait until the reader has filled up to the 2-event byte cap, then verify it stops there.
+            // 500 bytes of data, 250 of type and 250 of retained id. Counting data as chars
+            // or omitting either metadata field would let a third event through.
+            val id = "ş".repeat(125)
+            val type = "ç".repeat(125)
+            val events = List(10) { i -> SseEvent(type, id, "$i:" + "é".repeat(249)) }
+            body.write("id: $id\n")
+            events.forEach { body.write("event: $type\ndata: ${it.data}\n\n") }
             withTimeout(5_000) { while (connector.bufferedBytesHighWater < 2_000L) delay(10) }
             delay(100)
             assertEquals(2_000L, connector.bufferedBytesHighWater)
 
-            val received = mutableListOf<String>()
+            val received = mutableListOf<SseEvent>()
             withTimeout(5_000) {
                 while (received.size < events.size) {
                     val item = connection.next()
-                    if (item is SseEvent) received += item.data
+                    if (item is SseEvent) received += item
                 }
             }
             assertEquals(events, received)
-            assertTrue(
-                connector.bufferedBytesHighWater <= cap,
-                "buffered high water ${connector.bufferedBytesHighWater} exceeded $cap",
-            )
+            assertEquals(2_000L, connector.bufferedBytesHighWater)
         } finally {
             connection.close()
         }
@@ -456,6 +475,64 @@ class HttpEventStreamTest {
             connection.close()
         }
         assertEquals(0, connector.activeReaders)
+    }
+
+    @Test
+    fun `closing the transport releases the response even before the reader starts`() = runTest {
+        val closed = CountDownLatch(1)
+        TestServer {
+            addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                val source = object : ForwardingSource(response.body.source()) {
+                    override fun close() {
+                        super.close()
+                        closed.countDown()
+                    }
+                }
+                response.newBuilder().body(source.buffer().asResponseBody(response.body.contentType())).build()
+            }
+        }.use { t ->
+            t.server.enqueue(sse("data: first\n\n"))
+            HeldDispatcher().use { held ->
+                val connector = HttpSseConnector(t.transport, readerDispatcher = held.dispatcher)
+                val connection = connector.open()
+                t.transport.close()
+                held.release()
+                try {
+                    assertTrue(closed.await(5, TimeUnit.SECONDS))
+                    withContext(held.dispatcher) { assertEquals(0, connector.activeReaders) }
+                    assertEquals(ApiError.Closed, apiError { connection.next() })
+                } finally {
+                    connection.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `closing the transport wakes both byte waits without a consumer`() = runTest {
+        // A full budget stops the next read; a partially full one stops the next enqueue.
+        for (cap in listOf(1_000L, 1_500L)) {
+            TestServer().use { t ->
+                t.server.enqueue(sse("data: ${"x".repeat(1_000)}\n\n".repeat(2)))
+                Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { dispatcher ->
+                    val connector = HttpSseConnector(t.transport, maxBufferedBytes = cap, readerDispatcher = dispatcher)
+                    val connection = connector.open()
+                    try {
+                        // Queued behind the reader on its only thread, so it must have suspended.
+                        withContext(dispatcher) {
+                            assertEquals(1_000L, connector.bufferedBytesHighWater)
+                            assertEquals(1, connector.activeReaders)
+                        }
+                        t.transport.close()
+                        withContext(dispatcher) { assertEquals(0, connector.activeReaders, "cap $cap") }
+                        assertTrue(t.transport.allCallsCanceled())
+                    } finally {
+                        connection.close()
+                    }
+                }
+            }
+        }
     }
 
     @Test

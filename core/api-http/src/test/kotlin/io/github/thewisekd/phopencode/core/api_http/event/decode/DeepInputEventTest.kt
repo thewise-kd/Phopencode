@@ -8,7 +8,6 @@ import java.math.BigDecimal
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.serialization.ExperimentalSerializationApi
 
@@ -59,24 +58,31 @@ class DeepInputEventTest {
             val tool = assertIs<DecodeResult.Decoded>(decode(toolCalled(bad)))
             assertEquals(DataValue.Null, assertIs<ServerEvent.ToolCalled>(tool.event).input, "tool input $bad")
 
-            val formJson = """{"id":"evt_1","type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1",""" +
-                """"fields":[{"key":"n","type":"number","minimum":$bad,"maximum":$bad,"default":$bad}]}}}"""
-            val form = assertIs<DecodeResult.Decoded>(EventDecoder.decodeResult("form.created", formJson, "evt_1"))
-            val field = assertIs<FormField.Number>(assertIs<ServerEvent.FormCreated>(form.event).form.fields.single())
-            assertNull(field.min, "min $bad")
-            assertNull(field.max, "max $bad")
-            assertNull(field.defaultValue, "default $bad")
+            checkFormDecimals(bad, expected = null)
         }
 
         for (good in listOf("1e-400", "1e400", "5e-324", "1.7976931348623157e308")) {
             val tool = assertIs<DecodeResult.Decoded>(decode(toolCalled(good)))
             assertEquals(DataValue.Num(BigDecimal(good)), assertIs<ServerEvent.ToolCalled>(tool.event).input, "tool $good")
 
-            val formJson = """{"id":"evt_1","type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1",""" +
-                """"fields":[{"key":"n","type":"number","minimum":$good}]}}}"""
-            val form = assertIs<DecodeResult.Decoded>(EventDecoder.decodeResult("form.created", formJson, "evt_1"))
-            val field = assertIs<FormField.Number>(assertIs<ServerEvent.FormCreated>(form.event).form.fields.single())
-            assertEquals(BigDecimal(good), field.min, "min $good")
+            checkFormDecimals(good, expected = BigDecimal(good))
         }
+    }
+
+    private fun checkFormDecimals(value: String, expected: BigDecimal?) {
+        val min = BigDecimal.ONE
+        val max = BigDecimal.TEN
+        val default = BigDecimal("5")
+        assertEquals(listOf(expected, max, default), formDecimals(value, "10", "5"), "minimum $value")
+        assertEquals(listOf(min, expected, default), formDecimals("1", value, "5"), "maximum $value")
+        assertEquals(listOf(min, max, expected), formDecimals("1", "10", value), "default $value")
+    }
+
+    private fun formDecimals(min: String, max: String, default: String): List<BigDecimal?> {
+        val json = """{"id":"evt_1","type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1",""" +
+            """"fields":[{"key":"n","type":"number","minimum":$min,"maximum":$max,"default":$default}]}}}"""
+        val form = assertIs<DecodeResult.Decoded>(EventDecoder.decodeResult("form.created", json, "evt_1"))
+        val field = assertIs<FormField.Number>(assertIs<ServerEvent.FormCreated>(form.event).form.fields.single())
+        return listOf(field.min, field.max, field.defaultValue)
     }
 }

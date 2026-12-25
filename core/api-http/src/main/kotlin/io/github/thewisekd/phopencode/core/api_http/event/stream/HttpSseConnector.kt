@@ -12,13 +12,14 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -82,6 +83,7 @@ internal class HttpSseConnector(
             throw ApiException(transport.errorFor(e))
         }
         try {
+            if (transport.isClosed) throw ApiException(ApiError.Closed)
             if (!response.isSuccessful) throw ApiException(transport.errorFor(response))
             val contentType = response.body.contentType()
             if (contentType?.type != "text" || contentType.subtype != "event-stream") {
@@ -110,10 +112,10 @@ internal class HttpSseConnector(
         private val spaceFreed = Channel<Unit>(Channel.CONFLATED)
         private val items = Channel<Queued>(BUFFERED_ITEMS, onUndeliveredElement = ::release)
         // Counted from here, not from when the reader gets a thread, so that a connection handed out
-        // always has its reader counted. ATOMIC runs the body even if cancelled before it starts,
-        // so the count always comes back down.
+        // always has its reader counted. ATOMIC runs read's finally even if transport shutdown
+        // cancels the scope before launch or before dispatch. Only the reader closes the response.
         private val reader: Job = readers.incrementAndGet().let {
-            CoroutineScope(readerDispatcher).launch(start = CoroutineStart.ATOMIC) { read() }
+            transport.streamReaders.launch(readerDispatcher, start = CoroutineStart.ATOMIC) { read() }
         }
 
         private fun release(queued: Queued) {
@@ -137,8 +139,7 @@ internal class HttpSseConnector(
             }
         }
 
-        private suspend fun enqueue(item: SseItem) {
-            val bytes = itemBytes(item)
+        private suspend fun enqueue(item: SseItem, bytes: Long) {
             if (bytes > 0L) {
                 awaitSpaceFor(bytes)
                 val queued = Queued(item, bytes)
@@ -158,16 +159,19 @@ internal class HttpSseConnector(
 
         private suspend fun read() {
             try {
+                currentCoroutineContext().ensureActive()
                 val parser = SseParser(maxEventBytes)
+                val sizer = SseItemSizer()
                 val source = response.body.source()
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     awaitBelowLimit()
                     val line = source.readSseLine(maxEventBytes.toLong() + LINE_OVERHEAD) {
                         items.trySend(Queued(SseLineRead, 0L))
                     } ?: break
                     val item = parser.feed(line)
                     if (item != null) {
-                        enqueue(item)
+                        enqueue(item, sizer.bytes(item))
                     } else {
                         // Only a sign of life: if the buffer is full, what is in it tells the same.
                         items.trySend(Queued(SseLineRead, 0L))
@@ -179,10 +183,13 @@ internal class HttpSseConnector(
                 // Errors are not caught by type: a reader must end the stream, never the process.
                 items.close(ApiException(transport.errorFor(e)))
             } finally {
-                items.close()
+                items.close(if (transport.isClosed) ApiException(ApiError.Closed) else null)
                 spaceFreed.close()
-                response.close()
-                readers.decrementAndGet()
+                try {
+                    response.close()
+                } finally {
+                    readers.decrementAndGet()
+                }
             }
         }
 
@@ -200,10 +207,7 @@ internal class HttpSseConnector(
             withContext(NonCancellable) {
                 call.cancel()
                 reader.cancelAndJoin()
-                // The reader closes it too; closing twice is harmless and does not rely on the reader.
-                response.close()
                 items.cancel()
-                spaceFreed.close()
             }
         }
     }
@@ -223,12 +227,24 @@ internal class HttpSseConnector(
          * a burst of smaller ones without letting 64 large events fill memory.
          */
         const val DEFAULT_MAX_BUFFERED_BYTES: Long = 16L * 1024 * 1024
+    }
+}
 
-        private fun itemBytes(item: SseItem): Long = when (item) {
-            is SseEvent -> utf8Size(item.data) + (item.type?.let(::utf8Size) ?: 0L) + (item.id?.let(::utf8Size) ?: 0L)
-            is SseComment -> utf8Size(item.text)
-            SseLineRead -> 0L
+/** Per reader: the parser reuses the same id reference until another id line arrives. */
+internal class SseItemSizer(private val measure: (String) -> Long = ::utf8Size) {
+    private var lastId: String? = null
+    private var idBytes = 0L
+
+    fun bytes(item: SseItem): Long = when (item) {
+        is SseEvent -> {
+            if (item.id !== lastId) {
+                lastId = item.id
+                idBytes = item.id?.let(measure) ?: 0L
+            }
+            measure(item.data) + (item.type?.let(measure) ?: 0L) + idBytes
         }
+        is SseComment -> measure(item.text)
+        SseLineRead -> 0L
     }
 }
 
