@@ -24,10 +24,14 @@ internal class Stamp private constructor(private val seq: Long?, private val cre
         else -> null
     }
 
-    /** A snapshot covers all earlier writes. A missing order field cannot erase an observed one. */
+    /** A snapshot covers both maxima, even when the highest sequence has an earlier timestamp. */
     fun advanceWatermark(previous: Stamp?): Stamp? {
-        if ((seq == null && createdAt == null) || isOlderThan(previous)) return previous
-        return Stamp(seq ?: previous?.seq, createdAt ?: previous?.createdAt)
+        if (seq == null && createdAt == null) return previous
+        if (previous == null) return this
+        return Stamp(
+            seq = if (compareValues(seq, previous.seq) > 0) seq else previous.seq,
+            createdAt = if (compareValues(createdAt, previous.createdAt) > 0) createdAt else previous.createdAt,
+        )
     }
 
     companion object {

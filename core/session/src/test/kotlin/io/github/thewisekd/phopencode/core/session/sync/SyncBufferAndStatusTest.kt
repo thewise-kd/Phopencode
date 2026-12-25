@@ -17,6 +17,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.consumeAsFlow
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -249,33 +250,80 @@ class SyncBufferAndStatusTest {
     }
 
     @Test
-    fun `restarting the first fetch preserves the order of discarded status events`() = runTest {
-        for (reconnect in listOf(false, true)) {
-            val f = SyncFixture(maxBuffered = 1)
-            f.client.sessions.setActivity(SESSION, SessionActivity.Running)
-            f.client.control.stall()
-            f.start(backgroundScope)
+    fun `a snapshot retains both the highest sequence and the latest time across mixed stamps`() = runTest {
+        val f = SyncFixture()
+        f.client.sessions.setActivity(SESSION, SessionActivity.Running)
+        f.client.control.stall()
+        f.start(backgroundScope)
+        runCurrent()
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_first", 10, 50)))
+        f.emit(ServerEvent.ExecutionStarted(SESSION, meta("evt_latest_time", 60)))
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_latest_seq", 11, 40)))
+        runCurrent()
+        f.client.control.resume()
+        runCurrent()
+        assertEquals(SyncPhase.Live, f.phase)
+
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, meta("evt_old_time", 55)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_old_seq", 10, 70)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_new_seq", 12, 35)))
+        runCurrent()
+        assertEquals(SessionStatus.Idle, f.session.status)
+    }
+
+    private fun TestScope.restartFirstFetch(
+        activity: SessionActivity?,
+        buffered: ServerEvent,
+        overflow: ServerEvent? = null,
+    ): SyncFixture {
+        val f = SyncFixture(maxBuffered = 1)
+        f.client.sessions.setActivity(SESSION, activity)
+        f.client.control.stall()
+        f.start(backgroundScope)
+        runCurrent()
+        f.emit(buffered)
+        runCurrent()
+        if (overflow == null) {
+            f.client.events.drop()
             runCurrent()
-            f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start", 10)))
-            runCurrent()
-            if (reconnect) {
-                f.client.events.drop()
-                runCurrent()
-                f.client.events.reconnect()
-            } else {
-                f.emit(formEvent(1))
-            }
-            runCurrent()
-            assertEquals(2, f.gets())
-            f.client.control.resume()
-            runCurrent()
-            assertEquals(SyncPhase.Live, f.phase)
+            f.client.events.reconnect()
+        } else {
+            f.emit(overflow)
+        }
+        runCurrent()
+        assertEquals(2, f.gets())
+        f.client.control.resume()
+        runCurrent()
+        assertEquals(SyncPhase.Live, f.phase)
+        return f
+    }
+
+    @Test
+    fun `restarting the first fetch preserves the order of buffered and overflowing status events`() = runTest {
+        val start = ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start", 10))
+        for ((buffered, overflow) in listOf(start to null, start to formEvent(1), formEvent(1) to start)) {
+            val f = restartFirstFetch(SessionActivity.Running, buffered, overflow)
             assertEquals(SessionStatus.Running, f.session.status)
 
             f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_delayed", 5)))
             runCurrent()
             assertEquals(SessionStatus.Running, f.session.status)
         }
+    }
+
+    @Test
+    fun `a discarded step without a message cannot advance the fetched status watermark`() = runTest {
+        val step = ServerEvent.StepStarted(SESSION, messageId = null, meta = durableMeta("evt_step", 10))
+        val f = restartFirstFetch(activity = null, buffered = step, overflow = formEvent(1))
+        assertEquals(SessionStatus.Idle, f.session.status)
+
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start", 5)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
     }
 
     @Test

@@ -90,7 +90,7 @@ import kotlinx.coroutines.yield
  *
  * @param events The event stream, as [io.github.thewisekd.phopencode.core.api.EventApi.events]
  *   gives it: a [ServerEvent.Connected] starts each connection. [run] collects it once.
- * @param pageSize Initial messages per page; reduced if a reply would exceed the byte limit.
+ * @param pageSize Maximum messages per page; reduced temporarily if a reply exceeds the byte limit.
  * @param maxBuffered The most events held while a fetch runs; see the rules above.
  * @param maxPages The most message pages fetched in one resync before failing as malformed.
  * @param maxMessages The most total messages fetched in one resync before failing as malformed.
@@ -396,15 +396,15 @@ class SessionSync(
         val cursors = HashSet<PageCursor>()
         var cursor: PageCursor? = null
         var pages = 0
-        var limit = pageSize
+        val limit = PageLimit(pageSize)
         while (true) {
             if (pages >= maxPages) throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
-            val query = MessageQuery(limit = limit, order = SortOrder.Ascending, cursor = cursor)
+            val query = MessageQuery(limit = limit.value, order = SortOrder.Ascending, cursor = cursor)
             val page = try {
                 messages.list(sessionId, query)
             } catch (e: ApiException) {
-                if (!e.responseTooLarge || limit == 1) throw e
-                limit /= 2
+                if (!e.responseTooLarge || limit.value == 1) throw e
+                limit.shrink()
                 continue
             }
             pages++
@@ -416,6 +416,41 @@ class SessionSync(
             if (page.isEnd || next == null) return all
             if (!cursors.add(next)) throw ApiException(ApiError.MalformedResponse)
             cursor = next
+            limit.nextPage()
+        }
+    }
+
+    /** Only grow between cursors. A failed probe first retries the last limit that worked. */
+    private class PageLimit(private val maximum: Int) {
+        var value = maximum
+            private set
+
+        private var beforeProbe: Int? = null
+        private var probeInterval = 2
+        private var successes = 0
+
+        fun shrink() {
+            val fallback = beforeProbe
+            value = fallback ?: (value / 2)
+            // Space out failed probes, but still notice when a run of large messages ends.
+            probeInterval = if (fallback == null) 2 else minOf(probeInterval * 2, 16)
+            beforeProbe = null
+            successes = 0
+        }
+
+        fun nextPage() {
+            if (beforeProbe != null) {
+                // A larger page fit. Keep doubling until we reach the configured size.
+                beforeProbe = null
+                probeInterval = 2
+            } else if (value < maximum) {
+                successes++
+                if (successes < probeInterval) return
+            }
+            if (value == maximum) return
+            beforeProbe = value
+            value += minOf(value, maximum - value)
+            successes = 0
         }
     }
 

@@ -528,6 +528,52 @@ class SessionSyncTest {
     }
 
     @Test
+    fun `two large messages do not force the rest of the history into single-message pages`() = runTest {
+        val size = SessionSync.DEFAULT_PAGE_SIZE
+        val f = SyncFixture(pageSize = size)
+        val history = (1..302).map { user(it) }
+        val limits = mutableListOf<Int>()
+        f.messages.listOverride = { query ->
+            val offset = query.cursor?.value?.toInt() ?: 0
+            val limit = checkNotNull(query.limit)
+            limits += limit
+            // Only the first two messages together exceed the byte limit.
+            if (offset == 0 && limit > 1) throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            val end = minOf(offset + limit, history.size)
+            Page(items = history.subList(offset, end), nextCursor = PageCursor(end.toString()))
+        }
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals(history, f.session.messages)
+        assertTrue(limits.all { it in 1..size })
+        assertEquals(size, limits.last(), "recovered the configured limit")
+        assertTrue(limits.size < 30, "requests including retries: $limits")
+    }
+
+    @Test
+    fun `persistently oversized pages back off growth probes and still stop at the page cap`() = runTest {
+        val f = SyncFixture(pageSize = 8, maxPages = 64)
+        var pages = 0
+        var oversized = 0
+        f.messages.listOverride = { query ->
+            assertEquals(pages, query.cursor?.value?.toInt() ?: 0)
+            if (query.limit != 1) {
+                oversized++
+                throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            }
+            pages++
+            Page(items = listOf(user(pages)), nextCursor = PageCursor(pages.toString()))
+        }
+
+        assertTrue(assertLimitFailure(f).responseTooLarge)
+        assertEquals(64, pages)
+        assertTrue(oversized <= 12, "too many oversized requests: $oversized")
+    }
+
+    @Test
     fun `a single message over the byte limit ends the sync without restarting`() = runTest {
         val f = SyncFixture(pageSize = 5)
         val limits = mutableListOf<Int>()
