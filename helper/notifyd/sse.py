@@ -255,6 +255,16 @@ class _Secret:
     __str__ = __repr__
 
 
+class _LocalhostConnection(http.client.HTTPConnection):
+    """Keep localhost for the Host header, but never resolve it for a plaintext connection."""
+
+    def connect(self) -> None:
+        try:
+            self.sock = socket.create_connection(("127.0.0.1", self.port), self.timeout)
+        except OSError:
+            self.sock = socket.create_connection(("::1", self.port), self.timeout)
+
+
 class SseClient:
     """Reads `GET /api/event` of one opencode server, with Basic auth and reconnects.
 
@@ -428,6 +438,8 @@ class SseClient:
         if self._scheme == "https":
             context = self._ssl_context if self._ssl_context is not None else _default_ssl_context()
             return http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout, context=context)
+        if self._host == "localhost":
+            return _LocalhostConnection(self._host, self._port, timeout=self._timeout)
         return http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
 
     def _open(self, conn: http.client.HTTPConnection) -> http.client.HTTPResponse:

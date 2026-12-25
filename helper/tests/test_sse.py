@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 from notifyd import sse
@@ -241,6 +242,30 @@ class DecodeTest(unittest.TestCase):
 
 
 class ClientConnectionTest(unittest.TestCase):
+    def test_http_localhost_dials_only_numeric_loopbacks_and_keeps_host_on_reconnect(self):
+        dial = socket.create_connection
+        with Server([Reply([CONNECTED]), Reply([CONNECTED])]) as server:
+            port = server.httpd.server_address[1]
+            # Simulate an IPv4-only listener, then an IPv6-only listener, even on IPv4-only CI.
+            listeners = iter(("127.0.0.1", "::1"))
+            listening = next(listeners)
+
+            def connect(address, *args, **kwargs):
+                nonlocal listening
+                host, target_port = address
+                self.assertIn(host, ("127.0.0.1", "::1"))
+                self.assertEqual(port, target_port)
+                if host != listening:
+                    raise ConnectionRefusedError()
+                listening = next(listeners, None)
+                return dial(("127.0.0.1", port), *args, **kwargs)
+
+            with patch.object(socket, "create_connection", connect):
+                c = client("http://LOCALHOST:%d" % port, sleep=FakeSleep(limit=2))
+                events = collect(c.events(), 2)
+        self.assertEqual(["server.connected"] * 2, [e.type for e in events])
+        self.assertEqual(["localhost:%d" % port] * 2, [h["Host"] for _, h in server.requests])
+
     def test_basic_auth_path_and_headers(self):
         with Server([Reply([CONNECTED])]) as server:
             c = client(server.url)
@@ -540,17 +565,26 @@ class LineReaderTest(unittest.TestCase):
             return next(self._chunks, b"")
 
     def test_uses_bytearray_and_reads_large_chunked_line_in_linear_time(self):
+        class CountingBuffer(bytearray):
+            searched = 0
+
+            def find(self, sub, start=0, end=None):
+                start, end, _ = slice(start, end).indices(len(self))
+                self.searched += max(0, end - start)
+                return super().find(sub, start, end)
+
         chunk = b"x" * 1024
         count = 2048
         chunks = [chunk] * count + [b"\r", b"\nsecond\n"]
         reader = sse._LineReader(self._ChunkedResponse(chunks), limit=count * len(chunk))
         self.assertIsInstance(reader._buffer, bytearray)
-        started = time.monotonic()
+        reader._buffer = CountingBuffer()
         first = reader.read_line()
-        elapsed = time.monotonic() - started
         self.assertEqual(len(first), count * len(chunk))
         self.assertEqual(first, "x" * (count * len(chunk)))
-        self.assertLess(elapsed, 1.5, "line reader took %.2fs (O(N^2) regression?)" % elapsed)
+        # Each byte through the CR needs at most one search each for CR and LF.
+        self.assertGreaterEqual(reader._buffer.searched, len(first))
+        self.assertLessEqual(reader._buffer.searched, 2 * (len(first) + 1))
         self.assertEqual(reader.read_line(), "second")
         self.assertIsNone(reader.read_line())
 

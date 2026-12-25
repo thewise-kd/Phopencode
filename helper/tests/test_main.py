@@ -25,6 +25,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from notifyd import ntfy, rules, sse
 
@@ -469,20 +470,24 @@ class MainLoopTest(MainLoopBase):
         write_config(self.config_path, server.url)
         self.ntfy.statuses = [503] * 5
 
-        def retrying_sender(cfg, sleep):
-            return ntfy.NtfySender(
-                cfg.ntfy_topic.reveal(), server=self.ntfy.url, timeout=5.0,
-                attempts=5, backoff=10.0, max_backoff=10.0, sleep=sleep,
-                allow_http=ntfy.ALLOW_HTTP_FOR_TESTS_ONLY)
+        real_sender = ntfy.NtfySender
 
-        self.start(sender_factory=retrying_sender)
-        self.assertTrue(wait_for(lambda: server.connections() == [200]))
-        server.events.put(form_event())
-        self.assertTrue(wait_for(lambda: self.ntfy.count() == 1))
-        time.sleep(0.15)  # sender is now waiting in retry backoff
+        def local_sender(*args, **kwargs):
+            # Keep the production sender's sleep callback and retry policy.
+            kwargs.update(server=self.ntfy.url, allow_http=ntfy.ALLOW_HTTP_FOR_TESTS_ONLY,
+                          backoff=10.0, max_backoff=10.0)
+            return real_sender(*args, **kwargs)
+
+        with patch.object(ntfy, "NtfySender", local_sender):
+            self.start(sender_factory=None)  # use _default_sender
+            self.assertTrue(wait_for(lambda: server.connections() == [200]))
+            server.events.put(form_event())
+            self.assertTrue(wait_for(lambda: "retry 1 of" in self.stderr.getvalue()))
+        self.assertEqual(self.ntfy.count(), 1)
         started = time.monotonic()
         self.assertEqual(self.finish(), 0)
         self.assertLess(time.monotonic() - started, 3.0)
+        self.assertIn("notification send aborted on shutdown", self.stderr.getvalue())
         self.assertEqual(self.ntfy.count(), 1)
 
 

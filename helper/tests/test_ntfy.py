@@ -12,7 +12,6 @@ import os
 import socket
 import ssl
 import threading
-import time
 import traceback
 import unittest
 import urllib.request
@@ -317,7 +316,13 @@ class RetryTest(SenderTestBase):
     def test_aborts_retries_when_stop_is_signalled_during_wait(self):
         self.server.recorder.statuses = [503] * 5
         stop = threading.Event()
-        sender = self.sender(attempts=5, backoff=10.0, max_backoff=10.0, sleep=stop.wait)
+        waiting = threading.Event()
+
+        def wait_for_stop(delay):
+            waiting.set()
+            return stop.wait(delay)
+
+        sender = self.sender(attempts=5, backoff=10.0, max_backoff=10.0, sleep=wait_for_stop)
         outcome = {}
 
         def run():
@@ -328,16 +333,14 @@ class RetryTest(SenderTestBase):
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        deadline = time.monotonic() + 5.0
-        while len(self.server.recorder.requests) < 1 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(len(self.server.recorder.requests), 1)
-        time.sleep(0.1)  # enter retry wait
-        started = time.monotonic()
-        stop.set()
-        thread.join(5.0)
+        try:
+            self.assertTrue(waiting.wait(5.0), "send did not enter retry backoff")
+            self.assertTrue(thread.is_alive())
+            self.assertEqual(len(self.server.recorder.requests), 1)
+        finally:
+            stop.set()
+            thread.join(2.0)
         self.assertFalse(thread.is_alive(), "send did not abort on stop")
-        self.assertLess(time.monotonic() - started, 2.0)
         self.assertEqual(len(self.server.recorder.requests), 1)
         error = outcome.get("error")
         self.assertIsInstance(error, ntfy.NtfyError)
