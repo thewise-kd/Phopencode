@@ -26,6 +26,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowCookieManager
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -148,10 +150,6 @@ class PreviewWebIsolationUnitTest {
     @Before
     fun resetStores() {
         ShadowCookieManager.resetCookies()
-        val db = WebViewDatabase.getInstance(context)
-        @Suppress("DEPRECATION")
-        db.clearHttpAuthUsernamePassword()
-        shadowOf(db).resetClearFormData()
     }
 
     @After
@@ -320,6 +318,48 @@ class PreviewWebIsolationUnitTest {
     }
 
     @Test
+    fun `failed pre-session wipe stops the holder and signals bridge and tunnel shutdown once`() {
+        val events = mutableListOf<String>()
+        val sent = mutableListOf<PageIntent>()
+        val holder = PreviewWebHolder { viewContext, host ->
+            events += "create"
+            PreviewWebViews.create(
+                context = viewContext,
+                host = host,
+                scripts = FakeDocumentStartScripts(),
+                serviceWorkers = FakeServiceWorkerControl(),
+                clearWebStorage = {
+                    events += "wipe"
+                    throw IllegalStateException("storage unavailable")
+                },
+                newView = { RecordingView(it, events) },
+            )
+        }
+        holder.bind(ORIGIN, { sent += it }, { NavigationDecision.Allow })
+        val state = PageState(port = 5173, status = PageStatus.Opening, origin = ORIGIN, load = LoadRequest(1, "${ORIGIN.url}/"))
+
+        holder.sync(context, state)
+        holder.sync(context, state.copy(load = LoadRequest(2, "${ORIGIN.url}/")))
+
+        assertNull(holder.webView)
+        assertTrue(holder.startupFailed)
+        assertFalse(holder.webViewTooOld)
+        assertEquals(1, events.count { it == "create" })
+        assertEquals(1, events.count { it == "wipe" })
+        assertEquals(1, events.count { it == "destroy" })
+        assertTrue(events.none { it.startsWith("load:") })
+        assertEquals(listOf<PageIntent>(PageIntent.WebViewTooOld), sent)
+    }
+
+    @Test
+    fun `fatal WebView startup errors propagate`() {
+        val holder = PreviewWebHolder { _, _ -> throw LinkageError() }
+        val state = PageState(port = 5173, status = PageStatus.Opening, origin = ORIGIN, load = LoadRequest(1, "${ORIGIN.url}/"))
+
+        assertFailsWith<LinkageError> { holder.sync(context, state) }
+    }
+
+    @Test
     fun `clearAndDestroy still clears data and destroys WebView if ServiceWorkerController shutdown throws`() {
         val events = mutableListOf<String>()
         val host = FakeHost()
@@ -414,7 +454,38 @@ class PreviewWebIsolationUnitTest {
 
     // Crash-safe pre-session wipe
 
+    // Robolectric's default WebViewDatabase never stores HTTP auth credentials.
+    @Implements(WebViewDatabase::class)
+    class DatabaseShadow {
+        companion object {
+            lateinit var database: WebViewDatabase
+
+            @JvmStatic
+            @Implementation
+            fun getInstance(context: Context): WebViewDatabase = database
+        }
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    private class TestDatabase : WebViewDatabase() {
+        private var credentials: Array<String>? = null
+        private var formData = true
+
+        override fun setHttpAuthUsernamePassword(host: String, realm: String, username: String, password: String) {
+            credentials = arrayOf(username, password)
+        }
+
+        override fun getHttpAuthUsernamePassword(host: String, realm: String): Array<String>? = credentials
+        override fun hasHttpAuthUsernamePassword() = credentials != null
+        override fun clearHttpAuthUsernamePassword() { credentials = null }
+        override fun hasFormData() = formData
+        override fun clearFormData() { formData = false }
+        override fun hasUsernamePassword() = false
+        override fun clearUsernamePassword() = Unit
+    }
+
     @Test
+    @Config(shadows = [DatabaseShadow::class])
     @Suppress("DEPRECATION")
     fun `create wipes leftover cookies, web storage, HTTP cache and database before loading a fresh session`() {
         val events = mutableListOf<String>()
@@ -423,13 +494,16 @@ class PreviewWebIsolationUnitTest {
         cookies.setCookie("http://127.0.0.1:40001", "preview_marker=leftover; path=/")
         assertTrue(cookies.hasCookies(), "precondition: stale loopback cookie exists")
 
-        val db = WebViewDatabase.getInstance(context)
+        val db = TestDatabase()
+        DatabaseShadow.database = db
         db.setHttpAuthUsernamePassword("127.0.0.1:40001", "preview", "user", "placeholder-pass")
         assertTrue(db.hasHttpAuthUsernamePassword(), "precondition: stale HTTP auth exists")
+        assertTrue(db.hasFormData(), "precondition: stale form data exists")
 
         var hadCookiesAtLoad: Boolean? = null
         var cookieAtLoad: String? = "unset"
         var hadHttpAuthAtLoad: Boolean? = null
+        var hadFormDataAtLoad: Boolean? = null
         var clearCacheCalledAtLoad: Boolean? = null
         var clearWebStorageCalledAtLoad: Boolean? = null
 
@@ -445,6 +519,7 @@ class PreviewWebIsolationUnitTest {
                         hadCookiesAtLoad = cookies.hasCookies()
                         cookieAtLoad = cookies.getCookie("http://127.0.0.1:40001")
                         hadHttpAuthAtLoad = db.hasHttpAuthUsernamePassword()
+                        hadFormDataAtLoad = db.hasFormData()
                         clearCacheCalledAtLoad = "clearCache:true" in events
                         clearWebStorageCalledAtLoad = "clearWebStorage" in events
                     }
@@ -464,6 +539,7 @@ class PreviewWebIsolationUnitTest {
         assertEquals(false, hadCookiesAtLoad, "stale 127.0.0.1 cookies must already be cleared when loadUrl runs")
         assertNull(cookieAtLoad, "stale loopback cookie must be null when loadUrl runs")
         assertEquals(false, hadHttpAuthAtLoad, "database HTTP auth must already be cleared when loadUrl runs")
+        assertEquals(false, hadFormDataAtLoad, "database form data must already be cleared when loadUrl runs")
         assertEquals(true, clearCacheCalledAtLoad, "HTTP cache must already be cleared when loadUrl runs")
         assertEquals(true, clearWebStorageCalledAtLoad, "web storage must already be cleared when loadUrl runs")
         assertFalse(cookies.hasCookies(), "stale 127.0.0.1 cookies must be cleared before first load")
@@ -474,7 +550,7 @@ class PreviewWebIsolationUnitTest {
         assertTrue(shadowOf(view).wasClearHistoryCalled())
         assertTrue(shadowOf(view).wasClearFormDataCalled())
         assertFalse(db.hasHttpAuthUsernamePassword(), "database HTTP auth must be cleared")
-        assertTrue(shadowOf(db).wasClearFormDataCalled(), "database form data must be cleared")
+        assertFalse(db.hasFormData(), "database form data must be cleared")
 
         val clearCacheIndex = events.indexOf("clearCache:true")
         val clearStorageIndex = events.indexOf("clearWebStorage")

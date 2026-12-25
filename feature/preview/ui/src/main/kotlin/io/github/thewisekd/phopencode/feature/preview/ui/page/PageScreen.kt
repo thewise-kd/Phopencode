@@ -140,7 +140,7 @@ internal fun PageScreenContent(
     }
     var openFailed by rememberSaveable { mutableStateOf(false) }
     var consoleOpen by rememberSaveable { mutableStateOf(false) }
-    val canReload = state.status != PageStatus.Closed && !holder.webViewTooOld
+    val canReload = state.status != PageStatus.Closed && !holder.startupFailed
     val reload = { onIntent(PageIntent.Reload) }
 
     PhopencodeScaffold(
@@ -178,12 +178,7 @@ internal fun PageScreenContent(
                     )
                 }
             }
-            PageOverlay(
-                state,
-                hasWebView = holder.webView != null,
-                webViewTooOld = holder.webViewTooOld,
-                onReload = reload,
-            )
+            PageOverlay(state, holder, onReload = reload)
             if (holder.webView != null && holder.progress < 100 && state.status.showsPage) {
                 LoadProgress(holder.progress, Modifier.align(Alignment.TopCenter))
             }
@@ -227,11 +222,11 @@ private val PageStatus.showsPage: Boolean
 
 /**
  * What takes the WebView's place: the opening line while there is no page yet, a problem with a
- * reload action, or, with [webViewTooOld], why the page cannot be shown at all. A problem panel
- * scrolls, so that pulling it down reloads too.
+ * reload action, or a terminal WebView startup failure. A reloadable problem panel scrolls, so
+ * pulling it down reloads too.
  */
 @Composable
-private fun PageOverlay(state: PageState, hasWebView: Boolean, webViewTooOld: Boolean, onReload: () -> Unit) {
+private fun PageOverlay(state: PageState, holder: PreviewWebHolder, onReload: () -> Unit) {
     val problem = state.status.problem(state.port)
     when {
         problem != null -> Surface(modifier = Modifier.fillMaxSize()) {
@@ -243,16 +238,17 @@ private fun PageOverlay(state: PageState, hasWebView: Boolean, webViewTooOld: Bo
                 action = EmptyStateAction(stringResource(R.string.preview_page_reload), onReload),
             )
         }
-        // No reload: another try asks the same system WebView.
-        webViewTooOld && !hasWebView && state.status.showsPage -> Surface(modifier = Modifier.fillMaxSize()) {
+        // No reload: the bridge and tunnel have been shut down.
+        holder.startupFailed && state.status.showsPage -> Surface(modifier = Modifier.fillMaxSize()) {
+            val tooOld = holder.webViewTooOld
             EmptyState(
-                modifier = Modifier.fillMaxSize().testTag(PageTags.WEB_VIEW_TOO_OLD),
+                modifier = Modifier.fillMaxSize().testTag(if (tooOld) PageTags.WEB_VIEW_TOO_OLD else PageTags.LOAD_ERROR),
                 title = stringResource(R.string.preview_page_start_failed_title),
-                message = stringResource(R.string.preview_page_webview_too_old),
+                message = if (tooOld) stringResource(R.string.preview_page_webview_too_old) else null,
                 icon = PhopencodeIcons.Warning,
             )
         }
-        state.status == PageStatus.Opening && !hasWebView -> Opening()
+        state.status == PageStatus.Opening && holder.webView == null -> Opening()
     }
 }
 

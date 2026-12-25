@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.feature.preview.ui.page
 
 import android.content.Context
+import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadRequest
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationDecision
@@ -123,7 +124,7 @@ class WebRtcBlockTest {
             events,
         )
         val added = scripts.added.single()
-        assertSame(holder.webView, added.view)
+        assertSame<WebView?>(holder.webView, added.view)
         assertEquals(WebRtcBlock.SCRIPT, added.script)
         assertEquals(WebRtcBlock.ORIGIN_RULES, added.originRules)
         assertFalse(holder.webViewTooOld)

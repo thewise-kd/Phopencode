@@ -277,6 +277,30 @@ class PageScreenBehaviorTest {
     }
 
     @Test
+    fun `WebView startup failure shows a generic error and disables reload while Back still closes`() {
+        compose.setContent {
+            PhopencodeTheme(darkTheme = false) {
+                PageScreenContent(
+                    route = pageRoute,
+                    state = loading,
+                    onIntent = { sent += it },
+                    decide = { NavigationDecision.Refuse },
+                    modifier = Modifier,
+                    newHolder = { PreviewWebHolder { _, _ -> error("storage unavailable") } },
+                )
+            }
+        }
+
+        compose.onNodeWithTag(PageTags.LOAD_ERROR).assertIsDisplayed()
+        compose.onNodeWithText(ENGLISH_PAGE_STRINGS.startFailed.title).assertIsDisplayed()
+        compose.onNodeWithText(ENGLISH_PAGE_STRINGS.webViewTooOld.message).assertDoesNotExist()
+        compose.onNodeWithTag(PageTags.RELOAD).assertIsNotEnabled()
+
+        compose.onNodeWithContentDescription(BACK).performClick()
+        assertEquals(listOf<PageIntent>(PageIntent.WebViewTooOld, PageIntent.Close), sent)
+    }
+
+    @Test
     fun `activity lifecycle pause and resume pause and resume the preview WebView`() {
         val owner = object : LifecycleOwner {
             val registry = LifecycleRegistry.createUnsafe(this)

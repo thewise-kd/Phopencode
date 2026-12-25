@@ -28,9 +28,8 @@ private const val LOADED = 100
  * rotation keeps the page, its history and its storage, and nothing longer.
  *
  * - The WebView is made on the first [PageState.load] and loads each new [io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadRequest.id] once.
- * - A system WebView that cannot block WebRTC ([WebViewTooOld]) gets no WebView, loads nothing,
- *   sets [webViewTooOld] for the screen and sends [PageIntent.WebViewTooOld] so the loopback
- *   bridge and SSH tunnel close at once.
+ * - A WebView startup failure loads nothing and sends [PageIntent.WebViewTooOld] so the loopback
+ *   bridge and SSH tunnel close at once. Only [WebViewTooOld] calls for a WebView update.
  * - [attach]/[detach] and activity lifecycle [onResume]/[onPause] call [WebView.onResume] and
  *   [WebView.onPause] so backgrounded or detached preview pages do not keep running timers/media.
  * - [PageStatus.Closed], or the destination leaving the back stack ([onCleared]), clears the
@@ -70,12 +69,11 @@ internal class PreviewWebHolder(
     var webView: PreviewWebView? by mutableStateOf(null)
         private set
 
-    /**
-     * The system WebView cannot block WebRTC ahead of the page ([WebViewTooOld]), so no WebView was
-     * made and nothing was loaded; the screen says so in the WebView's place.
-     */
-    var webViewTooOld: Boolean by mutableStateOf(false)
-        private set
+    private enum class StartupFailure { TooOld, Other }
+
+    private var startupFailure: StartupFailure? by mutableStateOf(null)
+    val startupFailed: Boolean get() = startupFailure != null
+    val webViewTooOld: Boolean get() = startupFailure == StartupFailure.TooOld
 
     /** The main frame's load progress, 0..100. */
     var progress: Int by mutableIntStateOf(LOADED)
@@ -102,7 +100,7 @@ internal class PreviewWebHolder(
             destroyWebView()
             return
         }
-        if (webViewTooOld) return
+        if (startupFailed) return
         val load = state.load ?: return
         if (load.id == loadedId) return
         if (state.origin != null && loadedOrigin != null && state.origin != loadedOrigin) {
@@ -117,20 +115,18 @@ internal class PreviewWebHolder(
         view.loadUrl(load.url)
     }
 
-    /**
-     * A new WebView, kept as [webView]; null, with [webViewTooOld] set and [PageIntent.WebViewTooOld]
-     * sent to the presenter, when the system WebView cannot isolate the preview.
-     */
-    private fun newWebView(context: Context): PreviewWebView? = try {
-        create(MutableContextWrapper(context), this).also {
-            webView = it
-            webViewTooOld = false
-            if (!resumed) it.onPause()
+    /** Fail closed if the system WebView cannot start an isolated preview. */
+    private fun newWebView(context: Context): PreviewWebView? {
+        val view = try {
+            create(MutableContextWrapper(context), this)
+        } catch (failure: RuntimeException) {
+            startupFailure = if (failure is WebViewTooOld) StartupFailure.TooOld else StartupFailure.Other
+            send(PageIntent.WebViewTooOld)
+            return null
         }
-    } catch (_: WebViewTooOld) {
-        webViewTooOld = true
-        send(PageIntent.WebViewTooOld)
-        null
+        webView = view
+        if (!resumed) view.onPause()
+        return view
     }
 
     /** [view], ready to go on screen in [context]: off any old parent, on [context], and resumed when active. */
@@ -175,7 +171,7 @@ internal class PreviewWebHolder(
     fun release() {
         loadedId = null
         loadedOrigin = null
-        webViewTooOld = false
+        startupFailure = null
         destroyWebView()
     }
 
