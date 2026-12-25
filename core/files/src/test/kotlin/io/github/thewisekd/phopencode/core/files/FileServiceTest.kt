@@ -345,13 +345,17 @@ class FileServiceTest {
                 FileEntry("item-rel.kt", FileEntryType.File),
             ),
         )
-        // limit = 3 asks the API for 4 results; 2 of the 4 returned entries are outside dir, so truncated must be false.
+        // The first probe fills, but a larger probe confirms there are only two valid results.
         val filtered = service.findByName("src", "item", limit = 3)
         assertEquals(
             listOf("$dir/item-abs.kt", "$dir/item-rel.kt"),
             filtered.entries.map { it.path },
         )
         assertFalse(filtered.truncated, "truncated must be computed after filtering out-of-root entries")
+
+        val refilled = service.findByName("src", "item", limit = 2)
+        assertEquals(filtered.entries, refilled.entries)
+        assertFalse(refilled.truncated)
 
         // When more than limit valid entries remain after filtering, truncated is true.
         fs.seed(
@@ -363,10 +367,10 @@ class FileServiceTest {
                 FileEntry("item-3.kt", FileEntryType.File),
             ),
         )
-        // Note: limit = 2 asks API for limit + 1 = 3 results; if 1 is dropped and 2 remain, truncated is false.
+        // The outside path consumes the extra slot, hiding item-3.kt from the first probe.
         val afterDrop = service.findByName("src", "item", limit = 2)
         assertEquals(listOf("$dir/item-1.kt", "$dir/item-2.kt"), afterDrop.entries.map { it.path })
-        assertFalse(afterDrop.truncated)
+        assertTrue(afterDrop.truncated)
 
         fs.seed(
             Location(dir),
@@ -379,6 +383,19 @@ class FileServiceTest {
         val over = service.findByName("src", "item", limit = 2)
         assertEquals(listOf("$dir/item-1.kt", "$dir/item-2.kt"), over.entries.map { it.path })
         assertTrue(over.truncated)
+    }
+
+    @Test
+    fun `name search reports possible truncation when filtered paths fill even the largest probe`() = runTest {
+        fs.seed(
+            Location(root),
+            List(FileService.MAX_NAME_RESULTS + 1) { FileEntry("../item-$it", FileEntryType.File) } +
+                FileEntry("item-last", FileEntryType.File),
+        )
+        val result = service.findByName("", "item", limit = 2)
+        assertTrue(result.entries.isEmpty())
+        assertTrue(result.truncated)
+        assertEquals(listOf("fs.find", "fs.find"), control.calls)
     }
 
     @Test
