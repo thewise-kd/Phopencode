@@ -59,6 +59,7 @@ class DeepInputEventTest {
             assertEquals(DataValue.Null, assertIs<ServerEvent.ToolCalled>(tool.event).input, "tool input $bad")
 
             checkFormDecimals(bad, expected = null)
+            assertEquals(listOf(null, null, null), formDecimals(bad, bad, bad), "all decimals $bad")
         }
 
         for (good in listOf("1e-400", "1e400", "5e-324", "1.7976931348623157e308")) {

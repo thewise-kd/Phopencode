@@ -424,34 +424,47 @@ class HttpEventStreamTest {
     @Test
     fun `channel byte cap applies backpressure without losing or reordering events`() = realTime { h ->
         val body = h.stream()
-        val cap = 2_500L
-        val connector = HttpSseConnector(h.transport, maxEventBytes = 4_096, maxBufferedBytes = cap)
-        val connection = connector.open()
-        try {
-            // 500 bytes of data, 250 of type and 250 of retained id. Counting data as chars
-            // or omitting either metadata field would let a third event through.
-            val id = "ş".repeat(125)
-            val type = "ç".repeat(125)
-            val events = List(10) { i -> SseEvent(type, id, "$i:" + "é".repeat(249)) }
-            body.write("id: $id\n")
-            events.forEach { body.write("event: $type\ndata: ${it.data}\n\n") }
-            withTimeout(5_000) { while (connector.bufferedBytesHighWater < 2_000L) delay(10) }
-            delay(100)
-            assertEquals(2_000L, connector.bufferedBytesHighWater)
+        // 500 bytes of data, 300 of type and 200 of retained id. Omitting either metadata
+        // field would let a third event through; counting either twice changes the peak.
+        val id = "ş".repeat(100)
+        val type = "ç".repeat(150)
+        val events = List(10) { i -> SseEvent(type, id, "$i:" + "é".repeat(249)) }
+        val executor = Executors.newSingleThreadExecutor()
+        executor.asCoroutineDispatcher().use { dispatcher ->
+            var idScans = 0
+            val connector = HttpSseConnector(
+                h.transport,
+                maxEventBytes = 4_096,
+                maxBufferedBytes = 2_500L,
+                readerDispatcher = dispatcher,
+                measure = { text ->
+                    if (text == id) idScans++
+                    utf8Size(text)
+                },
+            )
+            val connection = connector.open()
+            try {
+                body.write("id: $id\n")
+                events.forEach { body.write("event: $type\ndata: ${it.data}\n\n") }
+                // Only suspension frees the reader thread while the streaming body is open.
+                val peak = executor.submit<Long> { connector.bufferedBytesHighWater }
+                assertEquals(2_000L, peak.get(5, TimeUnit.SECONDS))
 
-            val received = mutableListOf<SseEvent>()
-            withTimeout(5_000) {
-                while (received.size < events.size) {
-                    val item = connection.next()
-                    if (item is SseEvent) received += item
+                val received = mutableListOf<SseEvent>()
+                withTimeout(5_000) {
+                    while (received.size < events.size) {
+                        val item = connection.next()
+                        if (item is SseEvent) received += item
+                    }
                 }
+                assertEquals(events, received)
+                assertEquals(2_000L, connector.bufferedBytesHighWater)
+            } finally {
+                connection.close()
             }
-            assertEquals(events, received)
-            assertEquals(2_000L, connector.bufferedBytesHighWater)
-        } finally {
-            connection.close()
+            assertEquals(1, idScans, "the reader must reuse the retained id measurement")
+            assertEquals(0, connector.activeReaders)
         }
-        assertEquals(0, connector.activeReaders)
     }
 
     @Test
@@ -512,15 +525,27 @@ class HttpEventStreamTest {
     @Test
     fun `closing the transport wakes both byte waits without a consumer`() = runTest {
         // A full budget stops the next read; a partially full one stops the next enqueue.
-        for (cap in listOf(1_000L, 1_500L)) {
+        val first = "x".repeat(1_000)
+        val second = "y".repeat(1_000)
+        for ((cap, expected) in listOf(1_000L to listOf(first), 1_500L to listOf(first, second))) {
             TestServer().use { t ->
-                t.server.enqueue(sse("data: ${"x".repeat(1_000)}\n\n".repeat(2)))
+                t.server.enqueue(sse("data: $first\n\ndata: $second\n\n"))
                 Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { dispatcher ->
-                    val connector = HttpSseConnector(t.transport, maxBufferedBytes = cap, readerDispatcher = dispatcher)
+                    val measured = mutableListOf<String>()
+                    val connector = HttpSseConnector(
+                        t.transport,
+                        maxBufferedBytes = cap,
+                        readerDispatcher = dispatcher,
+                        measure = { text ->
+                            measured += text
+                            utf8Size(text)
+                        },
+                    )
                     val connection = connector.open()
                     try {
                         // Queued behind the reader on its only thread, so it must have suspended.
                         withContext(dispatcher) {
+                            assertEquals(expected, measured, "events parsed before shutdown at cap $cap")
                             assertEquals(1_000L, connector.bufferedBytesHighWater)
                             assertEquals(1, connector.activeReaders)
                         }

@@ -386,6 +386,19 @@ class FileServiceTest {
     }
 
     @Test
+    fun `name search reaches a valid match in the last slot of the largest probe`() = runTest {
+        fs.seed(
+            Location(root),
+            List(FileService.MAX_NAME_RESULTS) { FileEntry("../item-$it", FileEntryType.File) } +
+                FileEntry("item-last", FileEntryType.File),
+        )
+        val result = service.findByName("", "item", limit = 2)
+        assertEquals(listOf("$root/item-last"), result.entries.map { it.path })
+        assertTrue(result.truncated)
+        assertEquals(listOf("fs.find", "fs.find"), control.calls)
+    }
+
+    @Test
     fun `name search reports possible truncation when filtered paths fill even the largest probe`() = runTest {
         fs.seed(
             Location(root),

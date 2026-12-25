@@ -171,9 +171,19 @@ class BodyReadTest {
     }
 
     @Test
-    fun `the default transport aborts a response one byte over 16 MiB`() = runTest {
+    fun `the default transport accepts 16 MiB and aborts a response one byte over`() = runTest {
         val cap = 16L * 1024 * 1024
         assertEquals(cap, HttpTransport.DEFAULT_MAX_RESPONSE_BYTES)
+        fun body(size: Long) = object : MockResponseBody {
+            override val contentLength = size
+
+            override fun writeTo(sink: BufferedSink) {
+                val chunk = ByteArray(8192)
+                repeat((size / chunk.size).toInt()) { sink.write(chunk) }
+                sink.write(chunk, 0, (size % chunk.size).toInt())
+            }
+        }
+
         MockWebServer().use { server ->
             server.start()
             val call = AtomicReference<Call>()
@@ -184,17 +194,13 @@ class BodyReadTest {
                 }
             }
             transport.use {
-                val body = object : MockResponseBody {
-                    override val contentLength = cap + 1
+                server.enqueue(MockResponse.Builder().body(body(cap)).build())
+                assertEquals(cap, transport.execute(info).body.size.toLong())
 
-                    override fun writeTo(sink: BufferedSink) {
-                        val chunk = ByteArray(8192)
-                        repeat((cap / chunk.size).toInt()) { sink.write(chunk) }
-                        sink.writeByte(0)
-                    }
-                }
-                server.enqueue(MockResponse.Builder().body(body).build())
-                apiError { transport.execute(info) }
+                server.enqueue(MockResponse.Builder().body(body(cap + 1)).build())
+                val failure = assertFailsWith<ApiException> { transport.execute(info) }
+                assertEquals(ApiError.MalformedResponse, failure.error)
+                assertTrue(failure.responseTooLarge)
                 assertTrue(call.get().isCanceled(), "the size cap must abort the call")
             }
         }

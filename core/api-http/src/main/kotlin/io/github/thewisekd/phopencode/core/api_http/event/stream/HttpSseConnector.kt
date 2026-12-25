@@ -49,6 +49,7 @@ internal class HttpSseConnector(
     private val maxEventBytes: Int = SseParser.DEFAULT_MAX_EVENT_BYTES,
     private val maxBufferedBytes: Long = DEFAULT_MAX_BUFFERED_BYTES,
     private val readerDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val measure: (String) -> Long = ::utf8Size,
 ) : SseConnector {
     private val readers = AtomicInteger()
     private val maxBufferedObserved = AtomicLong(0L)
@@ -161,7 +162,7 @@ internal class HttpSseConnector(
             try {
                 currentCoroutineContext().ensureActive()
                 val parser = SseParser(maxEventBytes)
-                val sizer = SseItemSizer()
+                val sizer = SseItemSizer(measure)
                 val source = response.body.source()
                 while (true) {
                     currentCoroutineContext().ensureActive()
@@ -231,7 +232,7 @@ internal class HttpSseConnector(
 }
 
 /** Per reader: the parser reuses the same id reference until another id line arrives. */
-internal class SseItemSizer(private val measure: (String) -> Long = ::utf8Size) {
+internal class SseItemSizer(private val measure: (String) -> Long) {
     private var lastId: String? = null
     private var idBytes = 0L
 
