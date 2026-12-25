@@ -83,16 +83,18 @@ internal object StartScript {
     /**
      * A launcher can exit leaving its children behind. Do not stop a dead PID or trust a group
      * number alone: verify a live member in the launcher's setsid session and group still has
-     * this launch's log open. Recheck before escalation. Without proof, send no signal.
+     * this launch's log open. Compare against the supervisor's descriptor, never a pathname
+     * another start can unlink or replace. Recheck before escalation. Without proof, send no signal.
      */
     private val ORPHAN_CLEANUP: String = $$$"""
         launch_group_alive() {
           [ "$detach" = setsid ] && [ "$pid" -gt 1 ] || return 1
+          [ -f "$log_fd" ] || return 1
           kill -0 "$pid" 2>/dev/null && return 1
           kill -0 -- "-$pid" 2>/dev/null || kill -0 "-$pid" 2>/dev/null || return 1
           members=$(ps -A -o pid= -o pgid= -o sid= 2>/dev/null | awk -v p="$pid" '$2 == p && $3 == p {print $1}')
           for member in $members; do
-            if [ "/proc/$member/fd/1" -ef "$log" ] || [ "/proc/$member/fd/2" -ef "$log" ]; then return 0; fi
+            if [ "/proc/$member/fd/1" -ef "$log_fd" ] || [ "/proc/$member/fd/2" -ef "$log_fd" ]; then return 0; fi
           done
           return 1
         }
@@ -127,9 +129,9 @@ internal object StartScript {
      *    group; shells that refuse job control without a terminal (dash) leave it in the wrapper's
      *    group, still a child of init, and [STOP_FUNCTION] then finds its children by walking the
      *    process tree. Its stdin is /dev/null. Its output goes to this start's log through
-     *    descriptor 3, which the wrapper opens before launching and closes after, so the server
-     *    inherits an open file: renaming the log to `server-<pid>.log` once the PID is known cannot
-     *    race the server opening it, and all output lands in the renamed file.
+     *    descriptor 3, opened before launch so renaming the log to `server-<pid>.log` cannot race
+     *    the server opening it. The server inherits only the copies on stdout and stderr. The
+     *    wrapper keeps descriptor 3 until it exits, even if another start sweeps the renamed log.
      * 5. Waits for a line containing `listening on` in that log only, for the server to die, or for
      *    the deadline, and reports one status line. On the deadline it stops the server with
      *    [STOP_FUNCTION]. Only complete lines count: it first counts the newlines in the log, then
@@ -184,7 +186,7 @@ internal object StartScript {
         exec 3>>"$log"
         pid=$( (if [ -z "$detach" ]; then set -m 2>/dev/null; fi
           $detach nohup "$bin" "$@" </dev/null >&3 2>&3 3>&- & echo $!) )
-        exec 3>&-
+        log_fd=/proc/$$/fd/3
         unset OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
         case $pid in ''|*[!0-9]*) echo phopencode-start=exited; exit 0 ;; esac
         echo "phopencode-start-pid=$pid"
@@ -197,7 +199,7 @@ internal object StartScript {
         if sleep 0.1 2>/dev/null; then nap=0.1 per=10; else nap=1 per=1; fi
         left=$((wait * per))
         while :; do
-          done_lines=$(wc -l < "$log" 2>/dev/null | tr -cd 0-9)
+          done_lines=$(wc -l 2>/dev/null < "$log" | tr -cd 0-9)
           line=
           if [ "${done_lines:-0}" -gt 0 ]; then
             # Match on a copy stripped as in ANSI_ESCAPE, but bound and forward the original.
@@ -210,15 +212,17 @@ internal object StartScript {
                   exit
                 }
                 if (NR >= last) exit
-              }' < "$log" 2>/dev/null)
+              }' 2>/dev/null < "$log")
           fi
-          if [ -n "$line" ]; then printf 'phopencode-start-ready=%s\n' "$line"; exit 0; fi
           if ! kill -0 "$pid" 2>/dev/null; then
             stop_launch_group
+            # Normal polling needs no procfs. Recover a swept log only where it can be reopened.
+            if [ ! -f "$log" ] && [ -r "$log_fd" ]; then log=$log_fd; fi
             if grep -Eiq 'eaddrinuse|address already in use|port.*in use' "$log" 2>/dev/null
             then echo phopencode-start=port-in-use; else echo phopencode-start=exited; fi
             exit 0
           fi
+          if [ -n "$line" ]; then printf 'phopencode-start-ready=%s\n' "$line"; exit 0; fi
           if [ "$left" -le 0 ]; then
             phopencode_stop "$pid"
             echo phopencode-start=timeout; exit 0

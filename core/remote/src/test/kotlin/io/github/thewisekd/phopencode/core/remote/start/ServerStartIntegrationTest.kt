@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.core.remote.start
 
 import io.github.thewisekd.phopencode.core.remote.state.ServerState
+import io.github.thewisekd.phopencode.core.ssh.api.ExecRequest
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyDecision
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
@@ -115,7 +116,12 @@ class ServerStartIntegrationTest {
         val stateFile = stateDir.resolve("server.state")
         assertEquals("rwx------", mode(stateDir))
         assertEquals("rw-------", mode(stateFile))
-        assertEquals("rw-------", mode(stateDir.resolve("server-${started.pid}.log")))
+        val log = stateDir.resolve("server-${started.pid}.log")
+        assertEquals("rw-------", mode(log))
+        val logDescriptors = Files.list(Path.of("/proc/${started.pid}/fd")).use { descriptors ->
+            descriptors.filter { Files.isSameFile(it, log) }.map { it.fileName.toString() }.sorted().toList()
+        }
+        assertEquals(listOf("1", "2"), logDescriptors, "The supervisor's log descriptor leaked to the server")
         assertEquals(ServerState(port, started.pid), ServerState.parse(stateFile.readBytes()))
         assertEquals(listOf("server-${started.pid}.log", "server.state"), stateNames())
     }
@@ -193,17 +199,47 @@ class ServerStartIntegrationTest {
         assertIs<ServerStartException.Exited>(start(ServerStartOptions(timeout = 10.seconds)).exceptionOrNull())
     }
 
+    private fun earlyExit(mode: String): Long {
+        givenFake(mode)
+        home.resolve("orphan").writeText(ORPHAN)
+        val failure = start(ServerStartOptions(timeout = 10.seconds)).exceptionOrNull()
+        if (mode.startsWith("inuse")) assertIs<ServerStartException.PortInUse>(failure) else assertIs<ServerStartException.Exited>(failure)
+        assertFalse(stateDir.resolve("server.state").exists())
+        return record.resolve("pid-child.$mode").readText().trim().toLong()
+    }
+
     @Test
-    fun `an early launcher exit stops children in its detached group before reporting failure`() {
-        home.resolve("child").writeText("")
-        for (mode in listOf("exit", "inuse")) {
-            givenFake(mode)
-            val port = freePort()
-            val failure = start(ServerStartOptions(port = port, timeout = 10.seconds)).exceptionOrNull()
-            if (mode == "exit") assertIs<ServerStartException.Exited>(failure) else assertIs<ServerStartException.PortInUse>(failure)
-            awaitGone(record.resolve("pid-child.$port").readText().trim().toLong())
-            assertFalse(stateDir.resolve("server.state").exists())
+    fun `an early launcher exit waits for child shutdown before reporting failure`() {
+        for (mode in listOf("exit", "inuse", "exit-ready")) {
+            val child = earlyExit(mode)
+            assertTrue(record.resolve("stopped.$mode").exists(), "TERM handler had not finished for $mode")
+            assertFalse(Procs.alive(child), "Child still running for $mode")
         }
+    }
+
+    @Test
+    fun `a swept log still identifies a verified orphan and reports the port conflict`() {
+        val child = earlyExit("inuse-swept")
+        assertFalse(stateDir.resolve("server-${recordedPid()!!}.log").exists())
+        assertTrue(record.resolve("stopped.inuse-swept").exists())
+        assertFalse(Procs.alive(child))
+    }
+
+    @Test
+    fun `an orphan with both outputs redirected is not signalled`() {
+        val child = earlyExit("exit-redirected")
+        try {
+            assertTrue(Procs.alive(child))
+            assertFalse(record.resolve("signalled").exists())
+        } finally {
+            StartTestServer.kill(child)
+            awaitGone(child)
+        }
+    }
+
+    @Test
+    fun `a verified orphan ignoring TERM is killed before failure is reported`() {
+        assertFalse(Procs.alive(earlyExit("exit-resistant")))
     }
 
     @Test
@@ -247,6 +283,20 @@ class ServerStartIntegrationTest {
         assertIs<ServerStartException.UnexpectedOutput>(failure)
         awaitGone(recordedPid()!!)
         assertFalse(stateDir.resolve("server.state").exists())
+    }
+
+    @Test
+    fun `the remote script replaces a 513 byte ready line before transmission`() {
+        givenFake("decorated")
+        val command = StartScript.startCommand(ServerStartOptions(timeout = 3.seconds))
+        val input = "$secret\n".encodeToByteArray()
+        val result = try {
+            runBlocking { session.exec.run(ExecRequest(command, input, 10.seconds), maxOutputBytes = 256) }
+        } finally {
+            input.fill(0)
+        }
+        assertTrue(result.succeeded)
+        assertEquals("phopencode-start-pid=${recordedPid()!!}\nphopencode-start-ready=overflow\n", result.stdout.decodeToString())
     }
 
     @Test
@@ -453,6 +503,18 @@ class ServerStartIntegrationTest {
     private companion object {
         val ACCEPT = HostKeyVerifier { _, _ -> HostKeyDecision.Accept }
 
+        /** Publish the PID only once the signal disposition and output descriptors are final. */
+        val ORPHAN = $$$"""
+            rec=$1 mode=$2
+            case $mode in
+              exit-redirected) exec >/dev/null 2>&1; trap ': > "$rec/signalled"; exit 0' TERM ;;
+              exit-resistant) trap '' TERM ;;
+              *) trap 'sleep 0.3; : > "$rec/stopped.$mode"; exit 0' TERM ;;
+            esac
+            echo $$ > "$rec/pid-child.$mode"
+            while :; do sleep 1; done
+        """.trimIndent() + "\n"
+
         /** Records its PID, arguments and environment, then behaves as `$HOME/mode` says. */
         val FAKE_OPENCODE = """
             #!/bin/sh
@@ -470,13 +532,23 @@ class ServerStartIntegrationTest {
             echo ${'$'}${'$'} > "${'$'}rec/pid.${'$'}port"
             if [ -f "${'$'}HOME/delay.${'$'}port" ]; then sleep "${'$'}(cat "${'$'}HOME/delay.${'$'}port")"; fi
             if [ -f "${'$'}HOME/child" ]; then sleep 300 & echo ${'$'}! > "${'$'}rec/pid-child.${'$'}port"; fi
+            if [ -f "${'$'}HOME/orphan" ]; then
+              sh "${'$'}HOME/orphan" "${'$'}rec" "${'$'}mode" &
+              while [ ! -s "${'$'}rec/pid-child.${'$'}mode" ]; do sleep 0.01; done
+            fi
             case ${'$'}mode in
               ok) echo "opencode starting"; echo "server listening on http://127.0.0.1:${'$'}port" ;;
               color) printf '\033[32mserver listen\033[1ming on\033[0m http://127.0.0.1:4096\n' ;;
               decorated) printf '\033]%0469d\007server listening on http://127.0.0.1:4096\n' 0 ;;
               wide) echo "server listening on http://0.0.0.0:${'$'}port" ;;
               inuse) echo "error: Failed to start server. Is port ${'$'}port in use? EADDRINUSE" >&2; exit 1 ;;
-              exit) echo "fatal: no config" >&2; exit 3 ;;
+              exit-ready) printf 'server listen\033[1ming on http://127.0.0.1:4096\n'; exit 3 ;;
+              inuse-swept)
+                echo "EADDRINUSE" >&2
+                log="${'$'}HOME/.local/state/phopencode/server-${'$'}${'$'}.log"
+                while [ ! -f "${'$'}log" ]; do sleep 0.01; done
+                rm -f "${'$'}log"; exit 3 ;;
+              exit|exit-*) echo "fatal: no config" >&2; exit 3 ;;
               split) printf 'server listening on http://127.0.0.1:41'; sleep 1; printf '23\n' ;;
               partial) printf 'server listening on http://127.0.0.1:41' ;;
               huge) printf 'server listening on http://127.0.0.1:%s' "${'$'}port"; head -c 1048576 /dev/zero | tr '\000' x; echo ;;

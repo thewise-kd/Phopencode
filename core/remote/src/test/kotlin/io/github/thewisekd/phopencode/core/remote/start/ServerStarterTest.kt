@@ -353,10 +353,9 @@ class ServerStarterTest {
     @Test
     fun `the server inherits a log opened before launch, so renaming it cannot race`() {
         val launch = StartScript.SCRIPT.lines().first { "nohup" in it }
-        assertTrue(">&3 2>&3" in launch, launch)
+        assertTrue(">&3 2>&3 3>&-" in launch, launch)
         assertFalse("\$log" in launch, launch)
         assertTrue("exec 3>>\"\$log\"" in StartScript.SCRIPT)
-        assertTrue(StartScript.SCRIPT.indexOf("exec 3>&-") < StartScript.SCRIPT.indexOf("mv -f -- \"\$log\""))
     }
 
     @Test
