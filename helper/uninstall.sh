@@ -48,13 +48,13 @@
 #      missing, so an @reboot line may remain (`uninstalled`)
 #   5  files removed, but whether notifyd still runs cannot be told (`uninstalled unknown`)
 #   8  HOME or an XDG dir is not absolute or has unsupported characters, or HOME is not a
-#      directory
+#      directory, or removal is incomplete because an installation directory is linked
 #  12  another install.sh or uninstall.sh is running; nothing was changed
 #  13  flock not found (util-linux; needed for the lock); nothing was changed
 #  15  the lock cannot be taken for a reason other than another run holding it (for example
 #      a filesystem, such as some NFS homes, that cannot lock a read-only directory
 #      descriptor); nothing was changed
-# When several apply, the first of 3, 5, 4 wins.
+# When several apply, the first of 8, 3, 5, 4 wins.
 #
 # POSIX sh (runs under dash).
 set -eu
@@ -144,7 +144,12 @@ LOG=$DATA/notifyd.log
 DIRS_FILE=$DATA/installed-dirs
 UNIT_DIR=$CONFIG_BASE/systemd/user
 UNIT=$UNIT_DIR/$UNIT_NAME
-WANTS_LINK=$UNIT_DIR/default.target.wants/$UNIT_NAME
+WANTS_DIR=$UNIT_DIR/default.target.wants
+WANTS_LINK=$WANTS_DIR/$UNIT_NAME
+
+real_unit_path() {
+    [ ! -L "$CONFIG_BASE/systemd" ] && [ ! -L "$UNIT_DIR" ]
+}
 
 # The lock on HOME, held to the exit.
 command -v flock >/dev/null 2>&1 || fail 13 "flock not found (util-linux); it is needed for the lock"
@@ -161,9 +166,11 @@ case $rc in
 esac
 
 # 1. The config file goes first: that is what makes notifyd exit.
-if [ ! -L "$CONFIG_DIR" ]; then
-    rm -f "$CONFIG"
+if [ -L "$CONFIG_DIR" ]; then
+    fail 8 "removal incomplete: $CONFIG_DIR is a symlink; verify its target, manually remove" \
+        "$CONFIG so notifyd can exit, then move the symlink aside and rerun uninstall.sh"
 fi
+rm -f "$CONFIG"
 
 USER_ID=$(id -u)
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$USER_ID" ]; then
@@ -171,7 +178,8 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$USER_ID" ]; then
     export XDG_RUNTIME_DIR
 fi
 
-PYZ_PATTERN=$(printf '%s\n' "$PYZ" | sed 's/[.+]/\\&/g')
+# Old argv can have extra slashes after HOME or XDG_DATA_HOME.
+PYZ_PATTERN=$(printf '%s\n' "$PYZ" | sed 's/[.+]/\\&/g; s,/,/+,g')
 PATTERN="^[^ ]*python[^ ]* +(-I +)?$PYZ_PATTERN( |\$)"
 HAVE_PGREP=
 if command -v pgrep >/dev/null 2>&1; then
@@ -243,17 +251,18 @@ while [ "$STATE" = running ] && [ "$waited" -lt "$WAIT" ]; do
 done
 
 # 3. The service manager entries.
-if [ -n "$HAVE_UNIT" ]; then
+INCOMPLETE=
+if [ -n "$HAVE_UNIT" ] && { ! real_unit_path || [ -L "$WANTS_DIR" ]; }; then
+    # Even disable can unlink files through a linked directory.
+    INCOMPLETE=yes
+    say "error: removal incomplete: linked systemd directory; verify its target and manually" \
+        "remove the helper unit $UNIT and its enablement link $WANTS_LINK"
+elif [ -n "$HAVE_UNIT" ]; then
     if [ -n "$SYSTEMD" ]; then
         systemctl --user disable "$UNIT_NAME" >/dev/null 2>&1 \
             || say "warning: systemctl --user disable $UNIT_NAME failed; its files are removed"
     fi
-    if [ ! -L "$UNIT_DIR" ]; then
-        if [ ! -L "$UNIT_DIR/default.target.wants" ]; then
-            rm -f "$WANTS_LINK"
-        fi
-        rm -f "$UNIT"
-    fi
+    rm -f "$WANTS_LINK" "$UNIT"
     if [ -n "$SYSTEMD" ]; then
         systemctl --user daemon-reload >/dev/null 2>&1 \
             || say "warning: systemctl --user daemon-reload failed"
@@ -303,31 +312,66 @@ else
 fi
 
 # 4. Files and the directories install.sh created, each only if empty.
+owned_file() {
+    [ ! -L "$1" ] && [ -f "$1" ] || return 1
+    ls -nd "$1" | {
+        read -r perms links owner rest && [ "$links" = 1 ] && [ "$owner" = "$USER_ID" ]
+    }
+}
+
+# The shared unit directory may also hold editor files and backups. Only consider the
+# six alphanumeric mktemp characters or the decimal PID used by older installs.
+remove_temps() {
+    for temp in "$1".*; do
+        suffix=${temp#"$1".}
+        case $suffix in
+            ''|*[!A-Za-z0-9]*|[Bb][Aa][Cc][Kk][Uu][Pp]) continue ;;
+            ??????) ;;
+            *[!0-9]*) continue ;;
+        esac
+        if owned_file "$temp"; then rm -f "$temp"; fi
+    done
+}
+
 remove_if_empty_dir() {
     dir=$1
     safe_path "$dir" || return 0
+    # A manifest entry must be a path install.sh could actually have created. The config
+    # base already existed (it contained notifyd.json); only data parents may be new.
     case $dir in
-        "$HOME_DIR"/*|"$CONFIG_BASE"|"$CONFIG_BASE"/*|"$DATA_BASE"|"$DATA_BASE"/*) ;;
+        "$HOME_DIR") return 0 ;;
+        "$CONFIG_BASE/systemd"|"$UNIT_DIR"|"$WANTS_DIR") real_unit_path || return 0 ;;
+        "$CONFIG_DIR"|"$DATA"|"$DATA_BASE") ;;
+        "$HOME_DIR"/*)
+            case $DATA_BASE in
+                "$dir"/*) ;;
+                *) return 0 ;;
+            esac ;;
         *) return 0 ;;
     esac
-    if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+    if [ ! -L "$dir" ] && [ -d "$dir" ]; then
         rmdir "$dir" 2>/dev/null || true
     fi
 }
 
 REVERSED_DIRS=
-if [ -f "$DIRS_FILE" ] && [ ! -L "$DIRS_FILE" ]; then
-    make_work
-    sed -n '1!G;h;$p' "$DIRS_FILE" >"$WORK/dirs"
-    REVERSED_DIRS=$WORK/dirs
+if [ -L "$DATA" ]; then
+    INCOMPLETE=yes
+    say "error: removal incomplete: $DATA is a symlink; verify its target and manually remove" \
+        "the helper's notifyd.pyz, notifyd.log and installed-dirs there"
+elif [ -d "$DATA" ]; then
+    if owned_file "$DIRS_FILE"; then
+        make_work
+        sed -n '1!G;h;$p' "$DIRS_FILE" >"$WORK/dirs"
+        REVERSED_DIRS=$WORK/dirs
+    fi
+    rm -f "$PYZ" "$LOG" "$DIRS_FILE"
+    remove_temps "$DATA/.notifyd.pyz"
+    remove_if_empty_dir "$DATA"
 fi
-if [ -d "$DATA" ] && [ ! -L "$DATA" ]; then
-    rm -f "$PYZ" "$LOG" "$DIRS_FILE" "$DATA"/.notifyd.pyz.*
+if real_unit_path && [ -d "$UNIT_DIR" ]; then
+    remove_temps "$UNIT_DIR/.$UNIT_NAME"
 fi
-if [ -d "$UNIT_DIR" ] && [ ! -L "$UNIT_DIR" ]; then
-    rm -f "$UNIT_DIR/.$UNIT_NAME."*
-fi
-remove_if_empty_dir "$DATA"
 remove_if_empty_dir "$CONFIG_DIR"
 if [ -n "$REVERSED_DIRS" ]; then
     while IFS= read -r dir || [ -n "$dir" ]; do
@@ -335,6 +379,7 @@ if [ -n "$REVERSED_DIRS" ]; then
     done <"$REVERSED_DIRS"
 fi
 
+if [ -n "$INCOMPLETE" ]; then exit 8; fi
 case $STATE in
     running)
         say "notifyd is still running after ${WAIT}s; its files are removed and it exits by" \
