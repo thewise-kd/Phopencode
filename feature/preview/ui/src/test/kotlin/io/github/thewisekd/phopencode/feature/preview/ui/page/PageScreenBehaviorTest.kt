@@ -295,6 +295,7 @@ class PageScreenBehaviorTest {
         compose.onNodeWithText(ENGLISH_PAGE_STRINGS.startFailed.title).assertIsDisplayed()
         compose.onNodeWithText(ENGLISH_PAGE_STRINGS.webViewTooOld.message).assertDoesNotExist()
         compose.onNodeWithTag(PageTags.RELOAD).assertIsNotEnabled()
+        compose.onNodeWithText(ENGLISH_PAGE_STRINGS.reload).assertDoesNotExist()
 
         compose.onNodeWithContentDescription(BACK).performClick()
         assertEquals(listOf<PageIntent>(PageIntent.WebViewTooOld, PageIntent.Close), sent)

@@ -105,6 +105,7 @@ class NavigationPolicyTest {
             "https://evil.example/#\u200Fright" to "https://evil.example/#%E2%80%8Fright",
             "https://user\u202E@evil.example/path" to "https://user%E2%80%AE@evil.example/path",
             "https://example.com/caf\u00E9?q=\u0131#\u015F" to "https://example.com/caf%C3%A9?q=%C4%B1#%C5%9F",
+            "https://example.com/cafe\u0301" to "https://example.com/caf%C3%A9",
         )
         cases.forEach { (raw, expected) ->
             val parsed = assertNotNull(NavigationPolicy.parseHttp(raw), raw)
@@ -178,6 +179,22 @@ class NavigationPolicyTest {
     fun `same-origin pathOn keeps decomposed Unicode without NFC normalization`() {
         val nfdPath = "/cafe\u0301?q=e\u0301#a\u0301"
         assertEquals(nfdPath, NavigationPolicy.pathOn(origin, "${origin.url}$nfdPath"))
+    }
+
+    @Test
+    fun `same-origin navigation and reload count the original UTF-8 bytes before NFC composition`() {
+        val path = "/cafe\u0301?q=😀#%20"
+        val encoded = "/cafe%CC%81?q=%F0%9F%98%80#%20"
+        val padding = "a".repeat(NavigationPolicy.MAX_URL_LENGTH - origin.url.length - encoded.length)
+        val atLimit = origin.url + path + padding
+        assertEquals(path + padding, NavigationPolicy.pathOn(origin, atLimit))
+        assertEquals(NavigationDecision.Allow, NavigationPolicy.decide(origin, atLimit))
+
+        val overByOne = atLimit + "a"
+        assertEquals(NavigationPolicy.MAX_URL_LENGTH, URI(overByOne).toASCIIString().length)
+        assertNull(NavigationPolicy.pathOn(origin, overByOne))
+        assertEquals(NavigationDecision.Refuse, NavigationPolicy.decide(origin, overByOne))
+        assertTrue(NavigationPolicy.isOnOrigin(origin, overByOne))
     }
 
     @Test

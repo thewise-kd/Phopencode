@@ -33,8 +33,7 @@ internal object AddressBar {
         var rest = trimmed.replace('\\', '/')
         if (SCHEME.containsMatchIn(rest)) {
             if (origin == null) return null
-            val uri = NavigationPolicy.parseHttp(rest)?.takeIf { NavigationPolicy.isOn(origin, it) } ?: return null
-            rest = NavigationPolicy.pathOf(uri)
+            rest = NavigationPolicy.pathOn(origin, rest) ?: return null
         }
         if (!rest.startsWith('/')) rest = "/$rest"
 

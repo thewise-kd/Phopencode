@@ -240,6 +240,19 @@ class DefaultPagePresenterTest {
     }
 
     @Test
+    fun `reload keeps the last safe path when a decomposed finished URL exceeds the encoded limit`() = runTest {
+        val presenter = loaded("/before")
+        val origin = bridges.opened.single().origin
+        presenter.onIntent(PageIntent.LoadStarted)
+        presenter.onIntent(PageIntent.LoadFinished("${origin.url}/" + "e\u0301".repeat(600)))
+
+        assertEquals(PageStatus.Loaded, presenter.status)
+        assertEquals("/before", presenter.state.value.addressText)
+        presenter.onIntent(PageIntent.Reload)
+        assertEquals("${origin.url}/before", presenter.state.value.load?.url)
+    }
+
+    @Test
     fun `an overlong finished URL on the origin restores the address bar from an unsubmitted draft`() = runTest {
         val presenter = loaded("/before")
         val origin = bridges.opened.single().origin

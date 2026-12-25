@@ -22,18 +22,18 @@ import java.net.URISyntaxException
  * Pure: it never blocks, logs or changes anything, so the WebView's callbacks may call it.
  */
 internal object NavigationPolicy {
-    /** Largest accepted URL length, before and after ASCII canonicalization (P16.2). */
+    /** Largest accepted URL length, before and after ASCII percent-encoding (P16.2). */
     const val MAX_URL_LENGTH = 4096
 
     private val SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.\\-]*:")
 
     fun decide(origin: PreviewOrigin?, url: String): NavigationDecision {
-        val uri = parseHttp(url) ?: return NavigationDecision.Refuse
-        return if (origin != null && isOn(origin, uri)) {
-            NavigationDecision.Allow
-        } else {
-            NavigationDecision.AskExternal(ExternalLink(uri.toASCIIString()))
+        val uri = parseRawHttp(url, maxLength = MAX_URL_LENGTH) ?: return NavigationDecision.Refuse
+        if (origin != null && isOn(origin, uri)) {
+            return if (fitsEncodedLimit(url)) NavigationDecision.Allow else NavigationDecision.Refuse
         }
+        val external = canonicalHttp(uri) ?: return NavigationDecision.Refuse
+        return NavigationDecision.AskExternal(ExternalLink(external.toString()))
     }
 
     /**
@@ -44,8 +44,15 @@ internal object NavigationPolicy {
      */
     fun pathOn(origin: PreviewOrigin, url: String): String? {
         val uri = parseRawHttp(url, maxLength = MAX_URL_LENGTH)?.takeIf { isOn(origin, it) } ?: return null
-        if (uri.toASCIIString().length > MAX_URL_LENGTH) return null
+        if (!fitsEncodedLimit(url)) return null
         return pathOf(uri)
+    }
+
+    /** Unlike [URI.toASCIIString], measure the original Unicode that the WebView follows and reloads. */
+    private fun fitsEncodedLimit(url: String): Boolean {
+        val bytes = url.encodeToByteArray()
+        // Each non-ASCII byte becomes three characters (%XX); existing ASCII escapes stay intact.
+        return bytes.size + 2 * bytes.count { it < 0 } <= MAX_URL_LENGTH
     }
 
     /**
@@ -59,7 +66,7 @@ internal object NavigationPolicy {
     }
 
     /** [uri]'s raw path (`/` when empty), query without the secret and fragment, each only when non-empty. */
-    fun pathOf(uri: URI): String {
+    private fun pathOf(uri: URI): String {
         val path = uri.rawPath.orEmpty().ifEmpty { "/" }
         val query = withoutSecret(uri.rawQuery)
         val fragment = uri.rawFragment
@@ -80,6 +87,10 @@ internal object NavigationPolicy {
      */
     fun parseHttp(url: String): URI? {
         val parsed = parseRawHttp(url, maxLength = MAX_URL_LENGTH) ?: return null
+        return canonicalHttp(parsed)
+    }
+
+    private fun canonicalHttp(parsed: URI): URI? {
         val ascii = parsed.toASCIIString()
         if (ascii.length > MAX_URL_LENGTH) return null
         val canonical = try {

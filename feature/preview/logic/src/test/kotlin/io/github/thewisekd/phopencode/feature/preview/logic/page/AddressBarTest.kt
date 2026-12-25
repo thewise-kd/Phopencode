@@ -86,6 +86,14 @@ class AddressBarTest {
     }
 
     @Test
+    fun `a full address encodes decomposed Unicode exactly like a bare path`() {
+        val path = "/cafe\u0301?q=e\u0301#a\u0301"
+        val encoded = "/cafe%CC%81?q=e%CC%81#a%CC%81"
+        assertEquals(encoded, normalize(path))
+        assertEquals(encoded, normalize("${origin.url}$path"))
+    }
+
+    @Test
     fun `an address with a scheme off the origin is refused`() {
         listOf(
             "https://example.com/",
