@@ -319,16 +319,22 @@ owned_file() {
     }
 }
 
-# The shared unit directory may also hold editor files and backups. Only consider the
-# six alphanumeric mktemp characters or the decimal PID used by older installs.
+# Unmarked six-character mktemp names are indistinguishable from ordinary backups.
+# Clean marked files and legacy decimal PIDs only (Linux pid_max is at most 2^22,
+# exclusive). Check length before comparing so even very long dates are harmless.
 remove_temps() {
-    for temp in "$1".*; do
+    for temp in "$1".install-tmp.??????; do
+        case ${temp#"$1".install-tmp.} in
+            *[!A-Za-z0-9]*) continue ;;
+        esac
+        if owned_file "$temp"; then rm -f "$temp"; fi
+    done
+    for temp in "$1".[1-9]*; do
         suffix=${temp#"$1".}
         case $suffix in
-            ''|*[!A-Za-z0-9]*|[Bb][Aa][Cc][Kk][Uu][Pp]) continue ;;
-            ??????) ;;
             *[!0-9]*) continue ;;
         esac
+        [ "${#suffix}" -le 7 ] && [ "$suffix" -lt 4194304 ] || continue
         if owned_file "$temp"; then rm -f "$temp"; fi
     done
 }
@@ -339,14 +345,20 @@ remove_if_empty_dir() {
     # A manifest entry must be a path install.sh could actually have created. The config
     # base already existed (it contained notifyd.json); only data parents may be new.
     case $dir in
-        "$HOME_DIR") return 0 ;;
+        "$HOME_DIR"|"$CONFIG_BASE") return 0 ;;
         "$CONFIG_BASE/systemd"|"$UNIT_DIR"|"$WANTS_DIR") real_unit_path || return 0 ;;
         "$CONFIG_DIR"|"$DATA"|"$DATA_BASE") ;;
-        "$HOME_DIR"/*)
+        "$HOME_DIR"/*|"$CONFIG_BASE"/*)
             case $DATA_BASE in
                 "$dir"/*) ;;
                 *) return 0 ;;
-            esac ;;
+            esac
+            # A recorded data parent must not lead through a link below either base.
+            parent=${dir%/*}
+            while [ "$parent" != "$HOME_DIR" ] && [ "$parent" != "$CONFIG_BASE" ]; do
+                [ ! -L "$parent" ] || return 0
+                parent=${parent%/*}
+            done ;;
         *) return 0 ;;
     esac
     if [ ! -L "$dir" ] && [ -d "$dir" ]; then

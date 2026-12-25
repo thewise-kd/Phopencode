@@ -477,13 +477,17 @@ record_dirs() {
 
 ensure_dir "$DATA"
 chmod 700 "$DATA"
-if [ "$MANAGER" = systemd ]; then
-    ensure_dir "$UNIT_DIR"
-fi
 record_dirs
+if [ "$MANAGER" = systemd ]; then
+    # Persist each new parent before the next mkdir can fail.
+    ensure_dir "$CONFIG_BASE/systemd"
+    record_dirs
+    ensure_dir "$UNIT_DIR"
+    record_dirs
+fi
 
 # The archive, renamed into place.
-TMP_PYZ=$(mktemp "$DATA/.notifyd.pyz.XXXXXX")
+TMP_PYZ=$(mktemp "$DATA/.notifyd.pyz.install-tmp.XXXXXX")
 cp "$SOURCE" "$TMP_PYZ"
 chmod 600 "$TMP_PYZ"
 mv -f "$TMP_PYZ" "$PYZ"
@@ -520,7 +524,7 @@ if [ "$MANAGER" = systemd ]; then
             crontab -r || fail 9 "the crontab could not be removed"
         fi
     fi
-    TMP_UNIT=$(mktemp "$UNIT_DIR/.$UNIT_NAME.XXXXXX")
+    TMP_UNIT=$(mktemp "$UNIT_DIR/.$UNIT_NAME.install-tmp.XXXXXX")
     cat >"$TMP_UNIT" <<EOF
 # Written by phopencode helper/install.sh; removed by helper/uninstall.sh.
 [Unit]

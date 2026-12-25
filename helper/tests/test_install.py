@@ -511,8 +511,8 @@ class ScriptSourceTest(unittest.TestCase):
     def test_install_uses_mktemp_instead_of_pid_temp_files(self):
         text = INSTALL.read_text()
         self.assertNotIn(".$$", text)
-        self.assertIn('mktemp "$DATA/.notifyd.pyz.', text)
-        self.assertIn('mktemp "$UNIT_DIR/.$UNIT_NAME.', text)
+        self.assertIn('mktemp "$DATA/.notifyd.pyz.install-tmp.XXXXXX"', text)
+        self.assertIn('mktemp "$UNIT_DIR/.$UNIT_NAME.install-tmp.XXXXXX"', text)
 
 
 class InstallTest(unittest.TestCase):
@@ -858,6 +858,58 @@ class UninstallTest(unittest.TestCase):
         box, _ = self.full_cycle(systemctl="ok", linger="yes", xdg=True)
         self.assertFalse(box.data.exists())
         self.assertFalse(box.unit.parent.exists())
+
+    def test_removes_only_recorded_data_parents_under_external_config_base(self):
+        box = Sandbox(self, xdg=True)
+        box.write_config()
+        local = box.config_home / "local"
+        extra = {"XDG_DATA_HOME": str(local / "share")}
+        result = box.install(extra=extra)
+        self.assertEqual(result.returncode, 0, result.err)
+        manifest = local / "share" / "phopencode" / "installed-dirs"
+        self.assertIn(str(local), manifest.read_text().splitlines())
+        # Even a forged entry for the pre-existing config base must be ignored.
+        manifest.write_text(str(box.config_home) + "\n" + manifest.read_text())
+        result = box.uninstall(extra=extra)
+        self.assertEqual(result.returncode, 0, result.err)
+        self.assertEqual(list(box.config_home.iterdir()), [])
+
+    def test_manifest_cannot_remove_data_parent_through_link_in_config_tree(self):
+        box = Sandbox(self, xdg=True)
+        box.write_config()
+        outside = box.root / "outside"
+        outside.mkdir()
+        link = box.config_home / "link"
+        link.symlink_to(outside)
+        parent = link / "local"
+        data_home = parent / "share"
+        data = data_home / "phopencode"
+        data.mkdir(parents=True)
+        (data / "installed-dirs").write_text("%s\n%s\n" % (parent, data_home))
+        result = box.uninstall(extra={"XDG_DATA_HOME": str(data_home)})
+        self.assertEqual(result.returncode, 0, result.err)
+        self.assertTrue((outside / "local").is_dir())
+
+    def test_systemd_mkdir_failure_preserves_records_for_uninstall(self):
+        for component in ("systemd", "user"):
+            with self.subTest(component=component):
+                box = Sandbox(self, systemctl="ok", linger="yes")
+                before = snapshot(box.home)
+                box.write_config()
+                blocked = box.unit.parent if component == "user" else box.unit.parent.parent
+                # Deny just this mkdir, even if the tests run as root.
+                stub = box.stubs / "mkdir"
+                stub.write_text('#!/bin/sh\nfor dir do\n'
+                                '    if [ "$dir" = "$BLOCKED_DIR" ]; then exit 1; fi\n'
+                                'done\nexec %s "$@"\n' % shutil.which("mkdir", path=toolbox()))
+                stub.chmod(0o755)
+                result = box.install(extra={"BLOCKED_DIR": str(blocked)})
+                self.assertEqual(result.returncode, 1, result.err)
+                self.assertTrue(box.data.is_dir())
+                self.assertEqual(box.unit.parent.parent.is_dir(), component == "user")
+                result = box.uninstall()
+                self.assertEqual(result.returncode, 0, result.err)
+                self.assertEqual(snapshot(box.home), before)
 
     def test_empty_crontab_before_install_means_none_after(self):
         box = Sandbox(self)
@@ -1673,6 +1725,7 @@ class HardeningTest(unittest.TestCase):
                 before = snapshot(outside)
                 result = box.uninstall()
                 self.assertEqual(snapshot(outside), before)
+                self.assertEqual(box.unit.read_text(), "legacy unit\n")
                 self.assertNotIn(["--user", "disable", UNIT_NAME], commands(result.calls, "systemctl"))
                 self.assertFalse(box.config.exists())
                 self.assert_incomplete(result, box.unit)
@@ -1683,7 +1736,7 @@ class HardeningTest(unittest.TestCase):
         box.unit.parent.parent.symlink_to(outside)
         wants = outside / "user" / "default.target.wants"
         wants.mkdir(parents=True)
-        (outside / "user" / (".%s.XyZ123" % UNIT_NAME)).write_text("partial unit\n")
+        (outside / "user" / (".%s.install-tmp.XyZ123" % UNIT_NAME)).write_text("partial unit\n")
         box.data.mkdir(parents=True)
         (box.data / "installed-dirs").write_text(str(box.unit.parent / wants.name) + "\n")
         before = snapshot(outside)
@@ -1832,14 +1885,18 @@ class HardeningTest(unittest.TestCase):
         for directory, name in targets:
             directory.mkdir(parents=True)
             prefix = ".%s." % name
-            for suffix in ("backup-old", "backup", "swp", "123.old", "ABC-12", "OrigFile"):
+            for suffix in ("backup-old", "backup", "swp", "123.old", "ABC-12", "OrigFile",
+                           "20260101", "4194304", "9999999999999999999999999", "0", "012345",
+                           "saved1", "aB345Z", "install-tmp.abc-12", "install-tmp.abcdef.old"):
                 (directory / (prefix + suffix)).write_text("keep")
             (directory / (prefix + "1234")).symlink_to(box.source)
+            (directory / (prefix + "install-tmp.XyZ123")).symlink_to(box.source)
             os.link(box.source, directory / (prefix + "1234567"))
-            (directory / (prefix + "A1b2C3")).mkdir()
+            os.link(box.source, directory / (prefix + "install-tmp.aB345Z"))
+            (directory / (prefix + "install-tmp.A1b2C3")).mkdir()
         before = snapshot(box.home)
         for directory, name in targets:
-            for suffix in ("12345", "aB345Z"):
+            for suffix in ("12345", "4194303", "install-tmp.aB345Y"):
                 (directory / (".%s.%s" % (name, suffix))).write_text("partial\n")
         result = box.uninstall()
         self.assertEqual(result.returncode, 0, result.err)
@@ -1850,7 +1907,7 @@ class HardeningTest(unittest.TestCase):
         box.unit.parent.mkdir(parents=True)
         victim = box.unit.parent / "default.target.wants"
         victim.mkdir()
-        temp = box.unit.parent / (".%s.XyZ123" % UNIT_NAME)
+        temp = box.unit.parent / (".%s.install-tmp.XyZ123" % UNIT_NAME)
         temp.write_text("keep")
         box.data.mkdir(parents=True)
         (box.data / "installed-dirs").write_text(str(victim) + "\n")
@@ -1869,7 +1926,7 @@ class HardeningTest(unittest.TestCase):
         tree = snapshot(box.home)
         box.write_config()
         self.assertEqual(box.install().returncode, 0)
-        leftover = box.unit.parent / (".%s.AbCdEf" % UNIT_NAME)
+        leftover = box.unit.parent / (".%s.install-tmp.AbCdEf" % UNIT_NAME)
         leftover.write_text("partial unit\n")
         result = box.uninstall()
         self.assertEqual(result.returncode, 0, result.err)
@@ -1879,7 +1936,7 @@ class HardeningTest(unittest.TestCase):
         # Case 2: crash left only the temp unit file (no final UNIT file exists)
         box2 = Sandbox(self, systemctl="ok", linger="yes")
         box2.unit.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        leftover2 = box2.unit.parent / (".%s.XyZ123" % UNIT_NAME)
+        leftover2 = box2.unit.parent / (".%s.install-tmp.XyZ123" % UNIT_NAME)
         leftover2.write_text("partial unit\n")
         result2 = box2.uninstall()
         self.assertEqual(result2.returncode, 0, result2.err)
