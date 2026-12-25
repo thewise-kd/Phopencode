@@ -242,29 +242,47 @@ class DecodeTest(unittest.TestCase):
 
 
 class ClientConnectionTest(unittest.TestCase):
-    def test_http_localhost_dials_only_numeric_loopbacks_and_keeps_host_on_reconnect(self):
-        dial = socket.create_connection
-        with Server([Reply([CONNECTED]), Reply([CONNECTED])]) as server:
-            port = server.httpd.server_address[1]
-            # Simulate an IPv4-only listener, then an IPv6-only listener, even on IPv4-only CI.
-            listeners = iter(("127.0.0.1", "::1"))
-            listening = next(listeners)
+    def test_http_localhost_uses_resolver_order_and_keeps_host_on_reconnect(self):
+        ipv4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 4096))
+        ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 4096, 0, 0))
+        remote = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 4096))
+        answers = [[remote, ipv6, ipv4], [ipv4, ipv6], [ipv6, ipv4]]
+        attempts = []
+        # Route both listeners to distinct test servers even on IPv4-only CI.
+        with Server([Reply([CONNECTED])]) as v6, Server([Reply([CONNECTED])] * 2) as v4:
+            listeners = {("::1", 4096): v6, ("127.0.0.1", 4096): v4}
 
-            def connect(address, *args, **kwargs):
-                nonlocal listening
-                host, target_port = address
-                self.assertIn(host, ("127.0.0.1", "::1"))
-                self.assertEqual(port, target_port)
-                if host != listening:
+            def connect(address, timeout):
+                attempts.append(address)
+                if len(attempts) == 3:  # First choice refused on the last reconnect.
                     raise ConnectionRefusedError()
-                listening = next(listeners, None)
-                return dial(("127.0.0.1", port), *args, **kwargs)
+                sock = socket.socket()
+                sock.settimeout(timeout)
+                sock.connect(listeners[address].httpd.server_address)
+                return sock
 
-            with patch.object(socket, "create_connection", connect):
-                c = client("http://LOCALHOST:%d" % port, sleep=FakeSleep(limit=2))
-                events = collect(c.events(), 2)
-        self.assertEqual(["server.connected"] * 2, [e.type for e in events])
-        self.assertEqual(["localhost:%d" % port] * 2, [h["Host"] for _, h in server.requests])
+            with patch.object(socket, "getaddrinfo", side_effect=answers) as resolve, \
+                    patch.object(socket, "create_connection", connect):
+                c = client("http://LOCALHOST:4096", sleep=FakeSleep(limit=3))
+                events = collect(c.events(), 3)
+        self.assertEqual(["server.connected"] * 3, [e.type for e in events])
+        self.assertEqual([("localhost", 4096)] * 3, [call.args[:2] for call in resolve.call_args_list])
+        self.assertEqual([("::1", 4096), ("127.0.0.1", 4096)] * 2, attempts)
+        for _, headers in v6.requests + v4.requests:
+            self.assertEqual("localhost:4096", headers["Host"])
+            self.assertIn("Authorization", headers)
+
+    def test_http_localhost_never_adds_unlisted_or_untrusted_candidates(self):
+        unsafe = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, 4096))
+                  for host in ("localhost", "192.0.2.1", "127.0.0.2")]
+        ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 4096, 0, 0))
+        sleep = FakeSleep(limit=2)
+        with patch.object(socket, "getaddrinfo", side_effect=[unsafe, [ipv6, ipv6]]), \
+                patch.object(socket, "create_connection", side_effect=ConnectionRefusedError) as dial:
+            with self.assertRaises(Stop):
+                list(client("http://localhost:4096", sleep=sleep).events())
+        self.assertEqual([1.0, 2.0], sleep.delays)
+        dial.assert_called_once_with(("::1", 4096), 5.0)
 
     def test_basic_auth_path_and_headers(self):
         with Server([Reply([CONNECTED])]) as server:
@@ -567,6 +585,11 @@ class LineReaderTest(unittest.TestCase):
     def test_uses_bytearray_and_reads_large_chunked_line_in_linear_time(self):
         class CountingBuffer(bytearray):
             searched = 0
+            extended = 0
+
+            def extend(self, chunk):
+                self.extended += len(chunk)
+                super().extend(chunk)
 
             def find(self, sub, start=0, end=None):
                 start, end, _ = slice(start, end).indices(len(self))
@@ -582,6 +605,8 @@ class LineReaderTest(unittest.TestCase):
         first = reader.read_line()
         self.assertEqual(len(first), count * len(chunk))
         self.assertEqual(first, "x" * (count * len(chunk)))
+        # Replacing the full slice with buffer + chunk keeps identity but recopies the prefix.
+        self.assertEqual(len(first) + 1, reader._buffer.extended)
         # Each byte through the CR needs at most one search each for CR and LF.
         self.assertGreaterEqual(reader._buffer.searched, len(first))
         self.assertLessEqual(reader._buffer.searched, 2 * (len(first) + 1))

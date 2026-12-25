@@ -256,13 +256,26 @@ class _Secret:
 
 
 class _LocalhostConnection(http.client.HTTPConnection):
-    """Keep localhost for the Host header, but never resolve it for a plaintext connection."""
+    """Keep localhost for Host, but dial only trusted literals in the system's order."""
 
     def connect(self) -> None:
-        try:
-            self.sock = socket.create_connection(("127.0.0.1", self.port), self.timeout)
-        except OSError:
-            self.sock = socket.create_connection(("::1", self.port), self.timeout)
+        # Different services can listen on the same port on IPv4 and IPv6. Never add a
+        # fallback the resolver didn't return, or try a duplicate more than once.
+        remaining = {
+            (socket.AF_INET, ("127.0.0.1", self.port)),
+            (socket.AF_INET6, ("::1", self.port, 0, 0)),
+        }
+        last_error = OSError("no trusted localhost address")
+        for family, _, _, _, address in socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM):
+            if (family, address) not in remaining:
+                continue
+            remaining.remove((family, address))
+            try:
+                self.sock = socket.create_connection((address[0], self.port), self.timeout)
+                return
+            except OSError as error:
+                last_error = error
+        raise last_error
 
 
 class SseClient:
