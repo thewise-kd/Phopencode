@@ -18,6 +18,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -34,6 +35,7 @@ import mockwebserver3.RecordedRequest
 import mockwebserver3.SocketEffect
 import okhttp3.Credentials
 import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
 import okio.ForwardingSource
 import okio.buffer
 
@@ -423,16 +425,16 @@ class HttpEventStreamTest {
 
     @Test
     fun `channel byte cap applies backpressure without losing or reordering events`() = realTime { h ->
-        val body = h.stream()
-        // 500 bytes of data, 300 of type and 200 of retained id. Omitting either metadata
-        // field would let a third event through; counting either twice changes the peak.
-        val id = "ş".repeat(100)
-        val type = "ç".repeat(150)
-        val events = List(10) { i -> SseEvent(type, id, "$i:" + "é".repeat(249)) }
-        val executor = Executors.newSingleThreadExecutor()
-        executor.asCoroutineDispatcher().use { dispatcher ->
-            var idScans = 0
-            val connector = HttpSseConnector(
+        h.assertMultibyteBackpressure { dispatcher, _ ->
+            HttpSseConnector(h.transport, maxEventBytes = 4_096, maxBufferedBytes = 2_500L, readerDispatcher = dispatcher)
+        }
+    }
+
+    @Test
+    fun `the reader reuses the retained id measurement across backpressure waits`() = realTime { h ->
+        var idScans = 0
+        h.assertMultibyteBackpressure { dispatcher, id ->
+            HttpSseConnector(
                 h.transport,
                 maxEventBytes = 4_096,
                 maxBufferedBytes = 2_500L,
@@ -442,6 +444,22 @@ class HttpEventStreamTest {
                     utf8Size(text)
                 },
             )
+        }
+        assertEquals(1, idScans, "the reader must reuse the retained id measurement")
+    }
+
+    private suspend fun Harness.assertMultibyteBackpressure(
+        createConnector: (CoroutineDispatcher, String) -> HttpSseConnector,
+    ) {
+        val body = stream()
+        // 500 bytes of data, 300 of type and 200 of retained id. Omitting either metadata
+        // field would let a third event through; counting either twice changes the peak.
+        val id = "ş".repeat(100)
+        val type = "ç".repeat(150)
+        val events = List(10) { i -> SseEvent(type, id, "$i:" + "é".repeat(249)) }
+        val executor = Executors.newSingleThreadExecutor()
+        executor.asCoroutineDispatcher().use { dispatcher ->
+            val connector = createConnector(dispatcher, id)
             val connection = connector.open()
             try {
                 body.write("id: $id\n")
@@ -462,7 +480,6 @@ class HttpEventStreamTest {
             } finally {
                 connection.close()
             }
-            assertEquals(1, idScans, "the reader must reuse the retained id measurement")
             assertEquals(0, connector.activeReaders)
         }
     }
@@ -527,9 +544,26 @@ class HttpEventStreamTest {
         // A full budget stops the next read; a partially full one stops the next enqueue.
         val first = "x".repeat(1_000)
         val second = "y".repeat(1_000)
+        val firstFrame = "data: $first\n\n"
+        val frameBytes = utf8Size(firstFrame)
         for ((cap, expected) in listOf(1_000L to listOf(first), 1_500L to listOf(first, second))) {
-            TestServer().use { t ->
-                t.server.enqueue(sse("data: $first\n\ndata: $second\n\n"))
+            var bytesRead = 0L
+            TestServer {
+                addInterceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    val source = object : ForwardingSource(response.body.source()) {
+                        override fun read(sink: Buffer, byteCount: Long): Long {
+                            // Keep Okio from prefetching the second event during a first-event read.
+                            val remaining = frameBytes - bytesRead
+                            val count = super.read(sink, if (remaining > 0) minOf(byteCount, remaining) else byteCount)
+                            if (count > 0) bytesRead += count
+                            return count
+                        }
+                    }
+                    response.newBuilder().body(source.buffer().asResponseBody(response.body.contentType())).build()
+                }
+            }.use { t ->
+                t.server.enqueue(sse("${firstFrame}data: $second\n\n"))
                 Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { dispatcher ->
                     val measured = mutableListOf<String>()
                     val connector = HttpSseConnector(
@@ -545,6 +579,7 @@ class HttpEventStreamTest {
                     try {
                         // Queued behind the reader on its only thread, so it must have suspended.
                         withContext(dispatcher) {
+                            assertEquals(expected.size * frameBytes, bytesRead, "wire bytes read before shutdown at cap $cap")
                             assertEquals(expected, measured, "events parsed before shutdown at cap $cap")
                             assertEquals(1_000L, connector.bufferedBytesHighWater)
                             assertEquals(1, connector.activeReaders)
