@@ -45,6 +45,7 @@ import net.schmizz.sshj.common.Factory
 import net.schmizz.sshj.common.Message
 import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.ConnectionException
+import net.schmizz.sshj.transport.DisconnectListener
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.transport.cipher.Cipher
 import net.schmizz.sshj.transport.kex.Curve25519SHA256
@@ -111,9 +112,12 @@ class SshjConnector internal constructor(
         private val sockets = TrackingSocketFactory(beforeSocketWrite)
         private val gate = HostKeyGate()
         private val budget = Budget(options.connectTimeout)
+        private val loginDisconnect = AtomicReference<DisconnectReason?>()
         private val client = SSHClient(CONFIG).apply {
             socketFactory = sockets
             addHostKeyVerifier(gate)
+            // Installed before the reader starts; SshjSession takes over after login.
+            transport.disconnectListener = DisconnectListener { reason, _ -> loginDisconnect.set(reason) }
             // Zero waits forever; Budget decides when to give up.
             transport.timeoutMs = 0
             connection.timeoutMs = 0
@@ -170,6 +174,7 @@ class SshjConnector internal constructor(
             loginRefused(failure) &&
                 !failure.hasInChain<TransportException>() &&
                 client.isConnected &&
+                loginDisconnect.get() == null &&
                 !client.userAuth.hadPartialSuccess() &&
                 KEYBOARD_INTERACTIVE in client.userAuth.allowedMethods
 
@@ -230,7 +235,7 @@ class SshjConnector internal constructor(
 
         /** See [loginRefused]. A login the network cut is a connection failure, which a reconnect may try again. */
         private fun loginFailure(failure: Throwable): SshException =
-            if (loginRefused(failure)) {
+            if (loginRefused(failure, loginDisconnect.get())) {
                 SshException.AuthenticationFailed(RedactedFailure.of(failure))
             } else {
                 networkFailure(failure)
@@ -353,18 +358,19 @@ private class SizedDHGexSHA256 : DHGexSHA256() {
 }
 
 /**
- * Whether [failure], from sshj's `auth`, is the server refusing the login. The decision rests on
- * the exception alone, never on whether the transport still runs.
+ * Whether [failure], from sshj's `auth`, is the server refusing the login. A disconnect counts
+ * only with an explicit refusal reason, never just because the transport stopped.
  *
  * sshj reports a connection that ends during the login as a [UserAuthException] too, with the
  * transport's death in its cause chain (a [TransportException], or the socket's failure): that is
  * no refusal. A plain refusal is a [UserAuthException] with no such cause. But a server that refuses
  * and then disconnects at once (a limit of tries) may have its disconnect overwrite the refusal
  * sshj had already received, since sshj's promise lets a later error replace a delivered result;
- * the failure then carries the server's disconnect, whose reason still says the login was refused
- * ([REFUSAL_REASONS]), and that counts as a refusal.
+ * the failure can then carry the server's disconnect. If a retry instead fails writing to the
+ * closed socket, only the reader's [disconnectReason] may still identify that refusal.
  */
-internal fun loginRefused(failure: Throwable): Boolean {
+internal fun loginRefused(failure: Throwable, disconnectReason: DisconnectReason? = null): Boolean {
+    if (disconnectReason in REFUSAL_REASONS) return true
     val chain = generateSequence<Throwable>(failure) { it.cause }.take(16).toList()
     if (chain.any { it is TransportException && it.disconnectReason in REFUSAL_REASONS }) return true
     if (failure !is UserAuthException) return false
