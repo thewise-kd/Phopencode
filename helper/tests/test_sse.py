@@ -12,7 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.parse import parse_qsl, urlsplit
 
 from notifyd import sse
@@ -246,15 +246,18 @@ class ClientConnectionTest(unittest.TestCase):
         ipv4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 4096))
         ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 4096, 0, 0))
         remote = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 4096))
-        answers = [[remote, ipv6, ipv4], [ipv4, ipv6], [ipv6, ipv4]]
+        answers = [[remote, ipv6, ipv4], [ipv4, ipv6], [ipv6, ipv4], [ipv4, ipv6]]
         attempts = []
         # Route both listeners to distinct test servers even on IPv4-only CI.
-        with Server([Reply([CONNECTED])]) as v6, Server([Reply([CONNECTED])] * 2) as v4:
-            listeners = {("::1", 4096): v6, ("127.0.0.1", 4096): v4}
+        reply6 = Reply([data_line(envelope("server.connected", "evt_v6"))])
+        reply4 = Reply([data_line(envelope("server.connected", "evt_v4"))])
+        addr6, addr4 = ("::1", 4096), ("127.0.0.1", 4096)
+        with Server([reply6] * 2) as v6, Server([reply4] * 2) as v4:
+            listeners = {addr6: v6, addr4: v4}
 
             def connect(address, timeout):
                 attempts.append(address)
-                if len(attempts) == 3:  # First choice refused on the last reconnect.
+                if len(attempts) in (3, 5):  # Refuse the first choice in each family in turn.
                     raise ConnectionRefusedError()
                 sock = socket.socket()
                 sock.settimeout(timeout)
@@ -263,11 +266,13 @@ class ClientConnectionTest(unittest.TestCase):
 
             with patch.object(socket, "getaddrinfo", side_effect=answers) as resolve, \
                     patch.object(socket, "create_connection", connect):
-                c = client("http://LOCALHOST:4096", sleep=FakeSleep(limit=3))
-                events = collect(c.events(), 3)
-        self.assertEqual(["server.connected"] * 3, [e.type for e in events])
-        self.assertEqual([("localhost", 4096)] * 3, [call.args[:2] for call in resolve.call_args_list])
-        self.assertEqual([("::1", 4096), ("127.0.0.1", 4096)] * 2, attempts)
+                c = client("http://LOCALHOST:4096", sleep=FakeSleep(limit=4))
+                events = collect(c.events(), 4)
+        lookup = call("localhost", 4096, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        self.assertEqual([lookup] * 4, resolve.call_args_list)
+        self.assertEqual([addr6, addr4, addr6, addr4, addr4, addr6], attempts)
+        self.assertEqual(["server.connected"] * 4, [e.type for e in events])
+        self.assertEqual(["evt_v6", "evt_v4", "evt_v4", "evt_v6"], [e.id for e in events])
         for _, headers in v6.requests + v4.requests:
             self.assertEqual("localhost:4096", headers["Host"])
             self.assertIn("Authorization", headers)
