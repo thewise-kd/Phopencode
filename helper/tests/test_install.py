@@ -1500,6 +1500,7 @@ class HardeningTest(unittest.TestCase):
                 outside = box.root / "outside-data"
                 if not dangling:
                     outside.mkdir(mode=0o755)
+                    outside.chmod(0o755)  # Keep an unsafe chmod to 0700 detectable even under umask 077.
                 box.data.parent.mkdir(parents=True, exist_ok=True)
                 os.symlink(str(outside), str(box.data))
                 result = box.install()
