@@ -4,6 +4,7 @@ import io.github.thewisekd.phopencode.core.ssh.api.HostKeyDecision
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
+import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
@@ -15,6 +16,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import net.schmizz.sshj.userauth.UserAuthException
 import org.apache.sshd.common.SshConstants
 import org.apache.sshd.common.keyprovider.KeyPairProvider
 import org.apache.sshd.common.util.buffer.Buffer
@@ -127,7 +129,44 @@ class KeyboardInteractiveAuthTest {
     }
 
     @Test
+    fun `a drop before the first interactive challenge is not a password refusal`() = test {
+        val passwordCalls = AtomicInteger()
+        val fallbackCalls = AtomicInteger()
+        val server = kbdServer(
+            passwordAuthenticator = PasswordAuthenticator { _, _, _ ->
+                passwordCalls.incrementAndGet()
+                false
+            },
+            authenticator = object : KeyboardInteractiveAuthenticator {
+                override fun generateChallenge(
+                    session: ServerSession,
+                    username: String,
+                    lang: String,
+                    subMethods: String,
+                ): InteractiveChallenge? {
+                    fallbackCalls.incrementAndGet()
+                    session.close(true)
+                    return null
+                }
+
+                override fun authenticate(session: ServerSession, username: String, responses: List<String>) = false
+            },
+        )
+        assertFailsWith<SshException.ConnectionFailed> {
+            connector.connect(target(server), password(), ACCEPT).closeLater()
+        }
+        assertEquals(1, passwordCalls.get())
+        assertEquals(1, fallbackCalls.get())
+    }
+
+    @Test
+    fun `a socket timeout wrapped by user authentication is not a refusal`() {
+        assertFalse(loginRefused(UserAuthException(SocketTimeoutException())))
+    }
+
+    @Test
     fun `wrong password over keyboard-interactive fails with AuthenticationFailed`() = test {
+        val seenResponses = CopyOnWriteArrayList<List<String>>()
         val server = kbdServer(
             authenticator = object : KeyboardInteractiveAuthenticator {
                 override fun generateChallenge(
@@ -143,12 +182,16 @@ class KeyboardInteractiveAuthTest {
                     session: ServerSession,
                     username: String,
                     responses: List<String>,
-                ): Boolean = responses == listOf(TestSecrets.PASSWORD)
+                ): Boolean {
+                    seenResponses += responses.toList()
+                    return responses == listOf(TestSecrets.PASSWORD)
+                }
             },
         )
         assertFailsWith<SshException.AuthenticationFailed> {
             connector.connect(target(server), password(TestSecrets.WRONG_PASSWORD), ACCEPT).closeLater()
         }
+        assertEquals(listOf(listOf(TestSecrets.WRONG_PASSWORD)), seenResponses)
     }
 
     @Test
@@ -213,8 +256,25 @@ class KeyboardInteractiveAuthTest {
     }
 
     @Test
-    fun `allows a zero-prompt notice before the single non-echoing password prompt`() = test {
-        val rounds = AtomicInteger()
+    fun `allows four notices before the single non-echoing password prompt`() = test {
+        val rounds = CopyOnWriteArrayList<List<String>>()
+        val server = noticeServer(4, rounds)
+        val session = connector.connect(target(server), password(), ACCEPT).closeLater()
+        assertTrue(session.connected.value)
+        assertEquals(List(4) { emptyList<String>() } + listOf(listOf(TestSecrets.PASSWORD)), rounds)
+    }
+
+    @Test
+    fun `refuses a fifth notice without answering it or sending the password`() = test {
+        val rounds = CopyOnWriteArrayList<List<String>>()
+        val server = noticeServer(5, rounds)
+        assertFailsWith<SshException.AuthenticationFailed> {
+            connector.connect(target(server), password(), ACCEPT).closeLater()
+        }
+        assertEquals(List(4) { emptyList<String>() }, rounds)
+    }
+
+    private fun noticeServer(notices: Int, rounds: MutableList<List<String>>): SshServer {
         val factory = object : UserAuthKeyboardInteractiveFactory() {
             override fun createUserAuth(session: ServerSession): UserAuthKeyboardInteractive =
                 object : UserAuthKeyboardInteractive() {
@@ -222,38 +282,28 @@ class KeyboardInteractiveAuthTest {
                         if (init) {
                             buffer.getString() // language tag
                             buffer.getString() // submethods
-                            val notice = InteractiveChallenge().apply {
-                                interactionName = "Notice"
-                                interactionInstruction = "Welcome"
-                            }
-                            val pkt = session.createBuffer(SshConstants.SSH_MSG_USERAUTH_INFO_REQUEST)
-                            notice.append(pkt)
-                            session.writePacket(pkt)
-                            return null
-                        }
-                        if (buffer.getUByte() != SshConstants.SSH_MSG_USERAUTH_INFO_RESPONSE.toInt()) return false
-                        val count = buffer.getInt()
-                        val responses = List(count) { buffer.getString() }
-                        return if (rounds.incrementAndGet() == 1) {
-                            if (responses.isNotEmpty()) return false
-                            val challenge = InteractiveChallenge().apply { addPrompt("Password: ", false) }
-                            val pkt = session.createBuffer(SshConstants.SSH_MSG_USERAUTH_INFO_REQUEST)
-                            challenge.append(pkt)
-                            session.writePacket(pkt)
-                            null
                         } else {
-                            responses == listOf(TestSecrets.PASSWORD)
+                            if (buffer.getUByte() != SshConstants.SSH_MSG_USERAUTH_INFO_RESPONSE.toInt()) return false
+                            val responses = List(buffer.getInt()) { buffer.getString() }
+                            rounds += responses
+                            if (rounds.size > notices) return responses == listOf(TestSecrets.PASSWORD)
+                            if (responses.isNotEmpty()) return false
                         }
+                        val challenge = InteractiveChallenge().apply {
+                            if (rounds.size < notices) interactionInstruction = "Welcome"
+                            else addPrompt("Password: ", false)
+                        }
+                        val pkt = session.createBuffer(SshConstants.SSH_MSG_USERAUTH_INFO_REQUEST)
+                        challenge.append(pkt)
+                        session.writePacket(pkt)
+                        return null
                     }
                 }
         }
-        val server = kbdServer(
+        return kbdServer(
             authenticator = KeyboardInteractiveAuthenticator.NONE,
             customKbdFactory = factory,
         )
-        val session = connector.connect(target(server), password(), ACCEPT).closeLater()
-        assertTrue(session.connected.value)
-        assertEquals(2, rounds.get())
     }
 
     @Test
@@ -299,10 +349,13 @@ class KeyboardInteractiveAuthTest {
 
     @Test
     fun `does not fall back to keyboard-interactive after partial success on password`() = test {
+        val acceptedPasswords = AtomicInteger()
         val kbdCalled = AtomicInteger()
         val server = kbdServer(
             passwordAuthenticator = PasswordAuthenticator { user, pass, _ ->
-                user == TestSecrets.USER && pass == TestSecrets.PASSWORD
+                val accepted = user == TestSecrets.USER && pass == TestSecrets.PASSWORD
+                if (accepted) acceptedPasswords.incrementAndGet()
+                accepted
             },
             authenticator = object : KeyboardInteractiveAuthenticator {
                 override fun generateChallenge(
@@ -326,6 +379,7 @@ class KeyboardInteractiveAuthTest {
         assertFailsWith<SshException.AuthenticationFailed> {
             connector.connect(target(server), password(), ACCEPT).closeLater()
         }
+        assertEquals(1, acceptedPasswords.get(), "Password must have succeeded as the first factor")
         assertEquals(0, kbdCalled.get(), "Must not send password into a 2FA keyboard-interactive factor")
     }
 

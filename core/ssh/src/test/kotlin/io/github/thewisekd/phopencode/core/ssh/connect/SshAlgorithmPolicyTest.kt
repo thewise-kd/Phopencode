@@ -5,11 +5,13 @@ import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
 import io.github.thewisekd.phopencode.core.ssh.api.SshConnectOptions
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
+import java.math.BigInteger
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -20,6 +22,9 @@ import org.apache.sshd.common.NamedFactory
 import org.apache.sshd.common.cipher.BuiltinCiphers
 import org.apache.sshd.common.cipher.Cipher
 import org.apache.sshd.common.kex.BuiltinDHFactories
+import org.apache.sshd.common.kex.DHG
+import org.apache.sshd.common.kex.DHGroupData
+import org.apache.sshd.common.kex.KeyExchange
 import org.apache.sshd.common.kex.KeyExchangeFactory
 import org.apache.sshd.common.kex.KexProposalOption
 import org.apache.sshd.common.keyprovider.KeyPairProvider
@@ -32,6 +37,7 @@ import org.apache.sshd.common.signature.Signature
 import org.apache.sshd.server.ServerBuilder
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
+import org.apache.sshd.server.kex.DHGEXServer
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Timeout
 
@@ -92,27 +98,15 @@ class SshAlgorithmPolicyTest {
         val kex = config.keyExchangeFactories.map { it.name }
         val hostKeys = config.keyAlgorithms.map { it.name }
 
-        assertTrue(ciphers.isNotEmpty(), "Ciphers must not be empty")
-        assertTrue(ciphers.none { it.startsWith("arcfour") }, "RC4 must be excluded: $ciphers")
-        assertTrue(ciphers.none { it.endsWith("-cbc") }, "CBC ciphers must be excluded: $ciphers")
-        assertTrue(
-            ciphers.none { it.startsWith("3des-") || it.startsWith("blowfish-") || it.startsWith("cast128-") || it.startsWith("idea-") },
-            "64-bit ciphers must be excluded: $ciphers",
-        )
-        val firstCtr = ciphers.indexOfFirst { it.endsWith("-ctr") }
-        val lastAead = ciphers.indexOfLast { it == "chacha20-poly1305@openssh.com" || it.contains("-gcm@") }
-        assertTrue(lastAead >= 0, "At least one AEAD cipher must be configured: $ciphers")
-        assertTrue(firstCtr < 0 || lastAead < firstCtr, "AEAD ciphers must precede CTR ciphers: $ciphers")
+        val aead = setOf("chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com")
+        val ctr = setOf("aes128-ctr", "aes192-ctr", "aes256-ctr")
+        assertTrue(ciphers.firstOrNull() in aead, "AEAD must come first: $ciphers")
+        assertTrue(ciphers.dropWhile { it in aead }.all { it in ctr }, "Only AES-CTR may follow AEAD: $ciphers")
 
-        assertTrue(macs.isNotEmpty(), "MACs must not be empty")
-        assertTrue(
-            macs.none { "md5" in it || "sha1" in it || "-96" in it || "ripemd160" in it },
-            "MD5, SHA-1, 96-bit and RIPEMD-160 MACs must be excluded: $macs",
-        )
-        val firstNonEtm = macs.indexOfFirst { !it.contains("-etm@") }
-        val lastEtm = macs.indexOfLast { it.contains("-etm@") }
-        assertTrue(lastEtm >= 0, "SHA-2 EtM MACs must be present: $macs")
-        assertTrue(firstNonEtm < 0 || lastEtm < firstNonEtm, "SHA-2 EtM MACs must precede non-EtM MACs: $macs")
+        val etm = setOf("hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com")
+        val sha2 = setOf("hmac-sha2-256", "hmac-sha2-512")
+        assertTrue(macs.firstOrNull() in etm, "SHA-2 EtM must come first: $macs")
+        assertTrue(macs.dropWhile { it in etm }.all { it in sha2 }, "Only SHA-2 MACs may follow EtM: $macs")
 
         assertTrue(kex.isNotEmpty(), "KEX must not be empty")
         assertTrue(kex.none { "sha1" in it || "group1-" in it }, "1024-bit and SHA-1 KEX must be excluded: $kex")
@@ -163,7 +157,7 @@ class SshAlgorithmPolicyTest {
     }
 
     @Test
-    fun `rejects 1024-bit and SHA-1 key exchange`() = test {
+    fun `rejects SHA-1 key exchange`() = test {
         val weakKex = listOf(
             BuiltinDHFactories.dhg1,
             BuiltinDHFactories.dhg14,
@@ -174,6 +168,34 @@ class SshAlgorithmPolicyTest {
             val server = customServer(kex = listOf(ServerBuilder.DH2KEX.apply(dh)))
             assertHandshakeRejected(server, dh.name)
         }
+    }
+
+    @Test
+    fun `SHA-256 group exchange accepts 2048 bits but rejects 1024 bits`() = test {
+        val selected = AtomicReference<Int>()
+        fun serverWithGroup(prime: ByteArray): SshServer {
+            val gex = object : KeyExchangeFactory {
+                override fun getName() = BuiltinDHFactories.dhgex256.getName()
+
+                override fun createKeyExchange(session: Session): KeyExchange =
+                    object : DHGEXServer(BuiltinDHFactories.dhgex256, session) {
+                        // Use MINA's standard groups, independent of the client's requested range.
+                        override fun chooseDH(min: Int, preferred: Int, max: Int): DHG {
+                            val p = BigInteger(1, prime)
+                            return getDH(p, BigInteger(1, DHGroupData.getG())).also { selected.set(p.bitLength()) }
+                        }
+                    }
+            }
+            return customServer(kex = listOf(gex))
+        }
+
+        val supported = serverWithGroup(DHGroupData.getP14())
+        val target = SshTarget("127.0.0.1", supported.port, TestSecrets.USER)
+        connector.connect(target, password(), ACCEPT).closeLater()
+        assertEquals(2048, selected.get())
+
+        assertHandshakeRejected(serverWithGroup(DHGroupData.getP1()), "1024-bit DH-GEX-SHA256")
+        assertEquals(1024, selected.get())
     }
 
     @Test

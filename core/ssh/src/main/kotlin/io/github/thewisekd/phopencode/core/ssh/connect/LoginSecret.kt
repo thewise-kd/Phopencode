@@ -22,10 +22,6 @@ import net.schmizz.sshj.userauth.method.ChallengeResponseProvider
 import net.schmizz.sshj.userauth.password.PasswordFinder
 import net.schmizz.sshj.userauth.password.Resource
 
-internal interface KeyboardInteractiveFallback : AuthMethod {
-    val receivedChallenge: Boolean
-}
-
 /**
  * A credential turned into an sshj login method for one connect. It works on copies, so the
  * caller's arrays stay the caller's, and [wipe] overwrites every copy it handed to sshj. It never
@@ -33,7 +29,7 @@ internal interface KeyboardInteractiveFallback : AuthMethod {
  */
 internal class LoginSecret private constructor(
     val method: AuthMethod,
-    val fallback: KeyboardInteractiveFallback?,
+    val fallback: AuthMethod?,
     private val copies: Copies,
 ) {
     fun wipe() = copies.wipe()
@@ -66,12 +62,8 @@ internal class LoginSecret private constructor(
      */
     private class SinglePromptKeyboardInteractive(
         private val provider: SinglePasswordProvider,
-    ) : AuthKeyboardInteractive(provider), KeyboardInteractiveFallback {
+    ) : AuthKeyboardInteractive(provider) {
         private var emptyRounds = 0
-
-        @Volatile
-        override var receivedChallenge: Boolean = false
-            private set
 
         constructor(secret: CharArray, copies: Copies) : this(SinglePasswordProvider(secret, copies))
 
@@ -80,7 +72,6 @@ internal class LoginSecret private constructor(
                 super.handle(msg, buf)
                 return
             }
-            receivedChallenge = true
             val start = buf.rpos()
             try {
                 buf.readString() // name

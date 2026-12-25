@@ -2,6 +2,7 @@ package io.github.thewisekd.phopencode.core.ssh.connect
 
 import com.hierynomus.sshj.userauth.certificate.Certificate
 import java.math.BigInteger
+import java.security.KeyPairGenerator
 import java.util.Date
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -54,6 +55,15 @@ class HostKeyGateTest {
         assertTrue(verdict.get(5, TimeUnit.SECONDS))
         assertTrue(gate.verify("ignored", 22, serverKey), "The same key again")
         assertFalse(gate.verify("ignored", 22, otherKey), "A changed key on re-key")
+    }
+
+    @Test
+    fun `rejects DSA before presenting a key for trust`() {
+        val dsa = KeyPairGenerator.getInstance("DSA").apply { initialize(1024) }.generateKeyPair().public
+        val gate = HostKeyGate()
+        assertFailsWith<IllegalArgumentException> { HostKeyGate.hostKeyOf(dsa) }
+        assertFalse(gate.verify("ignored", 22, dsa))
+        assertFalse(gate.presented.isCompleted)
     }
 
     @Test

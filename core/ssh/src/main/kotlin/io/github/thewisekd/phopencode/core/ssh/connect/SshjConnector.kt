@@ -39,8 +39,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 import net.schmizz.sshj.Config
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.DisconnectReason
 import net.schmizz.sshj.common.Factory
+import net.schmizz.sshj.common.Message
+import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.transport.cipher.Cipher
@@ -157,18 +160,9 @@ class SshjConnector internal constructor(
             } catch (first: UserAuthException) {
                 val fallback = secret.fallback
                 if (fallback == null || !canFallBackToKeyboardInteractive(first)) throw first
-                val passwordWasAllowed = PASSWORD in client.userAuth.allowedMethods
-                try {
-                    client.auth(target.username, fallback)
-                } catch (second: Throwable) {
-                    // If password auth was already refused by a server that allows password auth
-                    // and then closed the connection before sending any keyboard-interactive
-                    // challenge (e.g. MaxAuthTries disconnect after refusal), keep the refusal.
-                    if (!loginRefused(second) && passwordWasAllowed && !fallback.receivedChallenge) {
-                        throw first
-                    }
-                    throw second
-                }
+                // The first refusal says nothing about the fallback. Let loginFailure classify
+                // the new failure, including a disconnect before the first challenge.
+                client.auth(target.username, fallback)
             }
         }
 
@@ -261,7 +255,6 @@ class SshjConnector internal constructor(
     }
 
     internal companion object {
-        private const val PASSWORD = "password"
         private const val KEYBOARD_INTERACTIVE = "keyboard-interactive"
 
         /** Building a config looks up every algorithm, so it is done once. sshj only reads it. */
@@ -300,7 +293,9 @@ private class HardenedConfig : DefaultConfig() {
             DHGroups.Group14SHA256(),
             DHGroups.Group15SHA512(),
             DHGroups.Group17SHA512(),
-            DHGexSHA256.Factory(),
+            object : DHGexSHA256.Factory() {
+                override fun create() = SizedDHGexSHA256()
+            },
             ExtInfoClientFactory(),
         )
     }
@@ -335,6 +330,28 @@ private class HardenedConfig : DefaultConfig() {
     }
 }
 
+/** Enforce the group size on the server's selection, not just the client's GEX request. */
+private class SizedDHGexSHA256 : DHGexSHA256() {
+    override fun next(msg: Message, buf: SSHPacket): Boolean {
+        if (msg == Message.KEXDH_31) {
+            // RFC 4419 SSH_MSG_KEX_DH_GEX_GROUP starts with the modulus. Leave the whole
+            // packet, including that field, for sshj to process once the size check passes.
+            val start = buf.rpos()
+            val modulus = try {
+                buf.readMPInt()
+            } catch (failure: Buffer.BufferException) {
+                throw TransportException(DisconnectReason.KEY_EXCHANGE_FAILED, failure)
+            } finally {
+                buf.rpos(start)
+            }
+            if (modulus.signum() <= 0 || modulus.bitLength() < 2048) {
+                throw TransportException(DisconnectReason.KEY_EXCHANGE_FAILED, "Unsupported DH group size")
+            }
+        }
+        return super.next(msg, buf)
+    }
+}
+
 /**
  * Whether [failure], from sshj's `auth`, is the server refusing the login. The decision rests on
  * the exception alone, never on whether the transport still runs.
@@ -352,7 +369,8 @@ internal fun loginRefused(failure: Throwable): Boolean {
     if (chain.any { it is TransportException && it.disconnectReason in REFUSAL_REASONS }) return true
     if (failure !is UserAuthException) return false
     return chain.none {
-        it is TransportException || it is ConnectionException || it is SocketException || it is EOFException
+        it is TransportException || it is ConnectionException || it is SocketException ||
+            it is SocketTimeoutException || it is EOFException
     }
 }
 

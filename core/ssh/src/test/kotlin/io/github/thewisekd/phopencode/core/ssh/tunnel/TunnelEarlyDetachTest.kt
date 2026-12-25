@@ -12,10 +12,12 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Timeout
 
@@ -72,25 +74,35 @@ class TunnelEarlyDetachTest {
         val conn = (session as SshjSession).client.connection
         val enteredSender = CountDownLatch(1)
         val allowSender = CountDownLatch(1)
+        lateinit var sender: Thread
         val channel = TunnelChannel(
             conn,
             "127.0.0.1",
             echo.port,
             beforeSend = {
+                sender = Thread.currentThread()
                 enteredSender.countDown()
-                allowSender.await(5, TimeUnit.SECONDS)
+                allowSender.await()
             },
         )
         val outcome = arrayOfNulls<TunnelChannel.Opening>(1)
         val opener = thread(isDaemon = true, name = "test-early-open") {
             outcome[0] = channel.openWithin(5_000)
         }
-        assertTrue(enteredSender.await(5, TimeUnit.SECONDS), "Sender thread did not start")
-        channel.cancel()
-        assertNull(conn.get(channel.id), "Channel must be detached once cancelled before send")
-        allowSender.countDown()
+        try {
+            assertTrue(enteredSender.await(5, TimeUnit.SECONDS), "Sender thread did not start")
+            channel.cancel()
+            assertNull(conn.get(channel.id), "Channel must be detached once cancelled before send")
+        } finally {
+            allowSender.countDown()
+        }
+        sender.join(5_000)
+        assertFalse(sender.isAlive, "Sender did not finish")
         opener.join(5_000)
+        assertFalse(opener.isAlive, "Opener did not finish")
         assertEquals(TunnelChannel.Opening.Cancelled, outcome[0])
+        // The server must process any earlier CHANNEL_OPEN before replying on this connection.
+        assertTrue(runBlocking { session.checkAlive(5.seconds) })
         assertNull(conn.get(channel.id))
         assertEquals(0, server.connectsRequested())
         assertTrue(session.connected.value)
