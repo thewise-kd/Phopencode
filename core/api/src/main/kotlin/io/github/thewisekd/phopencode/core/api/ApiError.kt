@@ -60,5 +60,8 @@ sealed class ApiError(val message: String) {
  *
  * It has no cause on purpose: stack traces print the cause's message, and a low-level exception can
  * quote a URL, a host or a piece of the reply.
+ *
+ * @property responseTooLarge The reply exceeded a local size limit. A smaller request may succeed;
+ *   repeating the same request will not help. The user-facing error stays [ApiError.MalformedResponse].
  */
-class ApiException(val error: ApiError) : Exception(error.message)
+class ApiException(val error: ApiError, val responseTooLarge: Boolean = false) : Exception(error.message)

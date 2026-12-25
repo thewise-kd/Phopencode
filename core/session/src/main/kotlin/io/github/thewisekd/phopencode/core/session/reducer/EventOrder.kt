@@ -24,6 +24,12 @@ internal class Stamp private constructor(private val seq: Long?, private val cre
         else -> null
     }
 
+    /** A snapshot covers all earlier writes. A missing order field cannot erase an observed one. */
+    fun advanceWatermark(previous: Stamp?): Stamp? {
+        if ((seq == null && createdAt == null) || isOlderThan(previous)) return previous
+        return Stamp(seq ?: previous?.seq, createdAt ?: previous?.createdAt)
+    }
+
     companion object {
         /** A point known only by its time, such as a message from a fetched list. */
         fun ofTime(at: Instant): Stamp = Stamp(null, at)

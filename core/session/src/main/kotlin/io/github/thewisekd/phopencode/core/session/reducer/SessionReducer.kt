@@ -200,6 +200,13 @@ class SessionReducer(
         events.forEach(::apply)
     }
 
+    /** A fetched answer supersedes earlier events but has no stream identity of its own. */
+    internal fun applyFetchedStatus(answer: SessionStatus, watermark: Stamp?) {
+        status = answer
+        statusStamp = watermark
+        snapshot = null
+    }
+
     /** Whether the event names what it applies to, and that is not something a revert removed. */
     private fun placeable(event: SessionEvent): Boolean {
         val message = messageOf(event) ?: return event.javaClass !in NEEDS_MESSAGE

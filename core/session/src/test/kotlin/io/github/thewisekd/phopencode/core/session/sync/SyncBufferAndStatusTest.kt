@@ -201,11 +201,82 @@ class SyncBufferAndStatusTest {
         assertEquals(SessionStatus.Idle, f.session.status)
     }
 
-    private fun durableMeta(id: String?, seq: Long, n: Int): EventMeta = EventMeta(
+    private fun durableMeta(id: String?, seq: Long, n: Int? = null): EventMeta = EventMeta(
         id = id,
-        createdAt = at(n),
+        createdAt = n?.let(::at),
         durable = EventDurable(SESSION.value, seq = seq, version = 1),
     )
+
+    @Test
+    fun `a stream id matching the old synthetic id cannot suppress the status answer or a later event`() = runTest {
+        val collision = "phopencode:sync-status:1"
+        for (beforeId in listOf(collision, "evt_start")) {
+            val f = SyncFixture()
+            f.client.control.stall()
+            f.start(backgroundScope)
+            runCurrent()
+            f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta(beforeId, 10)))
+            runCurrent()
+            f.client.control.resume()
+            runCurrent()
+            assertEquals(SessionStatus.Idle, f.session.status)
+
+            val afterId = if (beforeId == collision) "evt_after" else collision
+            f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta(afterId, 11)))
+            runCurrent()
+            assertEquals(SessionStatus.Running, f.session.status)
+        }
+    }
+
+    @Test
+    fun `an unordered event cannot let a delayed end lower the fetched status watermark`() = runTest {
+        val f = SyncFixture()
+        f.client.sessions.setActivity(SESSION, SessionActivity.Running)
+        f.client.control.stall()
+        f.start(backgroundScope)
+        runCurrent()
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start", 10)))
+        f.emit(ServerEvent.SessionStatusChanged(SESSION, SessionStatus.Running, EventMeta(id = "evt_no_order")))
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_old", 5)))
+        runCurrent()
+        f.client.control.resume()
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
+
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_delayed", 6)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
+    }
+
+    @Test
+    fun `restarting the first fetch preserves the order of discarded status events`() = runTest {
+        for (reconnect in listOf(false, true)) {
+            val f = SyncFixture(maxBuffered = 1)
+            f.client.sessions.setActivity(SESSION, SessionActivity.Running)
+            f.client.control.stall()
+            f.start(backgroundScope)
+            runCurrent()
+            f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start", 10)))
+            runCurrent()
+            if (reconnect) {
+                f.client.events.drop()
+                runCurrent()
+                f.client.events.reconnect()
+            } else {
+                f.emit(formEvent(1))
+            }
+            runCurrent()
+            assertEquals(2, f.gets())
+            f.client.control.resume()
+            runCurrent()
+            assertEquals(SyncPhase.Live, f.phase)
+            assertEquals(SessionStatus.Running, f.session.status)
+
+            f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_delayed", 5)))
+            runCurrent()
+            assertEquals(SessionStatus.Running, f.session.status)
+        }
+    }
 
     @Test
     fun `resync status preserves durable statusStamp so out-of-order older events cannot overwrite live status`() = runTest {
@@ -223,8 +294,8 @@ class SyncBufferAndStatusTest {
         assertEquals(SyncPhase.Live, f.phase)
         assertEquals(SessionStatus.Running, f.session.status)
 
-        // Out-of-order older end arrives after resync: must NOT overwrite live Running status.
-        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_end_5", seq = 5, n = 10)))
+        // The lower sequence must lose even though the timestamp is later.
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_end_5", seq = 5, n = 60)))
         runCurrent()
         assertEquals(SessionStatus.Running, f.session.status)
 
@@ -267,14 +338,14 @@ class SyncBufferAndStatusTest {
         runCurrent()
 
         // Event has no id, only durable seq=10, so SeenEvents keys on seq:ses_sync:10.
-        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta(id = null, seq = 10, n = 50)))
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta(id = null, seq = 10)))
         runCurrent()
         f.client.control.resume()
         runCurrent()
         assertEquals(SessionStatus.Running, f.session.status)
 
         // Older end must still be rejected.
-        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta(id = null, seq = 5, n = 10)))
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta(id = null, seq = 5)))
         runCurrent()
         assertEquals(SessionStatus.Running, f.session.status)
     }
@@ -312,46 +383,47 @@ class SyncBufferAndStatusTest {
         runCurrent()
         f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start_10", seq = 10, n = 50)))
         runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
 
         f.client.events.drop()
         runCurrent()
+        f.client.sessions.setActivity(SESSION, null)
         f.client.events.reconnect()
         runCurrent()
         assertEquals(SyncPhase.Live, f.phase)
-        assertEquals(SessionStatus.Running, f.session.status)
+        assertEquals(SessionStatus.Idle, f.session.status)
 
-        // Older event arriving after reconnect must NOT overwrite Running.
-        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_end_5", seq = 5, n = 10)))
-        runCurrent()
-        assertEquals(SessionStatus.Running, f.session.status)
-
-        // Newer event still applies.
-        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_end_11", seq = 11, n = 60)))
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start_5", seq = 5, n = 60)))
         runCurrent()
         assertEquals(SessionStatus.Idle, f.session.status)
+
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start_11", seq = 11, n = 60)))
+        runCurrent()
+        assertEquals(SessionStatus.Running, f.session.status)
     }
 
     @Test
-    fun `an out-of-order older end buffered in after cannot override the fetched status either`() = runTest {
+    fun `an older start buffered during the status call cannot undo the idle answer`() = runTest {
         val f = SyncFixture()
-        f.client.sessions.setActivity(SESSION, SessionActivity.Running)
         val gate = CompletableDeferred<Unit>()
         f.sessions.gate = gate
-        // Emit the newer start before activeStatuses runs (lands in `before`).
-        f.messages.afterList = {
-            f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start_10", seq = 10, n = 50)))
-        }
+        f.client.control.stall()
         f.start(backgroundScope)
+        runCurrent()
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start_10", 10)))
+        runCurrent()
+        assertEquals(1, f.sync.bufferHighWater)
+        f.client.control.resume()
         runCurrent()
         f.sessions.waiting.await()
 
-        // Emit an older end while activeStatuses is in flight (lands in `after`).
-        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_end_5", seq = 5, n = 10)))
+        f.emit(ServerEvent.ExecutionStarted(SESSION, durableMeta("evt_start_5", 5)))
         runCurrent()
+        assertEquals(2, f.sync.bufferHighWater)
         gate.complete(Unit)
         runCurrent()
 
         assertEquals(SyncPhase.Live, f.phase)
-        assertEquals(SessionStatus.Running, f.session.status)
+        assertEquals(SessionStatus.Idle, f.session.status)
     }
 }

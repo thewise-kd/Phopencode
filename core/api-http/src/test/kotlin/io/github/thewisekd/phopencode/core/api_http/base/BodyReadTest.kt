@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.core.api_http.base
 
 import io.github.thewisekd.phopencode.core.api.ApiError
+import io.github.thewisekd.phopencode.core.api.ApiException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -122,13 +123,17 @@ class BodyReadTest {
             t.enqueue(status = 200, body = exact)
             assertEquals(exact, t.transport.execute(info).body.decodeToString())
             t.enqueue(status = 200, body = over)
-            assertEquals(ApiError.MalformedResponse, apiError { t.transport.execute(info) })
+            val fixed = assertFailsWith<ApiException> { t.transport.execute(info) }
+            assertEquals(ApiError.MalformedResponse, fixed.error)
+            assertTrue(fixed.responseTooLarge)
 
             // Chunked (unknown Content-Length) at cap passes; one byte over fails.
             t.server.enqueue(chunkedBody(exact))
             assertEquals(exact, t.transport.execute(info).body.decodeToString())
             t.server.enqueue(chunkedBody(over))
-            assertEquals(ApiError.MalformedResponse, apiError { t.transport.execute(info) })
+            val chunked = assertFailsWith<ApiException> { t.transport.execute(info) }
+            assertEquals(ApiError.MalformedResponse, chunked.error)
+            assertTrue(chunked.responseTooLarge)
         }
     }
 

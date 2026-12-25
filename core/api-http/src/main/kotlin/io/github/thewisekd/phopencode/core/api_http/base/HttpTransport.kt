@@ -272,7 +272,7 @@ internal class HttpTransport(
         val declared = body.contentLength()
         if (declared > maxResponseBytes) {
             call.cancel()
-            throw ApiException(ApiError.MalformedResponse)
+            throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
         }
         val source = body.source()
         val buffer = Buffer()
@@ -288,7 +288,7 @@ internal class HttpTransport(
                 }
                 if (read > remaining) {
                     call.cancel()
-                    throw ApiException(ApiError.MalformedResponse)
+                    throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
                 }
                 remaining -= read
             }

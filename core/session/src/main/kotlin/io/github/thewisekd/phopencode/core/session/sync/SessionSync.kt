@@ -2,8 +2,6 @@ package io.github.thewisekd.phopencode.core.session.sync
 
 import io.github.thewisekd.phopencode.core.api.ApiError
 import io.github.thewisekd.phopencode.core.api.ApiException
-import io.github.thewisekd.phopencode.core.api.EventDurable
-import io.github.thewisekd.phopencode.core.api.EventMeta
 import io.github.thewisekd.phopencode.core.api.InboxItem
 import io.github.thewisekd.phopencode.core.api.InteractionApi
 import io.github.thewisekd.phopencode.core.api.MessageApi
@@ -28,7 +26,6 @@ import io.github.thewisekd.phopencode.core.session.reducer.Stamp
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration
-import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -65,7 +62,8 @@ import kotlinx.coroutines.yield
  *   session, which still takes live events, with [SyncPhase.Syncing] or [SyncPhase.Retrying].
  * - A fetch that fails with [ApiError.Network], [ApiError.Timeout], [ApiError.Server],
  *   [ApiError.Unexpected] or [ApiError.MalformedResponse] is dropped whole and started over after
- *   [RetryDelays], keeping the events buffered since the connection came up. Any other error, such as
+ *   [RetryDelays], keeping the events buffered since the connection came up. Local size limits are
+ *   terminal once a smaller message page cannot help. Any other error, such as
  *   [ApiError.Unauthorized] or [ApiError.NotFound] for a deleted session, ends [run] with it, as does
  *   a failed event stream.
  * - A drop or a new connection abandons a running fetch and the events buffered for it; the next
@@ -92,7 +90,7 @@ import kotlinx.coroutines.yield
  *
  * @param events The event stream, as [io.github.thewisekd.phopencode.core.api.EventApi.events]
  *   gives it: a [ServerEvent.Connected] starts each connection. [run] collects it once.
- * @param pageSize Messages asked for per page.
+ * @param pageSize Initial messages per page; reduced if a reply would exceed the byte limit.
  * @param maxBuffered The most events held while a fetch runs; see the rules above.
  * @param maxPages The most message pages fetched in one resync before failing as malformed.
  * @param maxMessages The most total messages fetched in one resync before failing as malformed.
@@ -179,22 +177,13 @@ class SessionSync(
     private sealed interface Fetched {
         class Done(val truth: Truth) : Fetched
 
-        class Failed(val error: ApiError) : Fetched
+        class Failed(val failure: ApiException) : Fetched
     }
 
     /** An event and its place among those received from the stream, counted from 1. */
     private class Received(val seq: Long, val event: ServerEvent)
 
     private class Held(val seq: Long, val event: SessionEvent)
-
-    /**
-     * Mirror of [SessionReducer]'s `statusStamp` with its raw ordering fields, so applying the
-     * fetched [SessionActivity] during resync never downgrades `statusStamp` to `Stamp(null, null)`.
-     */
-    private class StatusMark(val stamp: Stamp, val seq: Long?, val createdAt: Instant?) {
-        val hasOrder: Boolean
-            get() = seq != null || createdAt != null
-    }
 
     /** One try at fetching. Its fetch runs apart from the loop, so what both touch is volatile. */
     private class Attempt {
@@ -221,8 +210,8 @@ class SessionSync(
         private var reducer: SessionReducer? = null
         private var fetch: Attempt? = null
         private var attempt = 0
-        private var lastStatusMark: StatusMark? = null
-        private var syntheticStatusIds = 0L
+        /** Ordered status writes covered by the next snapshot, excluding still-buffered events. */
+        private var statusWatermark: Stamp? = null
 
         /** This session's events since the connection came up, for the fetch to take. */
         private val buffered = ArrayList<Held>()
@@ -272,12 +261,11 @@ class SessionSync(
                 }
                 is SessionEvent -> {
                     if (event.sessionId != sessionId || !seen.firstTime(event.meta)) return
-                    fetch?.let { hold(it, Held(item.seq, event)) }
-                    val current = reducer ?: return
-                    if (current.apply(event)) {
-                        if (event.writesStatus()) recordLastStatusMark(statusMarkOf(event.meta))
-                        publish(phase = null)
-                    }
+                    val current = fetch
+                    val applied = reducer?.apply(event)
+                    if (current != null) hold(current, Held(item.seq, event))
+                    else if (applied != false) observeStatus(event)
+                    if (applied == true) publish(phase = null)
                 }
                 else -> Unit
             }
@@ -291,7 +279,8 @@ class SessionSync(
             }
             // Full: every held event, this one too, came before any call of the next fetch, which
             // covers them all.
-            buffered.clear()
+            discardBuffer()
+            observeStatus(held.event)
             if (current.reading) {
                 current.result.cancel()
                 startFetch(Duration.ZERO)
@@ -309,11 +298,12 @@ class SessionSync(
                 is Fetched.Done -> current.done = result.truth
                 is Fetched.Failed -> {
                     fetch = null
-                    if (!result.error.isRetryable()) throw ApiException(result.error)
+                    val failure = result.failure
+                    if (failure.responseTooLarge || !failure.error.isRetryable()) throw failure
                     attempt++
                     val wait = retryDelays.after(attempt)
                     startFetch(wait)
-                    publish(SyncPhase.Retrying(result.error, attempt, wait))
+                    publish(SyncPhase.Retrying(failure.error, attempt, wait))
                 }
             }
         }
@@ -323,73 +313,34 @@ class SessionSync(
             fetch = null
             val truth = checkNotNull(current.done)
             val (before, after) = buffered.partition { it.seq <= current.statusMark }
-            var reducerMark: StatusMark? = null
-            var beforeLastOrdered: StatusMark? = null
             reducer = seed(truth).apply {
-                before.forEach { held ->
-                    if (apply(held.event) && held.event.writesStatus()) {
-                        reducerMark = advanceStatusMark(reducerMark, held.event.meta)
-                        if (reducerMark!!.hasOrder) beforeLastOrdered = reducerMark
-                    }
-                }
-                val truthMark = statusMarkForTruth(reducerMark, beforeLastOrdered, lastStatusMark)
-                statusOf(truth.activity)?.let { status ->
-                    apply(ServerEvent.SessionStatusChanged(sessionId, status, statusMetaOf(truthMark)))
-                    if (truthMark != null) reducerMark = truthMark
-                }
-                after.forEach { held ->
-                    if (apply(held.event) && held.event.writesStatus()) {
-                        reducerMark = advanceStatusMark(reducerMark, held.event.meta)
-                    }
-                }
+                before.forEach { replay(it.event) }
+                statusOf(truth.activity)?.let { applyFetchedStatus(it, statusWatermark) }
+                after.forEach { replay(it.event) }
             }
-            (reducerMark?.takeIf { it.hasOrder } ?: beforeLastOrdered)?.let(::recordLastStatusMark)
             buffered.clear()
             publish(SyncPhase.Live)
         }
 
-        private fun statusMarkOf(meta: EventMeta): StatusMark = StatusMark(
-            stamp = Stamp.of(meta, sessionId),
-            seq = meta.durable?.takeIf { it.aggregateId == sessionId.value }?.seq,
-            createdAt = meta.createdAt,
-        )
-
-        private fun advanceStatusMark(current: StatusMark?, meta: EventMeta): StatusMark {
-            val next = statusMarkOf(meta)
-            return if (current != null && next.stamp.isOlderThan(current.stamp)) current else next
+        private fun SessionReducer.replay(event: SessionEvent) {
+            if (apply(event)) observeStatus(event)
         }
 
-        private fun recordLastStatusMark(candidate: StatusMark) {
-            if (!candidate.hasOrder) return
-            val prior = lastStatusMark
-            if (prior == null || !candidate.stamp.isOlderThan(prior.stamp)) lastStatusMark = candidate
+        private fun observeStatus(event: SessionEvent) {
+            if (!event.writesStatus()) return
+            statusWatermark = Stamp.of(event.meta, sessionId).advanceWatermark(statusWatermark)
         }
 
-        private fun statusMarkForTruth(
-            reducerMark: StatusMark?,
-            beforeLastOrdered: StatusMark?,
-            priorMark: StatusMark?,
-        ): StatusMark? {
-            val fromBefore = reducerMark?.takeIf { it.hasOrder } ?: beforeLastOrdered
-            if (priorMark == null || !priorMark.hasOrder) return fromBefore
-            if (reducerMark != null && priorMark.stamp.isOlderThan(reducerMark.stamp)) return fromBefore
-            if (fromBefore == null) return priorMark
-            return if (fromBefore.stamp.isOlderThan(priorMark.stamp)) priorMark else fromBefore
-        }
-
-        private fun statusMetaOf(mark: StatusMark?): EventMeta {
-            if (mark == null || !mark.hasOrder) return EventMeta()
-            val durable = mark.seq?.let { EventDurable(sessionId.value, seq = it, version = 0) }
-            // A synthetic ID lets SeenEvents accept this status event even if the before-event had
-            // no ID and already registered `seq:<session>:<seq>`.
-            val id = if (durable != null) "phopencode:sync-status:${++syntheticStatusIds}" else null
-            return EventMeta(id = id, createdAt = mark.createdAt, durable = durable)
+        /** Even before the first reducer exists, the replacement fetch covers these writes. */
+        private fun discardBuffer() {
+            buffered.forEach { observeStatus(it.event) }
+            buffered.clear()
         }
 
         private fun abandonFetch() {
             fetch?.result?.cancel()
             fetch = null
-            buffered.clear()
+            discardBuffer()
         }
 
         /** Shows the current reducer's state, with [phase] or else the phase shown now. */
@@ -412,7 +363,7 @@ class SessionSync(
                 val activity = sessions.activeStatuses()[sessionId]
                 Fetched.Done(Truth(session, inbox, history, forms, permissions, activity))
             } catch (e: ApiException) {
-                Fetched.Failed(e.error)
+                Fetched.Failed(e)
             }
         }
     }
@@ -437,18 +388,29 @@ class SessionSync(
     /**
      * Every page, oldest first. A cursor the server hands out twice, or a history that exceeds
      * [maxPages] or [maxMessages], fails with [ApiError.MalformedResponse] so a misbehaving server
-     * cannot loop or fill memory.
+     * cannot loop or fill memory. On a byte limit, retry only this cursor with a smaller page.
+     * Count only pages received, not the bounded number of reductions.
      */
     private suspend fun allMessages(): List<Message> {
         val all = ArrayList<Message>()
         val cursors = HashSet<PageCursor>()
         var cursor: PageCursor? = null
         var pages = 0
+        var limit = pageSize
         while (true) {
-            if (++pages > maxPages) throw ApiException(ApiError.MalformedResponse)
-            val query = MessageQuery(limit = pageSize, order = SortOrder.Ascending, cursor = cursor)
-            val page = messages.list(sessionId, query)
-            if (page.items.size > maxMessages - all.size) throw ApiException(ApiError.MalformedResponse)
+            if (pages >= maxPages) throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            val query = MessageQuery(limit = limit, order = SortOrder.Ascending, cursor = cursor)
+            val page = try {
+                messages.list(sessionId, query)
+            } catch (e: ApiException) {
+                if (!e.responseTooLarge || limit == 1) throw e
+                limit /= 2
+                continue
+            }
+            pages++
+            if (page.items.size > maxMessages - all.size) {
+                throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            }
             all += page.items
             val next = page.nextCursor
             if (page.isEnd || next == null) return all
@@ -472,8 +434,8 @@ private fun SessionEvent.writesStatus(): Boolean = when (this) {
     is ServerEvent.ExecutionFailed,
     is ServerEvent.ExecutionInterrupted,
     is ServerEvent.RetryScheduled,
-    is ServerEvent.StepStarted,
     -> true
+    is ServerEvent.StepStarted -> messageId != null
     else -> false
 }
 
