@@ -6,6 +6,7 @@ import io.github.thewisekd.phopencode.core.ssh.api.HostKeyDecision
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.connect.SshjConnector
+import io.github.thewisekd.phopencode.core.ssh.quote.ShellQuote
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -218,17 +219,58 @@ class ServerStartIntegrationTest {
     }
 
     @Test
-    fun `a swept log still identifies a verified orphan and reports the port conflict`() {
-        val child = earlyExit("inuse-swept")
-        assertFalse(stateDir.resolve("server-${recordedPid()!!}.log").exists())
-        assertTrue(record.resolve("stopped.inuse-swept").exists())
+    fun `an unreaped launcher cannot report ready or prevent verified child cleanup`() {
+        givenFake("exit-ready")
+        home.resolve("orphan").writeText(ORPHAN)
+        // Adopt the detached launcher and wait only for the supervisor, leaving the launcher a zombie.
+        val subreaper = """
+            import ctypes, subprocess, sys
+            PR_SET_CHILD_SUBREAPER = 36
+            if ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+                sys.exit(1)
+            sys.exit(subprocess.call(sys.argv[1:]))
+        """.trimIndent()
+        val prefix = ShellQuote.join(listOf("python3", "-c", subreaper))
+        val output = runStartScript("$prefix ${StartScript.startCommand(ServerStartOptions(timeout = 3.seconds))}")
+        assertEquals("phopencode-start-pid=${recordedPid()!!}\nphopencode-start=exited\n", output)
+        assertTrue(record.resolve("stopped.exit-ready").exists())
+        assertFalse(Procs.alive(record.resolve("pid-child.exit-ready").readText().trim().toLong()))
+    }
+
+    @Test
+    fun `either output alone identifies a verified orphan after a log sweep`() {
+        for (mode in listOf("inuse-swept-stdout", "inuse-swept-stderr")) {
+            val child = earlyExit(mode)
+            assertFalse(stateDir.resolve("server-${recordedPid()!!}.log").exists())
+            assertTrue(record.resolve("stopped.$mode").exists(), mode)
+            assertFalse(Procs.alive(child), mode)
+        }
+    }
+
+    @Test
+    fun `replacing the launch log cannot hide the port conflict or strand a verified child`() {
+        val child = earlyExit("inuse-replaced")
+        assertEquals("replacement\n", stateDir.resolve("server-${recordedPid()!!}.log").readText())
+        assertTrue(record.resolve("stopped.inuse-replaced").exists())
         assertFalse(Procs.alive(child))
     }
 
     @Test
-    fun `an orphan with both outputs redirected is not signalled`() {
+    fun `without procfs the log path still reports a port conflict but cannot verify a group`() {
+        givenFake("inuse")
+        home.resolve("orphan").writeText(ORPHAN)
+        val command = StartScript.startCommand(ServerStartOptions(timeout = 3.seconds)).replace("/proc/", "/dev/null/")
+        val output = runStartScript(command)
+        assertEquals("phopencode-start-pid=${recordedPid()!!}\nphopencode-start=port-in-use\n", output)
+        assertTrue(Procs.alive(record.resolve("pid-child.inuse").readText().trim().toLong()))
+        assertFalse(record.resolve("stopped.inuse").exists())
+    }
+
+    @Test
+    fun `an orphan with both outputs redirected to another regular file is not signalled`() {
         val child = earlyExit("exit-redirected")
         try {
+            assertTrue(Files.isRegularFile(record.resolve("other.log")))
             assertTrue(Procs.alive(child))
             assertFalse(record.resolve("signalled").exists())
         } finally {
@@ -289,6 +331,11 @@ class ServerStartIntegrationTest {
     fun `the remote script replaces a 513 byte ready line before transmission`() {
         givenFake("decorated")
         val command = StartScript.startCommand(ServerStartOptions(timeout = 3.seconds))
+        val output = runStartScript(command)
+        assertEquals("phopencode-start-pid=${recordedPid()!!}\nphopencode-start-ready=overflow\n", output)
+    }
+
+    private fun runStartScript(command: String): String {
         val input = "$secret\n".encodeToByteArray()
         val result = try {
             runBlocking { session.exec.run(ExecRequest(command, input, 10.seconds), maxOutputBytes = 256) }
@@ -296,7 +343,7 @@ class ServerStartIntegrationTest {
             input.fill(0)
         }
         assertTrue(result.succeeded)
-        assertEquals("phopencode-start-pid=${recordedPid()!!}\nphopencode-start-ready=overflow\n", result.stdout.decodeToString())
+        return result.stdout.decodeToString()
     }
 
     @Test
@@ -507,7 +554,11 @@ class ServerStartIntegrationTest {
         val ORPHAN = $$$"""
             rec=$1 mode=$2
             case $mode in
-              exit-redirected) exec >/dev/null 2>&1; trap ': > "$rec/signalled"; exit 0' TERM ;;
+              inuse-swept-stdout) exec 2>/dev/null ;;
+              inuse-swept-stderr) exec >/dev/null ;;
+            esac
+            case $mode in
+              exit-redirected) exec >"$rec/other.log" 2>&1; trap ': > "$rec/signalled"; exit 0' TERM ;;
               exit-resistant) trap '' TERM ;;
               *) trap 'sleep 0.3; : > "$rec/stopped.$mode"; exit 0' TERM ;;
             esac
@@ -543,11 +594,13 @@ class ServerStartIntegrationTest {
               wide) echo "server listening on http://0.0.0.0:${'$'}port" ;;
               inuse) echo "error: Failed to start server. Is port ${'$'}port in use? EADDRINUSE" >&2; exit 1 ;;
               exit-ready) printf 'server listen\033[1ming on http://127.0.0.1:4096\n'; exit 3 ;;
-              inuse-swept)
+              inuse-swept-*|inuse-replaced)
                 echo "EADDRINUSE" >&2
                 log="${'$'}HOME/.local/state/phopencode/server-${'$'}${'$'}.log"
                 while [ ! -f "${'$'}log" ]; do sleep 0.01; done
-                rm -f "${'$'}log"; exit 3 ;;
+                rm -f "${'$'}log"
+                if [ "${'$'}mode" = inuse-replaced ]; then echo replacement > "${'$'}log"; fi
+                exit 3 ;;
               exit|exit-*) echo "fatal: no config" >&2; exit 3 ;;
               split) printf 'server listening on http://127.0.0.1:41'; sleep 1; printf '23\n' ;;
               partial) printf 'server listening on http://127.0.0.1:41' ;;

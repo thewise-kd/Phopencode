@@ -87,10 +87,21 @@ internal object StartScript {
      * another start can unlink or replace. Recheck before escalation. Without proof, send no signal.
      */
     private val ORPHAN_CLEANUP: String = $$$"""
+        launcher_alive() {
+          # Signal zero also succeeds for an exited launcher awaiting reaping.
+          kill -0 "$pid" 2>/dev/null || return 1
+          launcher_state=
+          while read -r key value rest; do
+            if [ "$key" = State: ]; then launcher_state=$value; break; fi
+          done 2>/dev/null < "/proc/$pid/status"
+          if [ -z "$launcher_state" ]; then launcher_state=$(ps -p "$pid" -o stat= 2>/dev/null); fi
+          case $launcher_state in Z*|X*|x*) return 1 ;; esac
+          kill -0 "$pid" 2>/dev/null
+        }
         launch_group_alive() {
           [ "$detach" = setsid ] && [ "$pid" -gt 1 ] || return 1
           [ -f "$log_fd" ] || return 1
-          kill -0 "$pid" 2>/dev/null && return 1
+          launcher_alive && return 1
           kill -0 -- "-$pid" 2>/dev/null || kill -0 "-$pid" 2>/dev/null || return 1
           members=$(ps -A -o pid= -o pgid= -o sid= 2>/dev/null | awk -v p="$pid" '$2 == p && $3 == p {print $1}')
           for member in $members; do
@@ -214,10 +225,10 @@ internal object StartScript {
                 if (NR >= last) exit
               }' 2>/dev/null < "$log")
           fi
-          if ! kill -0 "$pid" 2>/dev/null; then
+          if ! launcher_alive; then
             stop_launch_group
-            # Normal polling needs no procfs. Recover a swept log only where it can be reopened.
-            if [ ! -f "$log" ] && [ -r "$log_fd" ]; then log=$log_fd; fi
+            # The path may now name another file. Prefer the retained log if it can be reopened.
+            if ( : 2>/dev/null < "$log_fd" ); then log=$log_fd; fi
             if grep -Eiq 'eaddrinuse|address already in use|port.*in use' "$log" 2>/dev/null
             then echo phopencode-start=port-in-use; else echo phopencode-start=exited; fi
             exit 0
