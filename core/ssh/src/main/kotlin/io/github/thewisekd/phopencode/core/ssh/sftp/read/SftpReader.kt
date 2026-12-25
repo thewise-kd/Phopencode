@@ -8,6 +8,7 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.connect.RedactedFailure
 import io.github.thewisekd.phopencode.core.ssh.sftp.RealPaths
 import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot
+import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot.Companion.isInvalidEntryName
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
@@ -337,25 +338,6 @@ internal class SftpReader(
         fun tooLarge() = SshException.Sftp(SftpFailure.TooLarge)
 
         fun child(folder: String, name: String): String = if (folder == "/") "/$name" else "$folder/$name"
-
-        /** Rejects server-returned names that are empty or contain `/`, NUL or lone UTF-16 surrogates. */
-        fun isInvalidEntryName(name: String): Boolean {
-            if (name.isEmpty()) return true
-            var index = 0
-            while (index < name.length) {
-                val char = name[index]
-                when {
-                    char == '/' || char == '\u0000' -> return true
-                    char.isHighSurrogate() -> {
-                        if (index + 1 >= name.length || !name[index + 1].isLowSurrogate()) return true
-                        index++
-                    }
-                    char.isLowSurrogate() -> return true
-                }
-                index++
-            }
-            return false
-        }
 
         fun entry(path: String, attributes: FileAttributes): FileEntry = FileEntry(
             path = path,

@@ -47,13 +47,11 @@ internal class RealPaths(private val engine: SFTPEngine, val bounds: Bounds?) {
      *   for example when the caller is cancelled.
      */
     fun locate(path: String, followLast: Boolean, checkpoint: () -> Unit = {}): String {
-        val (start, rest) = start(path.split('/').filter { it.isNotEmpty() })
-        return walk(start, rest, followLast, Hops(checkpoint))
+        // Caller paths always name the configured root, even when it lies below the real one.
+        if (bounds != null && !bounds.logical.contains(path)) throw rejected()
+        val rest = bounds?.logical?.segments(path) ?: path.split('/').filter { it.isNotEmpty() }
+        return walk(bounds?.real?.path ?: "/", rest, followLast, Hops(checkpoint))
     }
-
-    /** The real location of the target of the symlink at [link], a real path; see [locate]. */
-    fun locateLink(link: String, followLast: Boolean, checkpoint: () -> Unit = {}): String =
-        follow(link, followLast, Hops(checkpoint))
 
     fun lstatOrNull(path: String): FileAttributes? = try {
         engine.lstat(path)
@@ -65,8 +63,14 @@ internal class RealPaths(private val engine: SFTPEngine, val bounds: Bounds?) {
         }
     }
 
-    private class Hops(val checkpoint: () -> Unit) {
-        var count = 0
+    /** One budget per walk, including links followed across successive mkdir steps. */
+    class Hops(val checkpoint: () -> Unit) {
+        private var count = 0
+
+        fun beforeReadLink() {
+            if (++count > MAX_SYMLINKS) throw SshException.Sftp(SftpFailure.Failed)
+            checkpoint()
+        }
     }
 
     private fun lstatOrNull(path: String, hops: Hops): FileAttributes? {
@@ -75,7 +79,7 @@ internal class RealPaths(private val engine: SFTPEngine, val bounds: Bounds?) {
     }
 
     /**
-     * Where an absolute walk starts: the root it names, and the segments after it. Only plain
+     * Where an absolute symlink target starts: the root it names, and the segments after it. Only plain
      * segments match the root; a `..` before the root's end does not.
      */
     private fun start(segments: List<String>): Pair<String, List<String>> {
@@ -89,16 +93,16 @@ internal class RealPaths(private val engine: SFTPEngine, val bounds: Bounds?) {
         throw rejected()
     }
 
-    private fun follow(link: String, followLast: Boolean, hops: Hops): String {
-        if (++hops.count > MAX_SYMLINKS) throw SshException.Sftp(SftpFailure.Failed)
-        hops.checkpoint()
+    /** Follows a known symlink in an already resolved directory, continuing the same walk. */
+    fun locateLink(link: String, hops: Hops): String {
+        hops.beforeReadLink()
         val target = engine.readLink(link)
         if (target.isEmpty() || '\u0000' in target) throw SshException.Sftp(SftpFailure.Failed)
         // A trailing `/` makes the last name a folder to enter, as the kernel reads it.
         val names = target.split('/').filter { it.isNotEmpty() }
         val segments = if (target.endsWith('/')) names + "." else names
         val (start, rest) = if (target.startsWith('/')) start(segments) else parentOf(link) to segments
-        return walk(start, rest, followLast, hops)
+        return walk(start, rest, followLast = true, hops)
     }
 
     /** [start] is real and inside the bounds; [segments] may hold `.` and `..`. */
@@ -117,7 +121,7 @@ internal class RealPaths(private val engine: SFTPEngine, val bounds: Bounds?) {
                     } else {
                         val attributes = lstatOrNull(next, hops) ?: return missing(next, rest)
                         if (attributes.type == FileMode.Type.SYMLINK) {
-                            val target = follow(next, followLast = true, hops)
+                            val target = locateLink(next, hops)
                             if (!last) {
                                 val resolved = lstatOrNull(target, hops) ?: return missing(target, rest)
                                 requireFolder(resolved)

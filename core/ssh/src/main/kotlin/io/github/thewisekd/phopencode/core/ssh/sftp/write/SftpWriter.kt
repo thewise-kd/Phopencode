@@ -8,6 +8,7 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.sftp.RealPaths
 import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot
 import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot.Companion.child
+import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot.Companion.isInvalidEntryName
 import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot.Companion.nameOf
 import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot.Companion.parentOf
 import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot.Companion.rejected
@@ -191,14 +192,14 @@ internal class SftpWriter private constructor(
                 return@io
             }
             var current = realRoot.path
-            var logicalPrefix = paths.path
+            val hops = RealPaths.Hops { ensureActive() }
             for (name in paths.segments(logical)) {
                 ensureActive()
-                logicalPrefix = child(logicalPrefix, name)
                 val next = child(current, name)
                 val attributes = lstatOrNull(next)
                 current = when (attributes?.type) {
                     null -> {
+                        ensureActive()
                         try {
                             engine.makeDir(next)
                         } catch (e: SFTPException) {
@@ -208,13 +209,7 @@ internal class SftpWriter private constructor(
                         next
                     }
                     FileMode.Type.DIRECTORY -> next
-                    FileMode.Type.SYMLINK -> {
-                        val target = real.locate(logicalPrefix, followLast = true) { ensureActive() }
-                        if (lstatOrNull(target)?.type != FileMode.Type.DIRECTORY) {
-                            throw SshException.Sftp(SftpFailure.AlreadyExists)
-                        }
-                        target
-                    }
+                    FileMode.Type.SYMLINK -> mkdirLinkTarget(next, hops)
                     else -> throw SshException.Sftp(SftpFailure.AlreadyExists)
                 }
             }
@@ -229,6 +224,19 @@ internal class SftpWriter private constructor(
     override fun toString(): String = "SftpWriter(closed=${closed.get()})"
 
     // Paths
+
+    /** An existing link occupies the name unless it resolves to a directory. */
+    private fun mkdirLinkTarget(link: String, hops: RealPaths.Hops): String {
+        val target = try {
+            real.locateLink(link, hops)
+        } catch (e: SshException.Sftp) {
+            if (e.failure != SftpFailure.NotFound) throw e
+            throw SshException.Sftp(SftpFailure.AlreadyExists)
+        }
+        hops.checkpoint()
+        if (lstatOrNull(target)?.type != FileMode.Type.DIRECTORY) throw SshException.Sftp(SftpFailure.AlreadyExists)
+        return target
+    }
 
     /** The logical path of something a change may touch: inside the root, never the root itself. */
     private fun changeable(path: String): String {
@@ -251,6 +259,8 @@ internal class SftpWriter private constructor(
         val context = currentCoroutineContext()
         val resolved = real.locate(logical, followLast = true) { context.ensureActive() }
         val attributes = lstatOrNull(resolved)
+        // A link appeared after resolution. Never inherit its mode or rename over it.
+        if (attributes?.type == FileMode.Type.SYMLINK) throw SshException.Sftp(SftpFailure.Failed)
         if (resolved == realRoot.path && attributes?.type != FileMode.Type.DIRECTORY) throw rejected()
         return Target(resolved, attributes)
     }
@@ -379,24 +389,6 @@ internal class SftpWriter private constructor(
         context.ensureActive()
         if (invalidName || names.any(::isInvalidEntryName)) throw SshException.Sftp(SftpFailure.Failed)
         return names
-    }
-
-    private fun isInvalidEntryName(name: String): Boolean {
-        if (name.isEmpty()) return true
-        var index = 0
-        while (index < name.length) {
-            val char = name[index]
-            when {
-                char == '/' || char == '\u0000' -> return true
-                char.isHighSurrogate() -> {
-                    if (index + 1 >= name.length || !name[index + 1].isLowSurrogate()) return true
-                    index++
-                }
-                char.isLowSurrogate() -> return true
-            }
-            index++
-        }
-        return false
     }
 
     // Errors

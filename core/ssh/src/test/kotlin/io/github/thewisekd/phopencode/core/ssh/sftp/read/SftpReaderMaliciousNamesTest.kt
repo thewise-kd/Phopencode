@@ -10,7 +10,7 @@ import io.github.thewisekd.phopencode.core.ssh.connect.SshjSession
 import io.github.thewisekd.phopencode.core.ssh.connect.TestKeys
 import io.github.thewisekd.phopencode.core.ssh.connect.TestSecrets
 import io.github.thewisekd.phopencode.core.ssh.connect.password
-import java.nio.charset.Charset
+import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.ExperimentalPathApi
@@ -21,6 +21,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -29,7 +30,6 @@ import org.apache.sshd.common.keyprovider.KeyPairProvider
 import org.apache.sshd.common.util.buffer.Buffer
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
-import org.apache.sshd.sftp.SftpModuleProperties
 import org.apache.sshd.sftp.server.SftpFileSystemAccessor
 import org.apache.sshd.sftp.server.SftpSubsystemFactory
 import org.apache.sshd.sftp.server.SftpSubsystemProxy
@@ -54,7 +54,6 @@ class SftpReaderMaliciousNamesTest {
     private fun serverReplacing(
         trigger: String,
         wireBytes: ByteArray,
-        charset: Charset = Charsets.UTF_8,
     ): SshServer {
         val accessor = object : SftpFileSystemAccessor {
             override fun putRemoteFileName(
@@ -67,7 +66,7 @@ class SftpReaderMaliciousNamesTest {
                 if (shortName && name == trigger) {
                     buf.putBytes(wireBytes)
                 } else {
-                    buf.putString(name, charset)
+                    buf.putString(name, Charsets.UTF_8)
                 }
             }
         }
@@ -85,17 +84,13 @@ class SftpReaderMaliciousNamesTest {
             keyboardInteractiveAuthenticator = null
             fileSystemFactory = NativeFileSystemFactory()
             subsystemFactories = listOf(factory)
-            if (charset != Charsets.UTF_8) {
-                SftpModuleProperties.NAME_DECODING_CHARSET.set(this, charset)
-            }
             start()
         }.also { closeables += AutoCloseable { it.stop(true) } }
     }
 
-    private suspend fun openReader(server: SshServer, charset: Charset = Charsets.UTF_8): SftpReader {
+    private suspend fun openReader(server: SshServer): SftpReader {
         val target = SshTarget("127.0.0.1", server.port, TestSecrets.USER)
         val session = SshjConnector().connect(target, password(), ACCEPT).closeLater() as SshjSession
-        if (charset != Charsets.UTF_8) session.client.remoteCharset = charset
         return openSftpReader(session, root.toString()).closeLater()
     }
 
@@ -121,20 +116,12 @@ class SftpReaderMaliciousNamesTest {
     }
 
     @Test
-    fun `list rejects server-returned names containing lone UTF-16 surrogates`() = test {
-        root.resolve("trigger.txt").writeText("x")
-        // UTF-16BE wire bytes decode directly into Kotlin Strings with lone surrogates in sshj.
-        val loneHigh = byteArrayOf(0x00, 'a'.code.toByte(), 0xD8.toByte(), 0x00, 0x00, 'b'.code.toByte())
-        val loneLow = byteArrayOf(0x00, 'a'.code.toByte(), 0xDC.toByte(), 0x00, 0x00, 'b'.code.toByte())
-        val trailingHigh = byteArrayOf(0x00, 'a'.code.toByte(), 0xD8.toByte(), 0x3D)
-        for ((label, wire) in listOf("lone-high" to loneHigh, "lone-low" to loneLow, "trailing-high" to trailingHigh)) {
-            val s = serverReplacing("trigger.txt", wire, charset = Charsets.UTF_16BE)
-            val reader = openReader(s, charset = Charsets.UTF_16BE)
-            val failure = assertFailsWith<SshException.Sftp>("Expected $label to be rejected") {
-                reader.list("")
-            }
-            assertEquals(SftpFailure.Failed, failure.failure, label)
-        }
+    fun `entry name validator rejects lone UTF-16 surrogates but accepts pairs`() {
+        // Wire decoding can reject or replace unpaired code units before validation.
+        assertTrue(SftpRoot.isInvalidEntryName("a\uD800b"))
+        assertTrue(SftpRoot.isInvalidEntryName("a\uDC00b"))
+        assertTrue(SftpRoot.isInvalidEntryName("a\uD83D"))
+        assertFalse(SftpRoot.isInvalidEntryName("a\uD83D\uDE00b"))
     }
 
     @Test

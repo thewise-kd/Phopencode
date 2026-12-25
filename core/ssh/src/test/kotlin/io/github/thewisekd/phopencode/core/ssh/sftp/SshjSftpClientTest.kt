@@ -32,6 +32,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.apache.sshd.sftp.common.SftpConstants
 import org.junit.jupiter.api.Timeout
 
 /** The composite [SftpClient] the default connector opens: reads and writes over one channel. */
@@ -227,6 +228,7 @@ class SshjSftpClientTest {
         alias.createSymbolicLinkPointingTo(work)
 
         val client = session().openSftp("/alias").closeLater()
+        assertEquals(1, server.requests(SftpConstants.SSH_FXP_READLINK))
         // Repoint the root symlink on the server BEFORE the first read happens.
         java.nio.file.Files.delete(alias)
         alias.createSymbolicLinkPointingTo(other)
@@ -239,6 +241,29 @@ class SshjSftpClientTest {
         assertEquals("pinned", work.resolve("written.txt").readText())
         assertEquals("pinned", client.read("written.txt", 1024).decodeToString())
         assertFalse(other.resolve("written.txt").exists())
+    }
+
+    @Test
+    fun `a root alias inside its real directory stays pinned when retargeted`() = test {
+        val sub = work.resolve("sub").createDirectory()
+        work.resolve("file").writeText("original")
+        sub.resolve("file").writeText("other")
+        work.resolve("here").createSymbolicLinkPointingTo(Path.of("."))
+        sub.resolve("here").createSymbolicLinkPointingTo(Path.of("."))
+        val alias = work.resolve("alias").createSymbolicLinkPointingTo(Path.of("."))
+        val client = session().openSftp("/work/alias").closeLater()
+        java.nio.file.Files.delete(alias)
+        alias.createSymbolicLinkPointingTo(Path.of("sub"))
+
+        assertEquals("original", client.read("file", 1024).decodeToString())
+        client.writeAtomic("/work/alias/written", bytes("pinned"))
+        client.mkdir("here/new", parents = true)
+        assertEquals("pinned", work.resolve("written").readText())
+        assertTrue(work.resolve("new").exists())
+        assertFalse(sub.resolve("new").exists())
+        // An absolute target in the real tree still traverses the actual alias entry.
+        work.resolve("via-alias").createSymbolicLinkPointingTo(alias.resolve("file"))
+        assertEquals("other", client.read("via-alias", 1024).decodeToString())
     }
 
     @Test

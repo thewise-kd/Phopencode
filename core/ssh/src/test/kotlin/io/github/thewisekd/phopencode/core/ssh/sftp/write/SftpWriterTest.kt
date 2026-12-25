@@ -456,7 +456,8 @@ class SftpWriterTest {
         work.resolve("c").createSymbolicLinkPointingTo(Path.of("regular/../sub"))
         assertFailure(SftpFailure.NotFound) { writer.write("b", "new", SftpWriteOptions(overwrite = true)) }
         assertFailure(SftpFailure.NotFound) { writer.mkdir("c/new") }
-        assertFailure(SftpFailure.NotFound) { writer.mkdir("c/new", parents = true) }
+        // With parents, the unresolvable link itself occupies a required directory name.
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("c/new", parents = true) }
         assertFailure(SftpFailure.NotFound) { writer.rename("c/x", "moved") }
         assertFailure(SftpFailure.NotFound) { writer.delete("c/x") }
         assertFailure(SftpFailure.NotFound) { writer.write("c/x", "new", SftpWriteOptions(overwrite = true)) }
@@ -487,6 +488,25 @@ class SftpWriterTest {
     }
 
     @Test
+    fun `writeAtomic refuses a symlink introduced at the target recheck`() = test {
+        val writer = writer()
+        val file = work.resolve("file")
+        file.writeText("old")
+        work.resolve("destination").writeText("keep")
+        val before = server.requests(SftpConstants.SSH_FXP_LSTAT)
+        server.onRequest = { type ->
+            if (type == SftpConstants.SSH_FXP_LSTAT && server.requests(type) == before + 2) {
+                Files.delete(file)
+                file.createSymbolicLinkPointingTo(Path.of("destination"))
+            }
+        }
+        assertFailure(SftpFailure.Failed) { writer.write("file", "new", SftpWriteOptions(overwrite = true)) }
+        assertTrue(file.isSymbolicLink())
+        assertEquals("keep", file.readText())
+        assertNoLeftovers()
+    }
+
+    @Test
     fun `writeAtomic bounds total symlink hops across parent and target segments to 40`() = test {
         val writer = writer()
         val dir = work.resolve("dir").createDirectory()
@@ -503,13 +523,14 @@ class SftpWriterTest {
         writer.write("d20_1/f20_1", "forty", SftpWriteOptions(overwrite = true))
         assertEquals("forty", dir.resolve("real.txt").readText())
 
-        // 25 parent hops + 20 target hops = 45 total -> must fail (exceeds 40 total hops)
-        chain(work, "d25_", 25, "dir")
+        // One more parent hop makes 41.
+        work.resolve("extra").createSymbolicLinkPointingTo(Path.of("d20_1"))
         assertFailure(SftpFailure.Failed) {
-            writer.write("d25_1/f20_1", "too-many", SftpWriteOptions(overwrite = true))
+            writer.write("extra/f20_1", "too-many", SftpWriteOptions(overwrite = true))
         }
-        // Nested link target pointing through a 25-hop directory chain + 20-hop file chain (total 46 > 40)
-        work.resolve("nested").createSymbolicLinkPointingTo(Path.of("d25_1/f20_1"))
+        assertEquals("forty", dir.resolve("real.txt").readText())
+        // The same limit applies when the whole 40-hop path is the target of another link.
+        work.resolve("nested").createSymbolicLinkPointingTo(Path.of("d20_1/f20_1"))
         assertFailure(SftpFailure.Failed) {
             writer.write("nested", "still-too-many", SftpWriteOptions(overwrite = true))
         }
@@ -533,19 +554,32 @@ class SftpWriterTest {
         writer.mkdir("p20_1/q20_1/ok", parents = true)
         assertTrue(d2.resolve("ok").isDirectory())
 
-        chain(work, "p25_", 25, "d1")
-        assertFailure(SftpFailure.Failed) { writer.mkdir("p25_1/q20_1/nope", parents = true) }
+        work.resolve("extra").createSymbolicLinkPointingTo(Path.of("p20_1"))
+        assertFailure(SftpFailure.Failed) { writer.mkdir("extra/q20_1/nope", parents = true) }
         assertFalse(d2.resolve("nope").exists())
+    }
+
+    @Test
+    fun `mkdir parents reads each symlink occurrence just once`() = test {
+        val writer = writer()
+        work.resolve("a").createSymbolicLinkPointingTo(Path.of("."))
+        writer.mkdir("a/".repeat(40) + "new", parents = true)
+        assertEquals(40, server.requests(SftpConstants.SSH_FXP_READLINK))
+        assertTrue(work.resolve("new").isDirectory())
     }
 
     @Test
     fun `mkdir parents rejects a dangling symlink inside the root with AlreadyExists`() = test {
         val writer = writer()
         work.resolve("dangling").createSymbolicLinkPointingTo(Path.of("missing-target"))
+        work.resolve("indirect").createSymbolicLinkPointingTo(Path.of("missing-target/../dir"))
         work.resolve("outside-dangling").createSymbolicLinkPointingTo(Path.of("../outside/missing-target"))
 
         assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("dangling", parents = true) }
         assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("dangling/sub", parents = true) }
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("indirect", parents = true) }
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("indirect/sub", parents = true) }
+        assertFalse(work.resolve("dir").exists())
         assertFailure(SftpFailure.PathRejected) { writer.mkdir("outside-dangling", parents = true) }
         assertFailure(SftpFailure.PathRejected) { writer.mkdir("outside-dangling/sub", parents = true) }
         assertFalse(work.resolve("missing-target").exists())
