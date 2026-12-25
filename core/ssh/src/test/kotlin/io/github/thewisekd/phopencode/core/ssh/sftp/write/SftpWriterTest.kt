@@ -527,26 +527,88 @@ class SftpWriterTest {
         assertNoLeftovers()
     }
 
+    private inner class UploadTree {
+        private val ancestor = work.resolve("a")
+        private val folder = ancestor.resolve("dir").createDirectories()
+        private val outside = server.home.resolve("outside/dir").createDirectory()
+
+        init {
+            folder.resolve("file").writeText("old")
+            outside.resolve("file").writeText("keep")
+        }
+
+        fun swapAncestor() {
+            // Both names still refer to regular files through the new ancestor.
+            val temp = folder.listDirectoryEntries(".phopencode-*.tmp").single()
+            outside.resolve(temp.name).writeText("unrelated")
+            Files.move(ancestor, work.resolve("original"))
+            ancestor.createSymbolicLinkPointingTo(Path.of("../outside"))
+        }
+
+        fun assertIntact() {
+            assertTrue(ancestor.isSymbolicLink())
+            val original = work.resolve("original/dir")
+            assertEquals("old", original.resolve("file").readText())
+            val temp = original.listDirectoryEntries(".phopencode-*.tmp").single()
+            assertEquals(setOf("file", temp.name), outside.listDirectoryEntries().map { it.name }.toSet())
+            assertEquals("keep", outside.resolve("file").readText())
+            assertEquals("unrelated", outside.resolve(temp.name).readText())
+            assertFalse("posix-rename@openssh.com" in server.extensions)
+        }
+    }
+
     @Test
     fun `writeAtomic rejects a changed ancestor before committing or cleaning up through it`() = test {
         val writer = writer()
-        val ancestor = work.resolve("a")
-        val folder = ancestor.resolve("dir").createDirectories()
-        folder.resolve("file").writeText("old")
-        val outside = server.home.resolve("outside/dir").createDirectory()
-        outside.resolve("file").writeText("keep")
+        val tree = UploadTree()
 
         assertFailure(SftpFailure.PathRejected) {
             writer.writeAtomic("a/dir/file", "new".byteInputStream(), SftpWriteOptions(overwrite = true)) {
-                val temp = folder.listDirectoryEntries(".phopencode-*.tmp").single()
-                outside.resolve(temp.name).writeText("unrelated")
-                Files.move(ancestor, work.resolve("original"))
-                ancestor.createSymbolicLinkPointingTo(Path.of("../outside"))
+                tree.swapAncestor()
             }
         }
-        assertEquals("old", work.resolve("original/dir/file").readText())
-        assertEquals("keep", outside.resolve("file").readText())
-        assertEquals("unrelated", outside.listDirectoryEntries(".phopencode-*.tmp").single().readText())
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_RENAME))
+        tree.assertIntact()
+    }
+
+    @Test
+    fun `writeAtomic rejects a changed ancestor before probing the default mode of a new file`() = test {
+        val writer = writer()
+        val tree = UploadTree()
+
+        assertFailure(SftpFailure.PathRejected) {
+            writer.writeAtomic("a/dir/new", "new".byteInputStream()) { tree.swapAncestor() }
+        }
+        assertEquals(1, server.requests(SftpConstants.SSH_FXP_OPEN), "Only the upload temp may be opened")
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_RENAME))
+        tree.assertIntact()
+    }
+
+    @Test
+    fun `writeAtomic rejects an ancestor swapped during close before posix-rename`() = test {
+        val writer = writer()
+        val tree = UploadTree()
+        server.onRequest = { type ->
+            if (type == SftpConstants.SSH_FXP_CLOSE && server.requests(type) == 1) tree.swapAncestor()
+        }
+
+        assertFailure(SftpFailure.PathRejected) { writer.write("a/dir/file", "new", SftpWriteOptions(overwrite = true)) }
+        assertTrue("fsync@openssh.com" in server.extensions)
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_RENAME))
+        tree.assertIntact()
+    }
+
+    @Test
+    fun `writeAtomic fallback rejects an ancestor swapped during plain rename before moving a file aside`() = test {
+        val writer = writer(openSshExtensions = "statvfs@openssh.com=2")
+        val tree = UploadTree()
+        server.onRequest = { type ->
+            if (type == SftpConstants.SSH_FXP_RENAME && server.requests(type) == 1) tree.swapAncestor()
+        }
+
+        assertFailure(SftpFailure.PathRejected) { writer.write("a/dir/file", "new", SftpWriteOptions(overwrite = true)) }
+        assertEquals(1, server.requests(SftpConstants.SSH_FXP_RENAME), "No backup rename may follow the failed rename")
+        tree.assertIntact()
     }
 
     @Test
