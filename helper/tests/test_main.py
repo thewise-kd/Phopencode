@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import queue
+import selectors
 import shutil
 import signal
 import socket
@@ -739,7 +740,17 @@ class SignalTest(unittest.TestCase):
     def test_sigterm_while_there_is_no_server(self):
         write_config(self.config_path, "http://127.0.0.1:%d" % free_port())
         proc = self.spawn()
-        time.sleep(1.0)
+        deadline = time.monotonic() + WAIT
+        stderr = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stderr, selectors.EVENT_READ)
+            while b"notifyd started" not in stderr:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    self.fail("timed out waiting for notifyd to start")
+                chunk = os.read(proc.stderr.fileno(), 4096)
+                self.assertTrue(chunk, "notifyd closed stderr before startup")
+                stderr.extend(chunk)
         self.assertIsNone(proc.poll())
         proc.send_signal(signal.SIGTERM)
         proc.communicate(timeout=WAIT)
