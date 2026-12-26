@@ -1,5 +1,12 @@
 package io.github.thewisekd.phopencode.core.ssh.connect
 
+import com.hierynomus.sshj.key.KeyAlgorithms
+import com.hierynomus.sshj.transport.cipher.BlockCiphers
+import com.hierynomus.sshj.transport.cipher.ChachaPolyCiphers
+import com.hierynomus.sshj.transport.cipher.GcmCiphers
+import com.hierynomus.sshj.transport.kex.DHGroups
+import com.hierynomus.sshj.transport.kex.ExtInfoClientFactory
+import com.hierynomus.sshj.transport.mac.Macs
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyDecision
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
@@ -32,9 +39,18 @@ import kotlinx.coroutines.withTimeoutOrNull
 import net.schmizz.sshj.Config
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.DisconnectReason
+import net.schmizz.sshj.common.Factory
+import net.schmizz.sshj.common.Message
+import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.ConnectionException
+import net.schmizz.sshj.transport.DisconnectListener
 import net.schmizz.sshj.transport.TransportException
+import net.schmizz.sshj.transport.cipher.Cipher
+import net.schmizz.sshj.transport.kex.Curve25519SHA256
+import net.schmizz.sshj.transport.kex.DHGexSHA256
+import net.schmizz.sshj.transport.kex.ECDHNistP
 import net.schmizz.sshj.userauth.UserAuthException
 
 /**
@@ -96,9 +112,12 @@ class SshjConnector internal constructor(
         private val sockets = TrackingSocketFactory(beforeSocketWrite)
         private val gate = HostKeyGate()
         private val budget = Budget(options.connectTimeout)
+        private val loginDisconnect = AtomicReference<DisconnectReason?>()
         private val client = SSHClient(CONFIG).apply {
             socketFactory = sockets
             addHostKeyVerifier(gate)
+            // Installed before the reader starts; SshjSession takes over after login.
+            transport.disconnectListener = DisconnectListener { reason, _ -> loginDisconnect.set(reason) }
             // Zero waits forever; Budget decides when to give up.
             transport.timeoutMs = 0
             connection.timeoutMs = 0
@@ -127,7 +146,7 @@ class SshjConnector internal constructor(
                 ?.onFailure { throw networkFailure(it) }
                 ?: throw SshException.Timeout()
 
-            val login = blocking { client.auth(target.username, secret.method) }
+            val login = blocking { authenticate() }
             budget.timed { login.await() }
                 ?.onFailure { throw loginFailure(it) }
                 ?: throw SshException.Timeout()
@@ -138,6 +157,26 @@ class SshjConnector internal constructor(
             client.connection.timeoutMs = wait
             return SshjSession(client, sockets, options, features).also(created::set)
         }
+
+        private fun authenticate() {
+            try {
+                client.auth(target.username, secret.method)
+            } catch (first: UserAuthException) {
+                val fallback = secret.fallback
+                if (fallback == null || !canFallBackToKeyboardInteractive(first)) throw first
+                // The first refusal says nothing about the fallback. Let loginFailure classify
+                // the new failure, including a disconnect before the first challenge.
+                client.auth(target.username, fallback)
+            }
+        }
+
+        private fun canFallBackToKeyboardInteractive(failure: UserAuthException): Boolean =
+            loginRefused(failure) &&
+                !failure.hasInChain<TransportException>() &&
+                client.isConnected &&
+                loginDisconnect.get() == null &&
+                !client.userAuth.hadPartialSuccess() &&
+                KEYBOARD_INTERACTIVE in client.userAuth.allowedMethods
 
         /**
          * Runs the lookup outside this attempt's scope, so that giving up does not wait for it: a
@@ -196,7 +235,7 @@ class SshjConnector internal constructor(
 
         /** See [loginRefused]. A login the network cut is a connection failure, which a reconnect may try again. */
         private fun loginFailure(failure: Throwable): SshException =
-            if (loginRefused(failure)) {
+            if (loginRefused(failure, loginDisconnect.get())) {
                 SshException.AuthenticationFailed(RedactedFailure.of(failure))
             } else {
                 networkFailure(failure)
@@ -220,36 +259,124 @@ class SshjConnector internal constructor(
         }
     }
 
-    private companion object {
+    internal companion object {
+        private const val KEYBOARD_INTERACTIVE = "keyboard-interactive"
+
         /** Building a config looks up every algorithm, so it is done once. sshj only reads it. */
-        val CONFIG: Config by lazy { DefaultConfig() }
+        internal val CONFIG: Config by lazy { HardenedConfig() }
 
         /** Host lookups, which no connect waits for once its time is up. */
-        val LOOKUPS = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineName("ssh-host-lookup"))
+        private val LOOKUPS = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineName("ssh-host-lookup"))
 
-        inline fun <reified T : Throwable> Throwable?.hasInChain(): Boolean =
+        private inline fun <reified T : Throwable> Throwable?.hasInChain(): Boolean =
             generateSequence(this) { it.cause }.take(16).any { it is T }
     }
 }
 
 /**
- * Whether [failure], from sshj's `auth`, is the server refusing the login. The decision rests on
- * the exception alone, never on whether the transport still runs.
+ * Hardened sshj algorithm configuration:
+ * - Ciphers: AEAD first (`chacha20-poly1305@openssh.com`, `aes*-gcm@openssh.com`), then AES-CTR;
+ *   excludes RC4 (`arcfour*`), 64-bit block ciphers (`3des-*`, `blowfish-*`, `cast128-*`, `idea-*`)
+ *   and all CBC ciphers.
+ * - MACs: SHA-2 EtM first (`hmac-sha2-*-etm@openssh.com`), then SHA-2; excludes MD5, SHA-1, 96-bit
+ *   and RIPEMD-160 MACs.
+ * - KEX: Curve25519, NIST ECDH, >=2048-bit SHA-2 DH groups, DH-GEX-SHA256, plus `ext-info-c`
+ *   (RFC 8308 `server-sig-algs`); excludes 1024-bit and SHA-1 KEX.
+ * - Host keys: Ed25519, ECDSA SHA-2, RSA SHA-2; excludes `ssh-dss`, SHA-1 `ssh-rsa` and unvalidated
+ *   `*-cert-v01@openssh.com` certificates.
+ */
+private class HardenedConfig : DefaultConfig() {
+    override fun initKeyExchangeFactories() {
+        setKeyExchangeFactories(
+            Curve25519SHA256.Factory(),
+            Curve25519SHA256.FactoryLibSsh(),
+            ECDHNistP.Factory521(),
+            ECDHNistP.Factory384(),
+            ECDHNistP.Factory256(),
+            DHGroups.Group16SHA512(),
+            DHGroups.Group18SHA512(),
+            DHGroups.Group14SHA256(),
+            DHGroups.Group15SHA512(),
+            DHGroups.Group17SHA512(),
+            object : DHGexSHA256.Factory() {
+                override fun create() = SizedDHGexSHA256()
+            },
+            ExtInfoClientFactory(),
+        )
+    }
+
+    override fun initKeyAlgorithms() {
+        keyAlgorithms = listOf(
+            KeyAlgorithms.EdDSA25519(),
+            KeyAlgorithms.ECDSASHANistp521(),
+            KeyAlgorithms.ECDSASHANistp384(),
+            KeyAlgorithms.ECDSASHANistp256(),
+            KeyAlgorithms.RSASHA512(),
+            KeyAlgorithms.RSASHA256(),
+        )
+    }
+
+    override fun getDefaultCipherFactories(): MutableList<Factory.Named<Cipher>> = mutableListOf(
+        ChachaPolyCiphers.CHACHA_POLY_OPENSSH(),
+        GcmCiphers.AES256GCM(),
+        GcmCiphers.AES128GCM(),
+        BlockCiphers.AES256CTR(),
+        BlockCiphers.AES192CTR(),
+        BlockCiphers.AES128CTR(),
+    )
+
+    override fun initMACFactories() {
+        setMACFactories(
+            Macs.HMACSHA2256Etm(),
+            Macs.HMACSHA2512Etm(),
+            Macs.HMACSHA2256(),
+            Macs.HMACSHA2512(),
+        )
+    }
+}
+
+/** Enforce the group size on the server's selection, not just the client's GEX request. */
+private class SizedDHGexSHA256 : DHGexSHA256() {
+    override fun next(msg: Message, buf: SSHPacket): Boolean {
+        if (msg == Message.KEXDH_31) {
+            // RFC 4419 SSH_MSG_KEX_DH_GEX_GROUP starts with the modulus. Leave the whole
+            // packet, including that field, for sshj to process once the size check passes.
+            val start = buf.rpos()
+            val modulus = try {
+                buf.readMPInt()
+            } catch (failure: Buffer.BufferException) {
+                throw TransportException(DisconnectReason.KEY_EXCHANGE_FAILED, failure)
+            } finally {
+                buf.rpos(start)
+            }
+            if (modulus.signum() <= 0 || modulus.bitLength() < 2048) {
+                throw TransportException(DisconnectReason.KEY_EXCHANGE_FAILED, "Unsupported DH group size")
+            }
+        }
+        return super.next(msg, buf)
+    }
+}
+
+/**
+ * Whether [failure], from sshj's `auth`, is the server refusing the login. A disconnect counts
+ * only with an explicit refusal reason, never just because the transport stopped.
  *
  * sshj reports a connection that ends during the login as a [UserAuthException] too, with the
  * transport's death in its cause chain (a [TransportException], or the socket's failure): that is
  * no refusal. A plain refusal is a [UserAuthException] with no such cause. But a server that refuses
  * and then disconnects at once (a limit of tries) may have its disconnect overwrite the refusal
  * sshj had already received, since sshj's promise lets a later error replace a delivered result;
- * the failure then carries the server's disconnect, whose reason still says the login was refused
- * ([REFUSAL_REASONS]), and that counts as a refusal.
+ * the failure can then carry the server's disconnect. If a retry instead fails writing to the
+ * closed socket, only the reader's [disconnectReason] may still identify that refusal.
  */
-internal fun loginRefused(failure: Throwable): Boolean {
-    if (failure !is UserAuthException) return false
+internal fun loginRefused(failure: Throwable, disconnectReason: DisconnectReason? = null): Boolean {
+    if (disconnectReason in REFUSAL_REASONS) return true
     val chain = generateSequence<Throwable>(failure) { it.cause }.take(16).toList()
     if (chain.any { it is TransportException && it.disconnectReason in REFUSAL_REASONS }) return true
+    if (failure !is UserAuthException) return false
     return chain.none {
-        it is TransportException || it is ConnectionException || it is SocketException || it is EOFException
+        it is TransportException || it is ConnectionException || it is SocketException ||
+            it is SocketTimeoutException || it is EOFException
     }
 }
 

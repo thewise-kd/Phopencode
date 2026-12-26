@@ -1,8 +1,11 @@
 package io.github.thewisekd.phopencode.feature.preview.ui.page
 
 import android.content.Context
+import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadRequest
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationDecision
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageState
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageStatus
 import org.junit.Test
@@ -66,7 +69,13 @@ class WebRtcBlockTest {
     }
 
     private fun holder(scripts: FakeDocumentStartScripts) = PreviewWebHolder { viewContext, host ->
-        PreviewWebViews.create(viewContext, host, scripts = scripts, newView = { RecordingView(it, ++made) })
+        PreviewWebViews.create(
+            viewContext,
+            host,
+            scripts = scripts,
+            serviceWorkers = FakeServiceWorkerControl(),
+            newView = { RecordingView(it, ++made) },
+        )
     }
 
     private fun page(id: Long) = PageState(
@@ -115,7 +124,7 @@ class WebRtcBlockTest {
             events,
         )
         val added = scripts.added.single()
-        assertSame(holder.webView, added.view)
+        assertSame<WebView?>(holder.webView, added.view)
         assertEquals(WebRtcBlock.SCRIPT, added.script)
         assertEquals(WebRtcBlock.ORIGIN_RULES, added.originRules)
         assertFalse(holder.webViewTooOld)
@@ -152,12 +161,27 @@ class WebRtcBlockTest {
     @Test
     fun `a WebView that refuses the script is destroyed and loads nothing`() {
         val scripts = FakeDocumentStartScripts(events, failure = UnsupportedOperationException("no document start"))
-        val holder = holder(scripts)
+        val sent = mutableListOf<PageIntent>()
+        val holder = holder(scripts).apply { bind(null, { sent += it }, { NavigationDecision.Refuse }) }
 
         holder.sync(context, page(1))
 
         assertEquals(listOf("new:1", "destroy:1"), events)
         assertNull(holder.webView)
+        assertTrue(holder.webViewTooOld)
+        assertEquals(listOf<PageIntent>(PageIntent.WebViewTooOld), sent)
+    }
+
+    @Test
+    fun `an unsupported system WebView notifies the presenter once so bridge and tunnel close`() {
+        val scripts = FakeDocumentStartScripts(events, supported = false)
+        val sent = mutableListOf<PageIntent>()
+        val holder = holder(scripts).apply { bind(null, { sent += it }, { NavigationDecision.Refuse }) }
+
+        holder.sync(context, page(1))
+        holder.sync(context, page(2))
+
+        assertEquals(listOf<PageIntent>(PageIntent.WebViewTooOld), sent)
         assertTrue(holder.webViewTooOld)
     }
 }

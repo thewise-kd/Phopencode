@@ -2,14 +2,15 @@ package io.github.thewisekd.phopencode.feature.preview.ui.page
 
 import android.webkit.CookieManager
 import android.webkit.WebStorage
+import android.webkit.WebView
 import android.webkit.WebViewDatabase
 import android.widget.FrameLayout
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadError
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadRequest
-import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationDecision
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageState
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageStatus
@@ -71,16 +72,27 @@ class PreviewWebDataTest {
     }
 
     /**
-     * No cookie, no stored value and no saved login is left: a fresh WebView on the same origin reads
-     * nothing. Deleting storage finishes on the WebView's own thread, so the read is tried again
-     * until it comes back empty or the time is up.
+     * A bare WebView on [TEST_ORIGIN] that reads cookies and localStorage without running
+     * [PreviewWebViews.create]'s startup wipe, so [assertNothingLeft] truly proves teardown cleared
+     * all preview data.
+     */
+    private fun readOnlyWebView(): WebView = WebView(targetContext).apply {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        webViewClient = PreviewWebViewClient(host, site::serve)
+    }
+
+    /**
+     * No cookie, no stored value and no saved login is left: a fresh read-only WebView on the same
+     * origin reads nothing. Deleting storage finishes on the WebView's own thread, so the read is
+     * tried again until it comes back empty or the time is up.
      */
     private fun assertNothingLeft() {
         waitForNoCookies()
         waitForNoStorage()
         @Suppress("DEPRECATION")
         assertFalse(onMain { WebViewDatabase.getInstance(targetContext).hasHttpAuthUsernamePassword() })
-        val fresh = onMain { previewWebView(host, site) }
+        val fresh = onMain { readOnlyWebView() }
         try {
             onMain { fresh.loadUrl(TEST_ORIGIN.url + "/read") }
             waitUntil("the read page answers") { fresh.title?.startsWith("read:") == true }
@@ -92,13 +104,14 @@ class PreviewWebDataTest {
             }
             assertEquals(NOTHING_LEFT, read)
         } finally {
-            onMain { PreviewWebViews.clearAndDestroy(fresh) }
+            onMain { fresh.destroy() }
         }
     }
 
     @Test
     fun clearingRemovesCookiesStorageCacheHistoryAndFormData() {
         val view = usedWebView()
+        view.calls.clear()
 
         onMain { PreviewWebViews.clearData(view) }
 
@@ -114,11 +127,13 @@ class PreviewWebDataTest {
     fun destroyingTakesTheWebViewOffTheScreen() {
         val view = usedWebView()
         val parent = onMain { FrameLayout(targetContext).also { it.addView(view) } }
+        view.calls.clear()
 
         onMain { PreviewWebViews.clearAndDestroy(view) }
 
         assertNull(onMain { view.parent })
         assertEquals(0, onMain { parent.childCount })
+        assertTrue(view.calls.containsAll(listOf("clearCache:true", "clearHistory", "clearFormData", "destroy")))
         assertEquals("destroy", view.calls.last())
         assertNothingLeft()
     }
@@ -147,6 +162,7 @@ class PreviewWebDataTest {
         onMain { holder.sync(targetContext, state) }
         val view = holder.webView as RecordingWebView
         waitUntil("the entry page stores its data") { view.title == "stored" }
+        view.calls.clear()
 
         onMain { holder.sync(targetContext, state.copy(status = PageStatus.Closed)) }
 
@@ -160,15 +176,16 @@ class PreviewWebDataTest {
         val sent = CopyOnWriteArrayList<PageIntent>()
         val store = ViewModelStore()
         val holder = ViewModelProvider(store, factoryOf(holder()))[PreviewWebHolder::class.java]
-        onMain { holder.bind(TEST_ORIGIN, { sent += it }, { NavigationDecision.Refuse }) }
+        onMain { holder.bind(TEST_ORIGIN, { sent += it }, host::decide) }
         onMain { holder.sync(targetContext, opened(LoadRequest(1, TEST_ORIGIN.url + "/"))) }
         val view = holder.webView as RecordingWebView
         waitUntil("the entry page stores its data") { view.title == "stored" }
+        view.calls.clear()
 
         onMain { store.clear() }
 
         assertNull(holder.webView)
-        assertTrue(view.calls.contains("destroy"))
+        assertTrue(view.calls.containsAll(listOf("clearCache:true", "clearHistory", "clearFormData", "destroy")))
         // Closing the page logic closes the bridge and the tunnel.
         assertEquals(PageIntent.Close, sent.last())
         assertNothingLeft()
@@ -178,16 +195,17 @@ class PreviewWebDataTest {
     fun aDeadRendererIsDestroyedAndReportedAsANetworkFailure() {
         val sent = CopyOnWriteArrayList<PageIntent>()
         val holder = holder()
-        onMain { holder.bind(TEST_ORIGIN, { sent += it }, { NavigationDecision.Refuse }) }
+        onMain { holder.bind(TEST_ORIGIN, { sent += it }, host::decide) }
         val first = opened(LoadRequest(1, TEST_ORIGIN.url + "/"))
         onMain { holder.sync(targetContext, first) }
         val view = holder.webView as RecordingWebView
+        view.calls.clear()
 
         onMain { holder.renderGone(view) }
 
         assertNull(holder.webView)
         assertTrue(view.calls.contains("destroy"))
-        assertTrue(sent.last() is PageIntent.LoadFailed)
+        assertEquals(PageIntent.LoadFailed(LoadError.Network), sent.last())
 
         // The same request is not replayed on a new WebView by itself: a page that kills its renderer
         // would loop. Only the page logic's next request, after the user reloads, loads again.

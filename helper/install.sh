@@ -24,8 +24,9 @@
 #   (the command runs under /bin/sh whatever the crontab's SHELL is, e.g. SHELL=/bin/csh; the
 #   trailing word is sh's $0 and marks the line, so no "#" comment is needed). Any older
 #   line of that shape is replaced; every other line is kept as it is. It then starts notifyd
-#   now, detached (setsid when present, nohup), with its output appended to notifyd.log (0600)
-#   next to the archive. A leftover of the other manager from an earlier install is removed.
+#   now, detached (setsid and nohup when present, else trap '' HUP), with its output appended to
+#   notifyd.log (0600) next to the archive. A leftover of the other manager from an earlier
+#   install is removed.
 # - records the directories it created in phopencode/installed-dirs, so that uninstall.sh can
 #   remove exactly those, if empty.
 #
@@ -66,7 +67,8 @@
 #   5  config file missing
 #   6  config file is not a regular file owned by the user with mode 0600
 #   7  notifyd is already running; uninstall first
-#   8  HOME, an XDG dir or the python3 path is not absolute or has unsupported characters
+#   8  HOME, an XDG dir or the python3 path is not absolute or has unsupported characters,
+#      or an installation directory below an XDG base or a target file is unsafe
 #   9  no usable service manager (no systemd --user with linger, no crontab), the crontab
 #      cannot be read (nothing changed), or a service manager step failed
 #  10  notifyd was started but is not running a second later (see the log or the journal)
@@ -123,7 +125,7 @@ safe_path() {
         *) return 1 ;;
     esac
     case $1 in
-        *[!A-Za-z0-9._/+@-]*) return 1 ;;
+        /|*[!A-Za-z0-9._/+@-]*|*//*|*/.|*/..|*/./*|*/../*) return 1 ;;
     esac
     return 0
 }
@@ -149,21 +151,23 @@ fi
 
 # Paths, the same rules as notifyd's config.default_path().
 HOME_DIR=${HOME:-}
+while [ "${HOME_DIR%/}" != "$HOME_DIR" ]; do HOME_DIR=${HOME_DIR%/}; done
 safe_path "$HOME_DIR" || fail 8 "HOME must be an absolute path made of A-Z a-z 0-9 . _ / + @ -"
 CONFIG_BASE=${XDG_CONFIG_HOME:-}
 case $CONFIG_BASE in
-    /*) ;;
+    /*) while [ "${CONFIG_BASE%/}" != "$CONFIG_BASE" ]; do CONFIG_BASE=${CONFIG_BASE%/}; done ;;
     *) CONFIG_BASE=$HOME_DIR/.config ;;
 esac
 DATA_BASE=${XDG_DATA_HOME:-}
 case $DATA_BASE in
-    /*) ;;
+    /*) while [ "${DATA_BASE%/}" != "$DATA_BASE" ]; do DATA_BASE=${DATA_BASE%/}; done ;;
     *) DATA_BASE=$HOME_DIR/.local/share ;;
 esac
 safe_path "$CONFIG_BASE" || fail 8 "XDG_CONFIG_HOME has unsupported characters"
 safe_path "$DATA_BASE" || fail 8 "XDG_DATA_HOME has unsupported characters"
 
-CONFIG=$CONFIG_BASE/phopencode/notifyd.json
+CONFIG_DIR=$CONFIG_BASE/phopencode
+CONFIG=$CONFIG_DIR/notifyd.json
 DATA=$DATA_BASE/phopencode
 PYZ=$DATA/notifyd.pyz
 LOG=$DATA/notifyd.log
@@ -179,9 +183,10 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$USER_ID" ]; then
     export XDG_RUNTIME_DIR
 fi
 
-# notifyd as started by this script: python3 (absolute path), the archive, then options.
-PYZ_PATTERN=$(printf '%s\n' "$PYZ" | sed 's/[.+]/\\&/g')
-PATTERN="^[^ ]*python[^ ]* +$PYZ_PATTERN( |\$)"
+# notifyd as started by this script (or older installs without -I): python3, optional -I,
+# the archive, then options. Old argv can have extra slashes after HOME or XDG_DATA_HOME.
+PYZ_PATTERN=$(printf '%s\n' "$PYZ" | sed 's/[.+]/\\&/g; s,/,/+,g')
+PATTERN="^[^ ]*python[^ ]* +(-I +)?$PYZ_PATTERN( |\$)"
 HAVE_PGREP=
 if command -v pgrep >/dev/null 2>&1; then
     HAVE_PGREP=yes
@@ -280,19 +285,37 @@ cron_read() {
 
 make_work() {
     if [ -z "$WORK" ]; then
-        WORK=$(mktemp -d "${TMPDIR:-/tmp}/phopencode-install.XXXXXX")
+        tmp_base=${TMPDIR:-/tmp}
+        while [ "${tmp_base%/}" != "$tmp_base" ]; do tmp_base=${tmp_base%/}; done
+        WORK=$(mktemp -d "${tmp_base:-/tmp}/phopencode-install.XXXXXX")
     fi
+}
+
+# Both managers may modify these paths, including indirectly via enable/disable.
+check_unit_dirs() {
+    for component in "$CONFIG_BASE/systemd" "$UNIT_DIR" "$WANTS_DIR"; do
+        if [ -L "$component" ]; then
+            fail 8 "systemd directory $component is a symlink"
+        fi
+        if [ -e "$component" ] && [ ! -d "$component" ]; then
+            fail 8 "systemd path $component is not a directory"
+        fi
+    done
 }
 
 # Removes a unit file left by an earlier systemd install. The service is not active here.
 remove_unit() {
+    check_unit_dirs
     if [ ! -e "$UNIT" ] && [ ! -L "$WANTS_LINK" ]; then
         return 0
     fi
     if systemd_usable; then
         systemctl --user disable "$UNIT_NAME" >/dev/null 2>&1 || true
     fi
-    rm -f "$WANTS_LINK" "$UNIT"
+    if [ ! -L "$WANTS_DIR" ]; then
+        rm -f "$WANTS_LINK"
+    fi
+    rm -f "$UNIT"
     if systemd_usable; then
         systemctl --user daemon-reload >/dev/null 2>&1 || true
     fi
@@ -334,6 +357,9 @@ if [ "$MAJOR" -lt 3 ] || { [ "$MAJOR" -eq 3 ] && [ "$MINOR" -lt 9 ]; }; then
 fi
 
 # The config file: written beforehand by the app, never read here.
+if [ -L "$CONFIG_DIR" ]; then
+    fail 8 "config directory $CONFIG_DIR is a symlink"
+fi
 if [ -L "$CONFIG" ]; then
     fail 6 "config file $CONFIG is a symlink; it must be a regular file with mode 0600"
 fi
@@ -374,6 +400,7 @@ case $rc in
         "locking it); nothing was changed" ;;
 esac
 
+check_unit_dirs
 case $(probe) in
     running) fail 7 "notifyd is already running; run uninstall.sh first" ;;
     stopped) ;;
@@ -402,11 +429,37 @@ else
         "and crontab is not installed"
 fi
 
+# Reject symlinks or wrong file types on target paths before modifying anything.
+if [ -L "$DATA" ]; then
+    fail 8 "data directory $DATA is a symlink"
+fi
+if [ -e "$DATA" ] && [ ! -d "$DATA" ]; then
+    fail 8 "data path $DATA is not a directory"
+fi
+if [ -L "$LOG" ]; then
+    fail 8 "log file $LOG is a symlink"
+fi
+if [ -e "$LOG" ] && [ ! -f "$LOG" ]; then
+    fail 8 "log path $LOG is not a regular file"
+fi
+if [ -L "$DIRS_FILE" ]; then
+    fail 8 "directory list $DIRS_FILE is a symlink"
+fi
+
 # Directories, recorded when this script creates them.
 CREATED=
 ensure_dir() {
+    if [ "$1" != "$HOME_DIR" ] && [ "$1" != "$CONFIG_BASE" ] && [ "$1" != "$DATA_BASE" ] && [ -L "$1" ]; then
+        fail 8 "$1 is a symlink"
+    fi
     if [ -d "$1" ]; then
         return 0
+    fi
+    if [ -L "$1" ]; then
+        fail 8 "$1 is a symlink"
+    fi
+    if [ -e "$1" ]; then
+        fail 8 "$1 is not a directory"
     fi
     ensure_dir "$(dirname "$1")"
     mkdir -m 700 "$1"
@@ -425,9 +478,16 @@ record_dirs() {
 ensure_dir "$DATA"
 chmod 700 "$DATA"
 record_dirs
+if [ "$MANAGER" = systemd ]; then
+    # Persist each new parent before the next mkdir can fail.
+    ensure_dir "$CONFIG_BASE/systemd"
+    record_dirs
+    ensure_dir "$UNIT_DIR"
+    record_dirs
+fi
 
 # The archive, renamed into place.
-TMP_PYZ=$DATA/.notifyd.pyz.$$
+TMP_PYZ=$(mktemp "$DATA/.notifyd.pyz.install-tmp.XXXXXX")
 cp "$SOURCE" "$TMP_PYZ"
 chmod 600 "$TMP_PYZ"
 mv -f "$TMP_PYZ" "$PYZ"
@@ -464,8 +524,7 @@ if [ "$MANAGER" = systemd ]; then
             crontab -r || fail 9 "the crontab could not be removed"
         fi
     fi
-    ensure_dir "$UNIT_DIR"
-    TMP_UNIT=$UNIT_DIR/.$UNIT_NAME.$$
+    TMP_UNIT=$(mktemp "$UNIT_DIR/.$UNIT_NAME.install-tmp.XXXXXX")
     cat >"$TMP_UNIT" <<EOF
 # Written by phopencode helper/install.sh; removed by helper/uninstall.sh.
 [Unit]
@@ -473,7 +532,7 @@ Description=phopencode notification service (notifyd)
 
 [Service]
 Type=simple
-ExecStart=$PY $PYZ --config $CONFIG
+ExecStart=$PY -I $PYZ --config $CONFIG
 Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=2
@@ -501,18 +560,25 @@ fi
 # cron
 remove_unit
 without_cron_line "$WORK/current" "$WORK/new"
-printf "@reboot /bin/sh -c 'umask 077; exec %s %s --config %s >>%s 2>&1 </dev/null' %s\n" \
+printf "@reboot /bin/sh -c 'umask 077; exec %s -I %s --config %s >>%s 2>&1 </dev/null' %s\n" \
     "$PY" "$PYZ" "$CONFIG" "$LOG" "$MARKER" >>"$WORK/new"
 if ! cmp -s "$WORK/current" "$WORK/new"; then
     crontab "$WORK/new" || fail 9 "crontab could not be written"
 fi
 
+if [ -L "$LOG" ]; then
+    fail 8 "log file $LOG is a symlink"
+fi
 : >>"$LOG"
 chmod 600 "$LOG"
-if command -v setsid >/dev/null 2>&1; then
-    (cd / && exec setsid nohup "$PY" "$PYZ" --config "$CONFIG" >>"$LOG" 2>&1 </dev/null 9>&-) &
+if command -v setsid >/dev/null 2>&1 && command -v nohup >/dev/null 2>&1; then
+    (cd / && exec setsid nohup "$PY" -I "$PYZ" --config "$CONFIG" >>"$LOG" 2>&1 </dev/null 9>&-) &
+elif command -v setsid >/dev/null 2>&1; then
+    (cd / && trap '' HUP && exec setsid "$PY" -I "$PYZ" --config "$CONFIG" >>"$LOG" 2>&1 </dev/null 9>&-) &
+elif command -v nohup >/dev/null 2>&1; then
+    (cd / && exec nohup "$PY" -I "$PYZ" --config "$CONFIG" >>"$LOG" 2>&1 </dev/null 9>&-) &
 else
-    (cd / && exec nohup "$PY" "$PYZ" --config "$CONFIG" >>"$LOG" 2>&1 </dev/null 9>&-) &
+    (cd / && trap '' HUP && exec "$PY" -I "$PYZ" --config "$CONFIG" >>"$LOG" 2>&1 </dev/null 9>&-) &
 fi
 confirm_start "$LOG" cron
 printf 'installed cron\n'

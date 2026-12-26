@@ -235,12 +235,10 @@ class _Service(object):
     # Sender thread.
 
     def _send_loop(self):
-        while True:
+        while not self._stop.is_set():
             try:
                 notification = self._queue.get(timeout=_POLL)
             except queue.Empty:
-                if self._stop.is_set():
-                    return
                 continue
             if self._stop.is_set():
                 return
@@ -254,11 +252,17 @@ class _Service(object):
                     click=notification.click,
                 )
             except ntfy.NtfyError as error:
+                if self._stop.is_set():
+                    LOG.info("notification send aborted on shutdown")
+                    return
                 if error.status is None:
                     LOG.warning("notification send failed (no answer)")
                 else:
                     LOG.warning("notification send failed (HTTP %d)", error.status)
             except Exception as error:
+                if self._stop.is_set():
+                    LOG.info("notification send aborted on shutdown")
+                    return
                 LOG.warning("notification send failed (%s)", type(error).__name__)
             else:
                 LOG.info("notification sent")

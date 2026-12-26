@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.preview.ui.page
 
+import android.webkit.ServiceWorkerClient
 import android.webkit.WebView
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.mutableStateOf
@@ -99,6 +100,36 @@ internal class FakeDocumentStartScripts(
     }
 }
 
+/**
+ * Stands in for the system WebView's [ServiceWorkerController]: records each configuration call
+ * and optionally throws [failure].
+ */
+internal class FakeServiceWorkerControl(
+    private val failure: RuntimeException? = null,
+) : ServiceWorkerControl {
+    data class Configured(
+        val allowFileAccess: Boolean,
+        val allowContentAccess: Boolean,
+        val blockNetworkLoads: Boolean,
+        val client: ServiceWorkerClient,
+    )
+
+    val configurations = mutableListOf<Configured>()
+
+    val last: Configured?
+        get() = configurations.lastOrNull()
+
+    override fun configure(
+        allowFileAccess: Boolean,
+        allowContentAccess: Boolean,
+        blockNetworkLoads: Boolean,
+        client: ServiceWorkerClient,
+    ) {
+        failure?.let { throw it }
+        configurations += Configured(allowFileAccess, allowContentAccess, blockNetworkLoads, client)
+    }
+}
+
 /** A page that asks for its first load: without a WebView that can block WebRTC, nothing loads. */
 internal val loading = PageState(
     port = PAGE_PORT,
@@ -107,19 +138,30 @@ internal val loading = PageState(
 )
 
 /** Draws the page with [state] on a system WebView that has no document start scripts. */
-internal fun ComposeContentTestRule.setPageScreenOnOldWebView(state: PageState) {
+internal fun ComposeContentTestRule.setPageScreenOnOldWebView(
+    state: PageState,
+    onIntent: (PageIntent) -> Unit = {},
+) {
     val scripts = FakeDocumentStartScripts(supported = false)
+    val serviceWorkers = FakeServiceWorkerControl()
     setContent {
         PhopencodeTheme(darkTheme = false) {
             Surface {
                 PageScreenContent(
                     route = pageRoute,
                     state = state,
-                    onIntent = {},
+                    onIntent = onIntent,
                     decide = { NavigationDecision.Refuse },
                     modifier = Modifier,
                     newHolder = {
-                        PreviewWebHolder { context, host -> PreviewWebViews.create(context, host, scripts = scripts) }
+                        PreviewWebHolder { context, host ->
+                            PreviewWebViews.create(
+                                context,
+                                host,
+                                scripts = scripts,
+                                serviceWorkers = serviceWorkers,
+                            )
+                        }
                     },
                 )
             }

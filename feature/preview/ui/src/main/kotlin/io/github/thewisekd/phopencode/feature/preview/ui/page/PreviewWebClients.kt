@@ -11,6 +11,7 @@ import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerClient
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -25,6 +26,7 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleLeve
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.LoadError
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationDecision
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewOrigin
 import java.io.ByteArrayInputStream
 
 /** The status a refused request gets; the page sees a failed request, not a page. */
@@ -36,6 +38,25 @@ private val HTTP_STATUSES = 100..599
 internal fun refusedEntry(url: String) =
     ConsoleEntry(kind = ConsoleKind.RefusedRequest, level = ConsoleLevel.Error, text = url, source = null, line = null)
 
+/** A fresh empty 403 response for a refused WebView or Service Worker request. */
+internal fun refusedResponse(): WebResourceResponse = WebResourceResponse(
+    "text/plain",
+    "utf-8",
+    REFUSED_STATUS,
+    REFUSED_REASON,
+    emptyMap(),
+    ByteArrayInputStream(ByteArray(0)),
+)
+
+/**
+ * The active preview origin only while the page logic still allows it synchronously via [PreviewWebHost.decide],
+ * closing the race where composition has not yet cleared [PreviewWebHost.origin] after the bridge closes.
+ */
+private fun PreviewWebHost.liveOrigin(): PreviewOrigin? {
+    val current = origin ?: return null
+    return current.takeIf { decide("${current.url}/") == NavigationDecision.Allow }
+}
+
 /**
  * The preview's [WebViewClient]: keeps the WebView on the bridge's origin and reports what happens
  * there to the page logic.
@@ -45,8 +66,9 @@ internal fun refusedEntry(url: String) =
  *   phone never fetches it. One on the origin goes to [passThrough], which in the app is the network
  *   (null), that is the bridge.
  * - Every navigation asks the page logic ([PreviewWebHost.decide]): the origin is followed; another
- *   `http(s)` address in the main frame waits for the user's confirmation and the WebView stays;
- *   everything else, and any address off the origin in a frame, is refused and reported.
+ *   `http(s)` address in the main frame initiated by a user gesture waits for the user's
+ *   confirmation and the WebView stays; subframes, non-gesture navigations/redirects and every
+ *   other scheme are refused and reported.
  * - HTTP authentication, client certificates and TLS errors are cancelled: the preview holds no
  *   credentials and trusts no certificate a warning was raised for.
  * - Load and HTTP errors on the origin are reported; off it there are only refused requests, already
@@ -62,16 +84,10 @@ internal class PreviewWebViewClient(
 ) : WebViewClient() {
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val url = request.url.toString()
-        if (RequestGate.mayFetch(url, host.origin)) return passThrough(request)
+        val origin = host.liveOrigin()
+        if (origin != null && RequestGate.mayFetch(url, origin)) return passThrough(request)
         host.send(PageIntent.Report(refusedEntry(url)))
-        return WebResourceResponse(
-            "text/plain",
-            "utf-8",
-            REFUSED_STATUS,
-            REFUSED_REASON,
-            emptyMap(),
-            ByteArrayInputStream(ByteArray(0)),
-        )
+        return refusedResponse()
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -79,8 +95,9 @@ internal class PreviewWebViewClient(
         return when (val decision = host.decide(url)) {
             NavigationDecision.Allow -> false
             is NavigationDecision.AskExternal -> {
-                // A frame never asks: pages embed other sites without the user doing anything.
-                if (request.isForMainFrame) {
+                // Only a user-initiated main-frame navigation may ask to open an external address:
+                // subframes, script navigations and non-gesture redirects are refused (P16.2).
+                if (request.isForMainFrame && request.hasGesture()) {
                     host.send(PageIntent.RequestExternal(decision.link.url))
                 } else {
                     host.send(PageIntent.Report(refusedEntry(url)))
@@ -199,6 +216,29 @@ internal class PreviewChromeClient(private val host: PreviewWebHost) : WebChrome
         ConsoleMessage.MessageLevel.ERROR -> ConsoleLevel.Error
         ConsoleMessage.MessageLevel.LOG, null -> ConsoleLevel.Log
     }
+}
+
+/**
+ * Enforces [RequestGate.mayFetch] for Service Worker fetches across the process (P16.2). Any
+ * request off the active preview origin, or any request while the page logic no longer allows that
+ * origin, is answered with an empty 403 and reported to the console.
+ */
+internal class PreviewServiceWorkerClient(
+    private val host: PreviewWebHost,
+    private val passThrough: (WebResourceRequest) -> WebResourceResponse? = { null },
+) : ServiceWorkerClient() {
+    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+        val url = request.url?.toString().orEmpty()
+        val origin = host.liveOrigin()
+        if (origin != null && RequestGate.mayFetch(url, origin)) return passThrough(request)
+        host.send(PageIntent.Report(refusedEntry(url)))
+        return refusedResponse()
+    }
+}
+
+/** Installed when no preview is active: refuses every Service Worker request without holding a host. */
+internal object BlockingServiceWorkerClient : ServiceWorkerClient() {
+    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse = refusedResponse()
 }
 
 /** Refuses every download: nothing the page offers is saved, and the console says what was refused. */

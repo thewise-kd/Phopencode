@@ -3,6 +3,8 @@ package io.github.thewisekd.phopencode.core.session.sync
 import io.github.thewisekd.phopencode.core.api.ApiError
 import io.github.thewisekd.phopencode.core.api.ApiException
 import io.github.thewisekd.phopencode.core.api.MessageQuery
+import io.github.thewisekd.phopencode.core.api.Page
+import io.github.thewisekd.phopencode.core.api.PageCursor
 import io.github.thewisekd.phopencode.core.api.ServerEvent
 import io.github.thewisekd.phopencode.core.api.SessionUpdate
 import io.github.thewisekd.phopencode.core.api.SortOrder
@@ -20,6 +22,7 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -436,5 +439,189 @@ class SessionSyncTest {
         val printed = f.sync.state.value.toString()
         assertTrue("secret" !in printed, printed)
         assertTrue("first title" !in printed, printed)
+    }
+
+    // Pagination caps
+
+    @Test
+    fun `history at the page and message caps succeeds`() = runTest {
+        // FakeMessageApi mirrors opencode: the last non-empty page still carries a cursor, so 5
+        // messages at pageSize 2 take 4 pages (2 + 2 + 1 + empty end page).
+        val f = SyncFixture(pageSize = 2, maxPages = 4, maxMessages = 5)
+        f.seedMessages(user(1), assistant(2, "two"), user(3), assistant(4, "four"), user(5))
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals(5, f.session.messages.size)
+        assertEquals(4, f.client.control.calls.count { it == "messages.list" })
+    }
+
+    private suspend fun TestScope.assertLimitFailure(f: SyncFixture): ApiException {
+        val run = backgroundScope.async { assertFailsWith<ApiException> { f.sync.run() } }
+        runCurrent()
+        assertEquals(SyncPhase.Failed(ApiError.MalformedResponse), f.phase)
+        assertNull(f.sync.state.value.session)
+        assertEquals(0, f.client.events.activeConnections.value)
+        assertEquals(1, f.client.control.calls.count { it == "sessions.get" })
+        return run.await().also { assertEquals(ApiError.MalformedResponse, it.error) }
+    }
+
+    @Test
+    fun `infinite distinct cursors stop at maxPages without retrying`() = runTest {
+        val f = SyncFixture(pageSize = 2, maxPages = 3, maxMessages = 100)
+        var calls = 0
+        f.messages.listOverride = {
+            calls++
+            Page(items = listOf(user(calls)), nextCursor = PageCursor("cursor_$calls"))
+        }
+
+        assertLimitFailure(f)
+        assertEquals(3, calls, "stopped at maxPages without looping")
+    }
+
+    @Test
+    fun `too many messages across pages fail with MalformedResponse`() = runTest {
+        val f = SyncFixture(pageSize = 2, maxPages = 10, maxMessages = 4)
+        f.seedMessages(user(1), user(2), user(3), user(4), user(5))
+
+        assertLimitFailure(f)
+    }
+
+    @Test
+    fun `a single oversized page ignoring limit fails with MalformedResponse`() = runTest {
+        val f = SyncFixture(pageSize = 2, maxPages = 10, maxMessages = 3)
+        f.messages.listOverride = {
+            Page(items = listOf(user(1), user(2), user(3), user(4)), nextCursor = null)
+        }
+
+        assertLimitFailure(f)
+    }
+
+    @Test
+    fun `oversized responses shrink the page at the current cursor without consuming the page budget`() = runTest {
+        val f = SyncFixture(pageSize = 4, maxPages = 3)
+        val queries = mutableListOf<MessageQuery>()
+        val second = PageCursor("second")
+        val third = PageCursor("third")
+        f.messages.listOverride = { query ->
+            queries += query
+            when (query.cursor) {
+                null -> Page(items = listOf(user(1), user(2)), nextCursor = second)
+                second -> {
+                    if (query.limit == 4) throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+                    Page(items = listOf(user(3), user(4)), nextCursor = third)
+                }
+                third -> Page(items = listOf(user(5)))
+                else -> error("unexpected cursor")
+            }
+        }
+
+        f.start(backgroundScope)
+        runCurrent()
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals((1..5).map { user(it) }, f.session.messages)
+        assertEquals(listOf(null, second, second, third), queries.map { it.cursor })
+        assertEquals(listOf(4, 4, 2, 2), queries.map { it.limit })
+        assertEquals(1, f.client.control.calls.count { it == "sessions.get" })
+    }
+
+    @Test
+    fun `two large messages do not force the rest of the history into single-message pages`() = runTest {
+        val size = SessionSync.DEFAULT_PAGE_SIZE
+        val f = SyncFixture(pageSize = size)
+        val history = (1..302).map { user(it) }
+        val limits = mutableListOf<Int>()
+        f.messages.listOverride = { query ->
+            val offset = query.cursor?.value?.toInt() ?: 0
+            val limit = checkNotNull(query.limit)
+            limits += limit
+            // Only the first two messages together exceed the byte limit.
+            if (offset == 0 && limit > 1) throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            val end = minOf(offset + limit, history.size)
+            Page(items = history.subList(offset, end), nextCursor = PageCursor(end.toString()))
+        }
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals(history, f.session.messages)
+        assertTrue(limits.all { it in 1..size })
+        assertEquals(size, limits.last(), "recovered the configured limit")
+        assertTrue(limits.size < 30, "requests including retries: $limits")
+    }
+
+    @Test
+    fun `a failed probe capped at five retries the same cursor at the working limit of four`() = runTest {
+        val f = SyncFixture(pageSize = 5, maxPages = 5)
+        val history = (1..16).map { user(it) }
+        val requests = mutableListOf<Pair<Int, Int>>()
+        f.messages.listOverride = { query ->
+            val offset = query.cursor?.value?.toInt() ?: 0
+            val limit = checkNotNull(query.limit)
+            requests += offset to limit
+            if (limit > 4) throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            val end = minOf(offset + limit, history.size)
+            val next = if (end == history.size) null else PageCursor(end.toString())
+            Page(items = history.subList(offset, end), nextCursor = next)
+        }
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        assertTrue(listOf(4 to 4, 8 to 5, 8 to 4) in requests.windowed(3), "requests: $requests")
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals(history, f.session.messages)
+    }
+
+    @Test
+    fun `persistently oversized pages back off growth probes and still stop at the page cap`() = runTest {
+        val f = SyncFixture(pageSize = 8, maxPages = 64)
+        var pages = 0
+        val oversizedAt = mutableListOf<Int>()
+        f.messages.listOverride = { query ->
+            assertEquals(pages, query.cursor?.value?.toInt() ?: 0)
+            if (query.limit != 1) {
+                oversizedAt += pages
+                throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            }
+            pages++
+            Page(items = listOf(user(pages)), nextCursor = PageCursor(pages.toString()))
+        }
+
+        assertTrue(assertLimitFailure(f).responseTooLarge)
+        assertEquals(64, pages)
+        assertTrue(oversizedAt.size <= 12, "too many oversized requests: $oversizedAt")
+        val probes = oversizedAt.filter { it > 0 }
+        assertTrue(probes.size >= 2, "growth must resume after a failed probe: $probes")
+        assertTrue(probes[1] - probes[0] > probes[0], "the second probe should wait longer: $probes")
+    }
+
+    @Test
+    fun `a single message over the byte limit ends the sync without restarting`() = runTest {
+        val f = SyncFixture(pageSize = 5)
+        val limits = mutableListOf<Int>()
+        f.messages.listOverride = { query ->
+            limits += checkNotNull(query.limit)
+            throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+        }
+
+        assertTrue(assertLimitFailure(f).responseTooLarge)
+        assertEquals(listOf(5, 2, 1), limits)
+    }
+
+    @Test
+    fun `an ordinary malformed page still retries the fetch after backoff`() = runTest {
+        val f = SyncFixture()
+        f.messages.arm(failOn = 1, error = ApiError.MalformedResponse)
+        f.start(backgroundScope)
+        runCurrent()
+        assertEquals(ApiError.MalformedResponse, assertIs<SyncPhase.Retrying>(f.phase).error)
+        advanceTimeBy(1.seconds)
+        runCurrent()
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals(2, f.client.control.calls.count { it == "sessions.get" })
     }
 }

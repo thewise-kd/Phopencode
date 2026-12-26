@@ -115,7 +115,10 @@ class RemoteFileService(
 
     override suspend fun download(path: String, sink: OutputStream, onProgress: (Long) -> Unit): Long {
         val target = resolve(path)
-        return guarded { sftp.download(target, sink, onProgress) }
+        return guarded {
+            if (sftp.stat(target).type != FileEntryType.File) throw FileException(FileError.NotAFile)
+            sftp.download(target, sink, onProgress)
+        }
     }
 
     override suspend fun createDirectory(path: String, parents: Boolean) {
@@ -146,12 +149,21 @@ class RemoteFileService(
         require(limit in 1..FileService.MAX_NAME_RESULTS) { "The limit is out of range" }
         val folder = resolve(directory)
         if (query.isBlank()) return NameSearchResult(emptyList(), truncated = false)
-        val found = guarded {
-            requireFolderInsideRoot(folder)
-            fs.find(Location(folder), query, type, limit + 1)
+        val maxProbe = FileService.MAX_NAME_RESULTS + 1
+        var probe = limit + 1
+        while (true) {
+            val found = guarded {
+                requireFolderInsideRoot(folder)
+                fs.find(Location(folder), query, type, probe)
+            }
+            val entries = found.mapNotNull { it.under(folder) }
+            if (entries.size > limit) return NameSearchResult(entries.take(limit), truncated = true)
+            if (found.size < probe) return NameSearchResult(entries, truncated = false)
+            // Rejected paths filled the probe. Retry once at the largest supported limit;
+            // if that fills too, we cannot rule out more matches inside the folder.
+            if (probe == maxProbe) return NameSearchResult(entries, truncated = true)
+            probe = maxProbe
         }
-        val entries = found.mapNotNull { it.under(folder) }
-        return NameSearchResult(entries.take(limit), truncated = found.size > limit)
     }
 
     /**
@@ -168,10 +180,9 @@ class RemoteFileService(
 
     /** The entry with its path made absolute, or null for a path that would leave [folder]. */
     private fun FileEntry.under(folder: String): FileEntry? {
-        val relative = path.trimStart('/')
-        if (relative.isEmpty()) return null
+        if (path.isEmpty()) return null
         val absolute = try {
-            RemotePath.resolve(folder, relative)
+            RemotePath.resolve(folder, path)
         } catch (_: FileException) {
             return null
         }

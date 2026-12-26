@@ -22,6 +22,7 @@ import io.github.thewisekd.phopencode.core.model.SessionStatus
 import io.github.thewisekd.phopencode.core.session.reducer.SeenEvents
 import io.github.thewisekd.phopencode.core.session.reducer.SessionReducer
 import io.github.thewisekd.phopencode.core.session.reducer.SessionState
+import io.github.thewisekd.phopencode.core.session.reducer.Stamp
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration
@@ -61,7 +62,8 @@ import kotlinx.coroutines.yield
  *   session, which still takes live events, with [SyncPhase.Syncing] or [SyncPhase.Retrying].
  * - A fetch that fails with [ApiError.Network], [ApiError.Timeout], [ApiError.Server],
  *   [ApiError.Unexpected] or [ApiError.MalformedResponse] is dropped whole and started over after
- *   [RetryDelays], keeping the events buffered since the connection came up. Any other error, such as
+ *   [RetryDelays], keeping the events buffered since the connection came up. Local size limits are
+ *   terminal once a smaller message page cannot help. Any other error, such as
  *   [ApiError.Unauthorized] or [ApiError.NotFound] for a deleted session, ends [run] with it, as does
  *   a failed event stream.
  * - A drop or a new connection abandons a running fetch and the events buffered for it; the next
@@ -88,8 +90,10 @@ import kotlinx.coroutines.yield
  *
  * @param events The event stream, as [io.github.thewisekd.phopencode.core.api.EventApi.events]
  *   gives it: a [ServerEvent.Connected] starts each connection. [run] collects it once.
- * @param pageSize Messages asked for per page.
+ * @param pageSize Maximum messages per page; reduced temporarily if a reply exceeds the byte limit.
  * @param maxBuffered The most events held while a fetch runs; see the rules above.
+ * @param maxPages The most message pages fetched in one resync before failing as malformed.
+ * @param maxMessages The most total messages fetched in one resync before failing as malformed.
  */
 class SessionSync(
     val sessionId: SessionId,
@@ -100,6 +104,8 @@ class SessionSync(
     private val retryDelays: RetryDelays = RetryDelays(),
     private val pageSize: Int = DEFAULT_PAGE_SIZE,
     private val maxBuffered: Int = DEFAULT_MAX_BUFFERED,
+    private val maxPages: Int = DEFAULT_MAX_PAGES,
+    private val maxMessages: Int = DEFAULT_MAX_MESSAGES,
 ) {
     /** Follows [sessionId] on [client], over a connection of its own. */
     constructor(
@@ -108,6 +114,8 @@ class SessionSync(
         retryDelays: RetryDelays = RetryDelays(),
         pageSize: Int = DEFAULT_PAGE_SIZE,
         maxBuffered: Int = DEFAULT_MAX_BUFFERED,
+        maxPages: Int = DEFAULT_MAX_PAGES,
+        maxMessages: Int = DEFAULT_MAX_MESSAGES,
     ) : this(
         sessionId,
         client.sessions,
@@ -117,11 +125,15 @@ class SessionSync(
         retryDelays,
         pageSize,
         maxBuffered,
+        maxPages,
+        maxMessages,
     )
 
     init {
         require(pageSize > 0) { "pageSize must be positive" }
         require(maxBuffered > 0) { "maxBuffered must be positive" }
+        require(maxPages > 0) { "maxPages must be positive" }
+        require(maxMessages > 0) { "maxMessages must be positive" }
     }
 
     private val mutableState = MutableStateFlow(SyncState())
@@ -165,7 +177,7 @@ class SessionSync(
     private sealed interface Fetched {
         class Done(val truth: Truth) : Fetched
 
-        class Failed(val error: ApiError) : Fetched
+        class Failed(val failure: ApiException) : Fetched
     }
 
     /** An event and its place among those received from the stream, counted from 1. */
@@ -198,6 +210,8 @@ class SessionSync(
         private var reducer: SessionReducer? = null
         private var fetch: Attempt? = null
         private var attempt = 0
+        /** Ordered status writes covered by the next snapshot, excluding still-buffered events. */
+        private var statusWatermark: Stamp? = null
 
         /** This session's events since the connection came up, for the fetch to take. */
         private val buffered = ArrayList<Held>()
@@ -247,9 +261,11 @@ class SessionSync(
                 }
                 is SessionEvent -> {
                     if (event.sessionId != sessionId || !seen.firstTime(event.meta)) return
-                    fetch?.let { hold(it, Held(item.seq, event)) }
-                    val current = reducer ?: return
-                    if (current.apply(event)) publish(phase = null)
+                    val current = fetch
+                    val applied = reducer?.apply(event)
+                    if (current != null) hold(current, Held(item.seq, event))
+                    else if (applied != false) observeStatus(event)
+                    if (applied == true) publish(phase = null)
                 }
                 else -> Unit
             }
@@ -263,7 +279,8 @@ class SessionSync(
             }
             // Full: every held event, this one too, came before any call of the next fetch, which
             // covers them all.
-            buffered.clear()
+            discardBuffer()
+            observeStatus(held.event)
             if (current.reading) {
                 current.result.cancel()
                 startFetch(Duration.ZERO)
@@ -281,11 +298,12 @@ class SessionSync(
                 is Fetched.Done -> current.done = result.truth
                 is Fetched.Failed -> {
                     fetch = null
-                    if (!result.error.isRetryable()) throw ApiException(result.error)
+                    val failure = result.failure
+                    if (failure.responseTooLarge || !failure.error.isRetryable()) throw failure
                     attempt++
                     val wait = retryDelays.after(attempt)
                     startFetch(wait)
-                    publish(SyncPhase.Retrying(result.error, attempt, wait))
+                    publish(SyncPhase.Retrying(failure.error, attempt, wait))
                 }
             }
         }
@@ -296,18 +314,33 @@ class SessionSync(
             val truth = checkNotNull(current.done)
             val (before, after) = buffered.partition { it.seq <= current.statusMark }
             reducer = seed(truth).apply {
-                before.forEach { apply(it.event) }
-                statusOf(truth.activity)?.let { apply(ServerEvent.SessionStatusChanged(sessionId, it)) }
-                after.forEach { apply(it.event) }
+                before.forEach { replay(it.event) }
+                statusOf(truth.activity)?.let { applyFetchedStatus(it, statusWatermark) }
+                after.forEach { replay(it.event) }
             }
             buffered.clear()
             publish(SyncPhase.Live)
         }
 
+        private fun SessionReducer.replay(event: SessionEvent) {
+            if (apply(event)) observeStatus(event)
+        }
+
+        private fun observeStatus(event: SessionEvent) {
+            if (!event.writesStatus()) return
+            statusWatermark = Stamp.of(event.meta, sessionId).advanceWatermark(statusWatermark)
+        }
+
+        /** Even before the first reducer exists, the replacement fetch covers these writes. */
+        private fun discardBuffer() {
+            buffered.forEach { observeStatus(it.event) }
+            buffered.clear()
+        }
+
         private fun abandonFetch() {
             fetch?.result?.cancel()
             fetch = null
-            buffered.clear()
+            discardBuffer()
         }
 
         /** Shows the current reducer's state, with [phase] or else the phase shown now. */
@@ -330,7 +363,7 @@ class SessionSync(
                 val activity = sessions.activeStatuses()[sessionId]
                 Fetched.Done(Truth(session, inbox, history, forms, permissions, activity))
             } catch (e: ApiException) {
-                Fetched.Failed(e.error)
+                Fetched.Failed(e)
             }
         }
     }
@@ -352,26 +385,93 @@ class SessionSync(
         is SessionActivity.Unknown -> null
     }
 
-    /** Every page, oldest first. A cursor the server hands out twice would loop, so it fails. */
+    /**
+     * Every page, oldest first. A cursor the server hands out twice, or a history that exceeds
+     * [maxPages] or [maxMessages], fails with [ApiError.MalformedResponse] so a misbehaving server
+     * cannot loop or fill memory. On a byte limit, retry only this cursor with a smaller page.
+     * Count only pages received, not the bounded number of reductions.
+     */
     private suspend fun allMessages(): List<Message> {
         val all = ArrayList<Message>()
         val cursors = HashSet<PageCursor>()
         var cursor: PageCursor? = null
+        var pages = 0
+        val limit = PageLimit(pageSize)
         while (true) {
-            val query = MessageQuery(limit = pageSize, order = SortOrder.Ascending, cursor = cursor)
-            val page = messages.list(sessionId, query)
+            if (pages >= maxPages) throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            val query = MessageQuery(limit = limit.value, order = SortOrder.Ascending, cursor = cursor)
+            val page = try {
+                messages.list(sessionId, query)
+            } catch (e: ApiException) {
+                if (!e.responseTooLarge || limit.value == 1) throw e
+                limit.shrink()
+                continue
+            }
+            pages++
+            if (page.items.size > maxMessages - all.size) {
+                throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            }
             all += page.items
             val next = page.nextCursor
             if (page.isEnd || next == null) return all
             if (!cursors.add(next)) throw ApiException(ApiError.MalformedResponse)
             cursor = next
+            limit.nextPage()
+        }
+    }
+
+    /** Only grow between cursors. A failed probe first retries the last limit that worked. */
+    private class PageLimit(private val maximum: Int) {
+        var value = maximum
+            private set
+
+        private var beforeProbe: Int? = null
+        private var probeInterval = 2
+        private var successes = 0
+
+        fun shrink() {
+            val fallback = beforeProbe
+            value = fallback ?: (value / 2)
+            // Space out failed probes, but still notice when a run of large messages ends.
+            probeInterval = if (fallback == null) 2 else minOf(probeInterval * 2, 16)
+            beforeProbe = null
+            successes = 0
+        }
+
+        fun nextPage() {
+            if (beforeProbe != null) {
+                // A larger page fit. Keep doubling until we reach the configured size.
+                beforeProbe = null
+                probeInterval = 2
+            } else if (value < maximum) {
+                successes++
+                if (successes < probeInterval) return
+            }
+            if (value == maximum) return
+            beforeProbe = value
+            value += minOf(value, maximum - value)
+            successes = 0
         }
     }
 
     companion object {
         const val DEFAULT_PAGE_SIZE: Int = 100
         const val DEFAULT_MAX_BUFFERED: Int = 4_096
+        const val DEFAULT_MAX_PAGES: Int = 200
+        const val DEFAULT_MAX_MESSAGES: Int = 10_000
     }
+}
+
+private fun SessionEvent.writesStatus(): Boolean = when (this) {
+    is ServerEvent.SessionStatusChanged,
+    is ServerEvent.ExecutionStarted,
+    is ServerEvent.ExecutionSucceeded,
+    is ServerEvent.ExecutionFailed,
+    is ServerEvent.ExecutionInterrupted,
+    is ServerEvent.RetryScheduled,
+    -> true
+    is ServerEvent.StepStarted -> messageId != null
+    else -> false
 }
 
 /** Whether fetching again later can succeed. */

@@ -9,11 +9,13 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
 import io.github.thewisekd.phopencode.core.ssh.tunnel.OneWayFreezeProxy
+import java.net.SocketException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -39,6 +41,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.common.DisconnectReason
+import net.schmizz.sshj.transport.DisconnectListener
+import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import org.junit.jupiter.api.Timeout
 
@@ -193,28 +198,39 @@ class SshjConnectorTest {
         eventually("sshj threads ended") { sshjThreads().isEmpty() }
     }
 
+    @Test
+    fun `a closed socket on retry only implies a refusal with an explicit authentication disconnect`() {
+        val closed = TransportException(SocketException("Socket closed"))
+        assertFalse(loginRefused(closed))
+        assertFalse(loginRefused(closed, DisconnectReason.CONNECTION_LOST))
+        assertTrue(loginRefused(closed, DisconnectReason.NO_MORE_AUTH_METHODS_AVAILABLE))
+        assertTrue(loginRefused(closed, DisconnectReason.ILLEGAL_USER_NAME))
+    }
+
     // What sshj reports, classified only once its transport is gone, so no race decides it.
 
     @Test
     fun `a refused password is a refusal even once the server has disconnected`() = test {
         val server = server(disconnectAfterRefusal = true)
-        val failure = rawLoginFailure(server) { authPassword(TestSecrets.USER, TestSecrets.WRONG_PASSWORD) }
-        assertTrue(loginRefused(failure), "Classified as a network failure:\n${failure.stackTraceToString()}")
+        val (failure, reason) = rawLoginFailure(server) { authPassword(TestSecrets.USER, TestSecrets.WRONG_PASSWORD) }
+        assertEquals(1, server.credentialsReceived())
+        assertEquals(DisconnectReason.NO_MORE_AUTH_METHODS_AVAILABLE, reason)
+        assertTrue(loginRefused(failure, reason), "Classified as a network failure:\n${failure.stackTraceToString()}")
     }
 
     @Test
     fun `a refused key is a refusal even once the server has disconnected`() = test {
         val server = server(authorizedKeys = listOf(TestKeys.ed25519().public), disconnectAfterRefusal = true)
         val keyText = TestKeys.openSsh(TestKeys.ed25519())
-        val failure = rawLoginFailure(server) { authPublickey(TestSecrets.USER, loadKeys(keyText, null, null)) }
-        assertTrue(loginRefused(failure), "Classified as a network failure:\n${failure.stackTraceToString()}")
+        val (failure, reason) = rawLoginFailure(server) { authPublickey(TestSecrets.USER, loadKeys(keyText, null, null)) }
+        assertTrue(loginRefused(failure, reason), "Classified as a network failure:\n${failure.stackTraceToString()}")
     }
 
     @Test
     fun `a password login the server dropped is no refusal`() = test {
         val server = server(dropDuringLogin = true)
-        val failure = rawLoginFailure(server) { authPassword(TestSecrets.USER, TestSecrets.PASSWORD) }
-        assertFalse(loginRefused(failure), "Classified as a refusal:\n${failure.stackTraceToString()}")
+        val (failure, reason) = rawLoginFailure(server) { authPassword(TestSecrets.USER, TestSecrets.PASSWORD) }
+        assertFalse(loginRefused(failure, reason), "Classified as a refusal:\n${failure.stackTraceToString()}")
     }
 
     @Test
@@ -222,20 +238,27 @@ class SshjConnectorTest {
         val key = TestKeys.ed25519()
         val server = server(authorizedKeys = listOf(key.public), dropDuringLogin = true)
         val keyText = TestKeys.openSsh(key)
-        val failure = rawLoginFailure(server) { authPublickey(TestSecrets.USER, loadKeys(keyText, null, null)) }
-        assertFalse(loginRefused(failure), "Classified as a refusal:\n${failure.stackTraceToString()}")
+        val (failure, reason) = rawLoginFailure(server) { authPublickey(TestSecrets.USER, loadKeys(keyText, null, null)) }
+        assertFalse(loginRefused(failure, reason), "Classified as a refusal:\n${failure.stackTraceToString()}")
     }
 
-    /** Logs in with plain sshj, and returns its failure once the transport has ended. */
-    private suspend fun rawLoginFailure(server: TestSshServer, login: SSHClient.() -> Unit): Throwable =
+    /** Plain sshj can report the server's disconnect separately from a failed retry write. */
+    private suspend fun rawLoginFailure(
+        server: TestSshServer,
+        login: SSHClient.() -> Unit,
+    ): Pair<Throwable, DisconnectReason?> =
         withContext(Dispatchers.IO) {
-            val client = SSHClient(DefaultConfig()).apply { addHostKeyVerifier(PromiscuousVerifier()) }
+            val reason = AtomicReference<DisconnectReason?>()
+            val client = SSHClient(DefaultConfig()).apply {
+                addHostKeyVerifier(PromiscuousVerifier())
+                transport.disconnectListener = DisconnectListener { code, _ -> reason.set(code) }
+            }
             try {
                 client.connect(server.target.host, server.port)
                 // A drop may also surface before the login request, as a plain transport failure.
                 val failure = assertFails { client.login() }
                 eventually("transport ended") { !client.transport.isRunning }
-                failure
+                failure to reason.get()
             } finally {
                 runCatching { client.close() }
             }
@@ -548,6 +571,25 @@ class SshjConnectorTest {
         val again = TimeSource.Monotonic.markNow()
         assertFalse(lost.checkAlive(PROBE_TIMEOUT))
         assertTrue(again.elapsedNow() < 1.seconds, "Took ${again.elapsedNow()}")
+    }
+
+    @Test
+    fun `checkAlive rejects non-positive and infinite timeouts`() = test {
+        val server = server()
+        val session = connect(server.target, password(), options = SshConnectOptions(keepAliveInterval = null))
+        val bad = listOf(Duration.ZERO, (-1).milliseconds, (-5).seconds, Duration.INFINITE, -Duration.INFINITE)
+        bad.forEach { timeout ->
+            assertFailsWith<IllegalArgumentException>("open session must reject $timeout") {
+                session.checkAlive(timeout)
+            }
+        }
+        assertTrue(session.connected.value, "invalid timeout must not drop the session")
+        session.close()
+        bad.forEach { timeout ->
+            assertFailsWith<IllegalArgumentException>("closed session must still reject $timeout") {
+                session.checkAlive(timeout)
+            }
+        }
     }
 
     @Test

@@ -56,6 +56,9 @@ internal class SftpRoot private constructor(val path: String) {
         /** Fixed text and no cause, so that the path never reaches a log. */
         fun rejected(): SshException.Sftp = SshException.Sftp(SftpFailure.PathRejected)
 
+        /** A decoded directory entry must be a single name that survives UTF-8 encoding. */
+        fun isInvalidEntryName(name: String): Boolean = name.isEmpty() || '/' in name || malformed(name)
+
         private fun segmentsOf(path: String): List<String> {
             if (malformed(path)) throw rejected()
             val segments = path.split('/').filter { it.isNotEmpty() }

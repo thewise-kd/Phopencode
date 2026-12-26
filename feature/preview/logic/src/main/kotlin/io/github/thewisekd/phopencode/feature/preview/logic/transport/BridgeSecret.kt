@@ -22,16 +22,20 @@ internal class BridgeSecret private constructor(private val value: ByteArray, va
     /**
      * Whether [request] may pass: some cookie named [cookieName] or some [PARAM] in its query
      * holds the secret. Every candidate is compared, whether or not an earlier one matched.
+     * [Access.Granted.withoutSecret] is set only when a URL [PARAM] itself matched the secret, so
+     * a cookie-authenticated request carrying a dummy [PARAM] is forwarded normally.
      */
     fun check(request: RequestHead): Access {
         val (path, query) = splitTarget(request.target)
         val pairs = query?.split('&').orEmpty()
         val inUrl = pairs.filter { it.substringBefore('=') == PARAM }.map { it.substringAfter('=', "") }
         val inCookies = cookiePairs(request.headers).filter { it.first == cookieName }.map { it.second.orEmpty() }
-        var granted = false
-        (inUrl + inCookies).forEach { granted = matches(it) or granted }
-        if (!granted) return Access.Denied
-        if (inUrl.isEmpty()) return Access.Granted(withoutSecret = null)
+        var urlMatched = false
+        inUrl.forEach { urlMatched = matches(it) or urlMatched }
+        var cookieMatched = false
+        inCookies.forEach { cookieMatched = matches(it) or cookieMatched }
+        if (!urlMatched && !cookieMatched) return Access.Denied
+        if (!urlMatched) return Access.Granted(withoutSecret = null)
         val rest = pairs.filter { it.substringBefore('=') != PARAM }
         return Access.Granted(withoutSecret = if (rest.isEmpty()) path else "$path?${rest.joinToString("&")}")
     }
@@ -57,7 +61,7 @@ internal class BridgeSecret private constructor(private val value: ByteArray, va
     sealed interface Access {
         data object Denied : Access
 
-        /** [withoutSecret] is the target without the secret when the URL carried it, else null. */
+        /** [withoutSecret] is the target without the secret when a URL [PARAM] matched, else null. */
         class Granted(val withoutSecret: String?) : Access
     }
 

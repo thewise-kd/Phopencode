@@ -81,15 +81,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _default_ssl_context():
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
 def _validate_server(server, allow_http):
     if not isinstance(server, str) or not server:
         raise ValueError("ntfy server URL is missing")
-    if _CONTROL_RE.search(server) or " " in server:
+    if not server.isascii():
+        raise ValueError("ntfy server URL must be ASCII")
+    if _CONTROL_RE.search(server) or " " in server or "\\" in server:
         raise ValueError("ntfy server URL contains invalid characters")
     try:
         parts = urllib.parse.urlsplit(server)
         host = parts.hostname
-        parts.port  # raises ValueError on a bad port
+        port = parts.port  # raises ValueError on a bad port
     except ValueError:
         raise ValueError("ntfy server URL is malformed") from None
     if parts.scheme == "https":
@@ -103,6 +111,8 @@ def _validate_server(server, allow_http):
         raise ValueError("ntfy server URL must use https")
     if not host:
         raise ValueError("ntfy server URL has no host")
+    if port is not None and port == 0:
+        raise ValueError("ntfy server URL has an invalid port")
     if parts.username is not None or parts.password is not None:
         raise ValueError("ntfy server URL must not contain credentials")
     if parts.query or parts.fragment or "?" in server or "#" in server:
@@ -111,7 +121,7 @@ def _validate_server(server, allow_http):
 
 
 def _is_loopback(host):
-    if not host:
+    if not host or "%" in host:
         return False
     if host.lower() in _LOOPBACK_NAMES:
         return True
@@ -205,7 +215,9 @@ class NtfySender(object):
     `send` makes up to `attempts` tries. Connection errors, timeouts, HTTP 429
     and 5xx responses are retried after `backoff * 2**n` seconds, capped at
     `max_backoff`; a numeric `Retry-After` on a 429 replaces the computed wait,
-    capped the same way. Other responses fail at once. Redirects are not
+    capped the same way. If `sleep` returns a truthy value (such as
+    `threading.Event.wait` when stop is signalled), remaining retries are
+    aborted immediately. Other responses fail at once. Redirects are not
     followed and proxy environment variables are ignored.
     """
 
@@ -243,7 +255,7 @@ class NtfySender(object):
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _NoRedirect(),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            urllib.request.HTTPSHandler(context=_default_ssl_context()),
         )
 
     @property
@@ -286,7 +298,11 @@ class NtfySender(object):
                     self._attempts - 1,
                     delay,
                 )
-                self._sleep(delay)
+                if self._sleep(delay):
+                    _LOG.info("ntfy publish aborted during retry wait")
+                    raise NtfyError(
+                        "ntfy publish aborted: %s" % last.args[0], status=last.status
+                    ) from None
             error, retryable = self._attempt(body, headers)
             if error is None:
                 _LOG.debug("ntfy publish succeeded")

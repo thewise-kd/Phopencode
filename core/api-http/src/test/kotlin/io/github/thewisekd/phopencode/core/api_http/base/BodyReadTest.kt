@@ -1,10 +1,17 @@
 package io.github.thewisekd.phopencode.core.api_http.base
 
 import io.github.thewisekd.phopencode.core.api.ApiError
+import io.github.thewisekd.phopencode.core.api.ApiException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -15,7 +22,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.builtins.serializer
 import mockwebserver3.MockResponse
+import mockwebserver3.MockResponseBody
+import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
+import okhttp3.Call
+import okhttp3.Dispatcher
+import okhttp3.MediaType
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
+import okio.BufferedSink
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 
 /** A body still arriving when the transport closes ends the call with Closed, error body or not. */
 class BodyReadTest {
@@ -83,6 +103,173 @@ class BodyReadTest {
                     .build(),
             )
             assertEquals(ApiError.Conflict(null), apiError { t.transport.execute(info) })
+        }
+    }
+
+    private class TestFatalError : Error("synthetic error")
+
+    private fun chunkedBody(payload: String): MockResponse = MockResponse.Builder()
+        .code(200)
+        .chunkedBody(payload, 17)
+        .build()
+
+    @Test
+    fun `2xx bodies at the response byte cap succeed and one byte over fails as MalformedResponse`() = runTest {
+        val cap = 128L
+        val exact = "a".repeat(cap.toInt())
+        val over = "a".repeat(cap.toInt() + 1)
+        TestServer(maxResponseBytes = cap).use { t ->
+            // Fixed Content-Length at cap passes; one byte over fails.
+            t.enqueue(status = 200, body = exact)
+            assertEquals(exact, t.transport.execute(info).body.decodeToString())
+            t.enqueue(status = 200, body = over)
+            val fixed = assertFailsWith<ApiException> { t.transport.execute(info) }
+            assertEquals(ApiError.MalformedResponse, fixed.error)
+            assertTrue(fixed.responseTooLarge)
+
+            // Chunked (unknown Content-Length) at cap passes; one byte over fails.
+            t.server.enqueue(chunkedBody(exact))
+            assertEquals(exact, t.transport.execute(info).body.decodeToString())
+            t.server.enqueue(chunkedBody(over))
+            val chunked = assertFailsWith<ApiException> { t.transport.execute(info) }
+            assertEquals(ApiError.MalformedResponse, chunked.error)
+            assertTrue(chunked.responseTooLarge)
+        }
+    }
+
+    @Test
+    fun `an unbounded streaming 2xx body fails fast as MalformedResponse instead of filling memory`() = runTest {
+        val cap = 1024L
+        val bytesWritten = java.util.concurrent.atomic.AtomicLong()
+        TestServer(maxResponseBytes = cap).use { t ->
+            t.server.enqueue(
+                MockResponse.Builder()
+                    .code(200)
+                    .body(
+                        object : MockResponseBody {
+                            override val contentLength: Long = -1L
+
+                            override fun writeTo(sink: BufferedSink) {
+                                val chunk = ByteArray(4096) { 'x'.code.toByte() }
+                                // Would write 400 MiB if unbounded; cancellation stops it early.
+                                repeat(100_000) {
+                                    sink.write(chunk)
+                                    sink.flush()
+                                    bytesWritten.addAndGet(chunk.size.toLong())
+                                }
+                            }
+                        },
+                    )
+                    .build(),
+            )
+            val error = withContext(Dispatchers.IO) {
+                withTimeout(5_000) { apiError { t.transport.execute(info) } }
+            }
+            assertEquals(ApiError.MalformedResponse, error)
+            assertTrue(bytesWritten.get() < 10L * 1024 * 1024, "stream was not aborted early: ${bytesWritten.get()} bytes")
+        }
+    }
+
+    @Test
+    fun `the default transport accepts 16 MiB and aborts a response one byte over`() = runTest {
+        val cap = 16L * 1024 * 1024
+        assertEquals(cap, HttpTransport.DEFAULT_MAX_RESPONSE_BYTES)
+        fun body(size: Long) = object : MockResponseBody {
+            override val contentLength = size
+
+            override fun writeTo(sink: BufferedSink) {
+                val chunk = ByteArray(8192)
+                repeat((size / chunk.size).toInt()) { sink.write(chunk) }
+                sink.write(chunk, 0, (size % chunk.size).toInt())
+            }
+        }
+
+        MockWebServer().use { server ->
+            server.start()
+            val call = AtomicReference<Call>()
+            val transport = HttpTransport(server.url("/"), BasicCredentials(TEST_PASSWORD)) {
+                addInterceptor { chain ->
+                    call.set(chain.call())
+                    chain.proceed(chain.request())
+                }
+            }
+            transport.use {
+                server.enqueue(MockResponse.Builder().body(body(cap)).build())
+                assertEquals(cap, transport.execute(info).body.size.toLong())
+
+                server.enqueue(MockResponse.Builder().body(body(cap + 1)).build())
+                val failure = assertFailsWith<ApiException> { transport.execute(info) }
+                assertEquals(ApiError.MalformedResponse, failure.error)
+                assertTrue(failure.responseTooLarge)
+                assertTrue(call.get().isCanceled(), "the size cap must abort the call")
+            }
+        }
+    }
+
+    @Test
+    fun `normal EOF must match the length declared by a replacement body`() = runTest {
+        for (declared in listOf(1L, 10L)) {
+            TestServer {
+                addInterceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    val body = response.body.source().asResponseBody(contentLength = declared)
+                    response.newBuilder().body(body).build()
+                }
+            }.use { t ->
+                t.enqueue(body = "[]")
+                assertEquals(ApiError.Network, apiError { t.transport.execute(info) }, "declared $declared")
+            }
+        }
+    }
+
+    @Test
+    fun `ReplyCallback does not swallow Error subclasses thrown while reading a response`() = runTest {
+        val boom = TestFatalError()
+        val uncaught = AtomicReference<Throwable?>()
+        val sawUncaught = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "test-error-callback").apply {
+                uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, throwable ->
+                    uncaught.set(throwable)
+                    sawUncaught.countDown()
+                }
+            }
+        }
+        try {
+            TestServer(
+                configure = {
+                    dispatcher(Dispatcher(executor))
+                    addInterceptor { chain ->
+                        val response = chain.proceed(chain.request())
+                        val throwingBody = object : ResponseBody() {
+                            override fun contentType(): MediaType? = response.body.contentType()
+
+                            override fun contentLength(): Long = -1L
+
+                            override fun source(): BufferedSource = object : Source {
+                                override fun read(sink: Buffer, byteCount: Long): Long = throw boom
+
+                                override fun timeout(): Timeout = Timeout.NONE
+
+                                override fun close() = response.body.close()
+                            }.buffer()
+                        }
+                        response.newBuilder().body(throwingBody).build()
+                    }
+                },
+            ).use { t ->
+                t.enqueue(status = 200, body = "{}")
+                val thrown = withContext(Dispatchers.IO) {
+                    withTimeout(5_000) {
+                        assertFailsWith<TestFatalError> { t.transport.execute(info) }
+                    }
+                }
+                assertSame(boom, thrown)
+                assertTrue(sawUncaught.await(5, TimeUnit.SECONDS), "Error should not be swallowed on callback thread")
+                assertSame(boom, uncaught.get())
+            }
+        } finally {
+            executor.shutdownNow()
         }
     }
 }

@@ -11,7 +11,7 @@ import kotlin.time.Duration
  * The scripts are `$$$` raw strings: `$` and `$$` are the shell's, `$$$` is Kotlin's.
  */
 internal object StartScript {
-    /** The longest ready line the script reports; a longer one is cut and so refused. */
+    /** Maximum raw ready line in UTF-8 bytes; never accept a cut prefix. */
     const val MAX_READY_CHARS = 512
 
     /**
@@ -81,6 +81,48 @@ internal object StartScript {
     """.trimIndent() + "\n"
 
     /**
+     * A launcher can exit leaving its children behind. Do not stop a dead PID or trust a group
+     * number alone: verify a live member in the launcher's setsid session and group still has
+     * this launch's log open. Compare against the supervisor's descriptor, never a pathname
+     * another start can unlink or replace. Recheck before escalation. Without proof, send no signal.
+     */
+    private val ORPHAN_CLEANUP: String = $$$"""
+        launcher_alive() {
+          # Signal zero also succeeds for an exited launcher awaiting reaping.
+          kill -0 "$pid" 2>/dev/null || return 1
+          launcher_state=
+          while read -r key value rest; do
+            if [ "$key" = State: ]; then launcher_state=$value; break; fi
+          done 2>/dev/null < "/proc/$pid/status"
+          if [ -z "$launcher_state" ]; then launcher_state=$(ps -p "$pid" -o stat= 2>/dev/null); fi
+          case $launcher_state in Z*|X*|x*) return 1 ;; esac
+          kill -0 "$pid" 2>/dev/null
+        }
+        launch_group_alive() {
+          [ "$detach" = setsid ] && [ "$pid" -gt 1 ] || return 1
+          [ -f "$log_fd" ] || return 1
+          launcher_alive && return 1
+          kill -0 -- "-$pid" 2>/dev/null || kill -0 "-$pid" 2>/dev/null || return 1
+          members=$(ps -A -o pid= -o pgid= -o sid= 2>/dev/null | awk -v p="$pid" '$2 == p && $3 == p {print $1}')
+          for member in $members; do
+            if [ "/proc/$member/fd/1" -ef "$log_fd" ] || [ "/proc/$member/fd/2" -ef "$log_fd" ]; then return 0; fi
+          done
+          return 1
+        }
+        stop_launch_group() {
+          launch_group_alive || return 0
+          kill -s TERM -- "-$pid" 2>/dev/null || kill -TERM "-$pid" 2>/dev/null || return 0
+          tries=$((3 * per))
+          while [ "$tries" -gt 0 ]; do
+            sleep "$nap"
+            launch_group_alive || return 0
+            tries=$((tries - 1))
+          done
+          kill -s KILL -- "-$pid" 2>/dev/null || kill -KILL "-$pid" 2>/dev/null
+        }
+    """.trimIndent() + "\n"
+
+    /**
      * Starts the server. Arguments: binary, port (empty for the server's default), seconds to wait.
      *
      * 1. Finds the binary: a path is used as given; a bare name is looked up on `PATH`, and for
@@ -98,9 +140,9 @@ internal object StartScript {
      *    group; shells that refuse job control without a terminal (dash) leave it in the wrapper's
      *    group, still a child of init, and [STOP_FUNCTION] then finds its children by walking the
      *    process tree. Its stdin is /dev/null. Its output goes to this start's log through
-     *    descriptor 3, which the wrapper opens before launching and closes after, so the server
-     *    inherits an open file: renaming the log to `server-<pid>.log` once the PID is known cannot
-     *    race the server opening it, and all output lands in the renamed file.
+     *    descriptor 3, opened before launch so renaming the log to `server-<pid>.log` cannot race
+     *    the server opening it. The server inherits only the copies on stdout and stderr. The
+     *    wrapper keeps descriptor 3 until it exits, even if another start sweeps the renamed log.
      * 5. Waits for a line containing `listening on` in that log only, for the server to die, or for
      *    the deadline, and reports one status line. On the deadline it stops the server with
      *    [STOP_FUNCTION]. Only complete lines count: it first counts the newlines in the log, then
@@ -110,11 +152,11 @@ internal object StartScript {
      * Output protocol on stdout, one line each: `phopencode-start-pid=<pid>` as soon as the server
      * runs, then exactly one of `phopencode-start-ready=<the log line>`, `phopencode-start=missing`,
      * `phopencode-start=state-dir`, `phopencode-start=port-in-use`, `phopencode-start=exited` or
-     * `phopencode-start=timeout`. The ready line is cut to [MAX_READY_CHARS], so the whole output
-     * stays far below [ServerStarter.MAX_OUTPUT_BYTES] whatever the server prints. The script
+     * `phopencode-start=timeout`. An oversized ready line becomes a short invalid marker, so
+     * the output stays far below [ServerStarter.MAX_OUTPUT_BYTES] whatever the server prints. The script
      * always exits 0 after a status line.
      */
-    val SCRIPT: String = STOP_FUNCTION + $$$"""
+    val SCRIPT: String = STOP_FUNCTION + ORPHAN_CLEANUP + $$$"""
         umask 077
         bin=$1 port=$2 wait=$3
         case $bin in
@@ -155,7 +197,7 @@ internal object StartScript {
         exec 3>>"$log"
         pid=$( (if [ -z "$detach" ]; then set -m 2>/dev/null; fi
           $detach nohup "$bin" "$@" </dev/null >&3 2>&3 3>&- & echo $!) )
-        exec 3>&-
+        log_fd=/proc/$$/fd/3
         unset OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
         case $pid in ''|*[!0-9]*) echo phopencode-start=exited; exit 0 ;; esac
         echo "phopencode-start-pid=$pid"
@@ -168,17 +210,30 @@ internal object StartScript {
         if sleep 0.1 2>/dev/null; then nap=0.1 per=10; else nap=1 per=1; fi
         left=$((wait * per))
         while :; do
-          done_lines=$(wc -l < "$log" 2>/dev/null | tr -cd 0-9)
+          done_lines=$(wc -l 2>/dev/null < "$log" | tr -cd 0-9)
           line=
           if [ "${done_lines:-0}" -gt 0 ]; then
-            line=$(sed -n "1,${done_lines}{/listening on /{p;q;};}" "$log" 2>/dev/null | cut -c1-$$${MAX_READY_CHARS})
+            # Match on a copy stripped as in ANSI_ESCAPE, but bound and forward the original.
+            line=$(LC_ALL=C awk -v last="$done_lines" -v max=$$${MAX_READY_CHARS} '
+              {
+                text=$0
+                gsub(/(\033\[|\302\233)[0-?]*[ -\/]*[@-~]|\033\][^\007\033]*(\007|\033\\)|\033[ -\/]+[@-~]|\033[@-Z\\^_a-z~]/, "", text)
+                if (index(text, "listening on ")) {
+                  print (length($0) > max ? "overflow" : $0)
+                  exit
+                }
+                if (NR >= last) exit
+              }' 2>/dev/null < "$log")
           fi
-          if [ -n "$line" ]; then printf 'phopencode-start-ready=%s\n' "$line"; exit 0; fi
-          if ! kill -0 "$pid" 2>/dev/null; then
+          if ! launcher_alive; then
+            stop_launch_group
+            # The path may now name another file. Prefer the retained log if it can be reopened.
+            if ( : 2>/dev/null < "$log_fd" ); then log=$log_fd; fi
             if grep -Eiq 'eaddrinuse|address already in use|port.*in use' "$log" 2>/dev/null
             then echo phopencode-start=port-in-use; else echo phopencode-start=exited; fi
             exit 0
           fi
+          if [ -n "$line" ]; then printf 'phopencode-start-ready=%s\n' "$line"; exit 0; fi
           if [ "$left" -le 0 ]; then
             phopencode_stop "$pid"
             echo phopencode-start=timeout; exit 0
@@ -232,6 +287,14 @@ internal object StartScript {
     private const val MILLIS = 1000L
 
     /**
+     * ECMA-48 / ANSI terminal escape sequences (CSI, C1 CSI, OSC terminated by BEL or ST, and
+     * 2-byte/nF escapes excluding unterminated CSI/OSC openers) stripped before parsing the ready line.
+     */
+    private val ANSI_ESCAPE = Regex(
+        """\u001B\[[0-?]*[ -/]*[@-~]|\u009B[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\u001B[ -/]+[@-~]|\u001B[@-Z\\^_a-z~]""",
+    )
+
+    /**
      * Matches the ready line of opencode 2 (`server listening on <url>`) and 1
      * (`opencode server listening on <url>`) with a URL that is plain HTTP on 127.0.0.1 and nothing
      * else; an optional trailing slash is accepted.
@@ -243,7 +306,9 @@ internal object StartScript {
      * the port is out of range, or it differs from [expected] when one was requested.
      */
     fun readyPort(line: String, expected: Int?): Int? {
-        val match = READY.matchEntire(line.trim()) ?: return null
+        if (line.encodeToByteArray().size > MAX_READY_CHARS) return null
+        val clean = ANSI_ESCAPE.replace(line, "").trim()
+        val match = READY.matchEntire(clean) ?: return null
         val port = match.groupValues[1].toInt()
         if (port !in 1..65535) return null
         if (expected != null && port != expected) return null

@@ -120,4 +120,42 @@ class SseParserTest {
         assertFalse("secret-file-content" in printed, printed)
         assertTrue("19" in printed, printed)
     }
+
+    @Test
+    fun `reset replaces the buffer after a large event so memory is not pinned`() {
+        val parser = SseParser(maxEventBytes = 256 * 1024)
+        val bigPayload = "a".repeat(SseParser.MAX_RETAINED_BUFFER_CHARS * 4)
+        assertNull(parser.feed("id: 42"))
+        assertNull(parser.feed("data: $bigPayload"))
+        assertTrue(parser.bufferCapacity > SseParser.MAX_RETAINED_BUFFER_CHARS)
+
+        val dispatched = parser.feed("")
+        assertEquals(SseEvent(null, "42", bigPayload), dispatched)
+        assertTrue(
+            parser.bufferCapacity <= SseParser.MAX_RETAINED_BUFFER_CHARS,
+            "buffer capacity remained ${parser.bufferCapacity}",
+        )
+
+        // Subsequent small events still parse cleanly and keep lastId.
+        assertNull(parser.feed("data: small"))
+        assertEquals(SseEvent(null, "42", "small"), parser.feed(""))
+        assertTrue(parser.bufferCapacity <= SseParser.MAX_RETAINED_BUFFER_CHARS)
+    }
+
+    @Test
+    fun `reset also shrinks the buffer when an oversized event fails`() {
+        val limit = SseParser.MAX_RETAINED_BUFFER_CHARS * 3
+        val parser = SseParser(maxEventBytes = limit)
+        assertNull(parser.feed("data: " + "a".repeat(SseParser.MAX_RETAINED_BUFFER_CHARS * 2)))
+        assertTrue(parser.bufferCapacity > SseParser.MAX_RETAINED_BUFFER_CHARS)
+
+        val failure = assertFailsWith<ApiException> {
+            parser.feed("data: " + "b".repeat(SseParser.MAX_RETAINED_BUFFER_CHARS * 2))
+        }
+        assertEquals(ApiError.MalformedResponse, failure.error)
+        assertTrue(
+            parser.bufferCapacity <= SseParser.MAX_RETAINED_BUFFER_CHARS,
+            "buffer capacity remained ${parser.bufferCapacity}",
+        )
+    }
 }

@@ -6,8 +6,6 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.assertTouchHeightIsAtLeast
-import androidx.compose.ui.test.assertTouchWidthIsAtLeast
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -119,7 +117,8 @@ class ConsolePanelBehaviorTest {
         }
         compose.onNodeWithTag(ConsoleTags.filter(null)).performClick()
 
-        assertEquals(ConsoleLevel.entries.map { PageIntent.FilterConsole(it) } + PageIntent.FilterConsole(null), sent)
+        val expected: List<PageIntent> = ConsoleLevel.entries.map { PageIntent.FilterConsole(it) } + PageIntent.FilterConsole(null)
+        assertEquals(expected, sent)
     }
 
     @Test
@@ -156,9 +155,10 @@ class ConsolePanelBehaviorTest {
         val tags = listOf(ConsoleTags.BUTTON, ConsoleTags.HIDE, ConsoleTags.CLEAR, ConsoleTags.filter(null)) +
             ConsoleLevel.entries.map { ConsoleTags.filter(it) }
         tags.forEach { tag ->
-            compose.onNodeWithTag(tag)
-                .assertTouchWidthIsAtLeast(48.dp)
-                .assertTouchHeightIsAtLeast(48.dp)
+            val node = compose.onNodeWithTag(tag).fetchSemanticsNode()
+            val bounds = node.touchBoundsInRoot
+            val minimum = with(node.layoutInfo.density) { 48.dp.roundToPx() }
+            assertTrue(bounds.width >= minimum && bounds.height >= minimum, "$tag touch bounds: $bounds")
         }
     }
 

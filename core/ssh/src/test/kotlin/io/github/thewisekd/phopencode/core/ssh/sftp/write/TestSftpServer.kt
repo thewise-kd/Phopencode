@@ -7,6 +7,7 @@ import java.io.IOException
 import java.nio.file.CopyOption
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.io.path.ExperimentalPathApi
@@ -47,13 +48,19 @@ internal class TestSftpServer(
     var sftpHome: String? = null
 
     private val requests = AtomicInteger()
+    private val requestsByType = ConcurrentHashMap<Int, AtomicInteger>()
     private val handles = AtomicInteger()
     private val subsystems = AtomicInteger()
     val extensions: MutableList<String> = CopyOnWriteArrayList()
 
+    @Volatile
+    var onRequest: (type: Int) -> Unit = {}
+
     private val listener = object : SftpEventListener {
         override fun received(session: ServerSession, type: Int, id: Int) {
             requests.incrementAndGet()
+            requestsByType.computeIfAbsent(type) { AtomicInteger() }.incrementAndGet()
+            onRequest(type)
         }
 
         override fun initialized(session: ServerSession, version: Int) {
@@ -99,6 +106,9 @@ internal class TestSftpServer(
 
     /** SFTP requests received so far, on every session. */
     fun requestCount(): Int = requests.get()
+
+    /** SFTP requests of one packet type, such as `SftpConstants.SSH_FXP_READDIR`. */
+    fun requests(type: Int): Int = requestsByType[type]?.get() ?: 0
 
     /** File and folder handles open now, on every session. */
     fun openHandles(): Int = handles.get()

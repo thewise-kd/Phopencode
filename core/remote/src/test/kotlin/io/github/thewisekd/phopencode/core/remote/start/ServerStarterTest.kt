@@ -140,18 +140,52 @@ class ServerStarterTest {
     fun `port in use`() = runTest {
         givenStart { stdout("phopencode-start-pid=4321\nphopencode-start=port-in-use\n"); exit(0) }
         assertIs<ServerStartException.PortInUse>(runCatching { starter.start(password(), options) }.exceptionOrNull())
+        assertEquals(listOf(StartScript.startCommand(options)), exec.executions.map { it.command })
     }
 
     @Test
     fun `server exits`() = runTest {
         givenStart { stdout("phopencode-start-pid=4321\nphopencode-start=exited\n"); exit(0) }
         assertIs<ServerStartException.Exited>(runCatching { starter.start(password(), options) }.exceptionOrNull())
+        assertEquals(listOf(StartScript.startCommand(options)), exec.executions.map { it.command })
     }
 
     @Test
     fun `script timeout`() = runTest {
         givenStart { stdout("phopencode-start-pid=4321\nphopencode-start=timeout\n"); exit(0) }
         assertIs<ServerStartException.Timeout>(runCatching { starter.start(password(), options) }.exceptionOrNull())
+        assertEquals(listOf(StartScript.startCommand(options)), exec.executions.map { it.command })
+    }
+
+    @Test
+    fun `disconnect right after terminal exited status still skips stop`() = runTest {
+        givenStart {
+            stdout("phopencode-start-pid=4321\nphopencode-start=exited\n")
+            throw SshException.Disconnected()
+        }
+        assertIs<SshException.Disconnected>(runCatching { starter.start(password(), options) }.exceptionOrNull())
+        assertEquals(listOf(StartScript.startCommand(options)), exec.executions.map { it.command })
+    }
+
+    @Test
+    fun `state-dir failure after launch still stops the server`() = runTest {
+        givenStart { stdout("phopencode-start-pid=4321\nphopencode-start=state-dir\n"); exit(0) }
+        givenStop(4321)
+        assertIs<ServerStartException.StateNotWritten>(runCatching { starter.start(password(), options) }.exceptionOrNull())
+        assertEquals(listOf(StartScript.startCommand(options), StartScript.stopCommand(4321)), exec.executions.map { it.command })
+    }
+
+    @Test
+    fun `starts when the ready line contains ANSI color escapes`() = runTest {
+        givenStart {
+            stdout("phopencode-start-pid=4321\nphopencode-start-ready=\u001B[32mserver listening on http://127.0.0.1:4096\u001B[0m\n")
+            exit(0)
+        }
+        givenStateWritten()
+
+        val started = starter.start(password(), options)
+
+        assertEquals(StartedServer("http://127.0.0.1:4096", 4096, 4321), started)
     }
 
     @Test
@@ -319,15 +353,17 @@ class ServerStarterTest {
     @Test
     fun `the server inherits a log opened before launch, so renaming it cannot race`() {
         val launch = StartScript.SCRIPT.lines().first { "nohup" in it }
-        assertTrue(">&3 2>&3" in launch, launch)
+        assertTrue(">&3 2>&3 3>&-" in launch, launch)
         assertFalse("\$log" in launch, launch)
         assertTrue("exec 3>>\"\$log\"" in StartScript.SCRIPT)
-        assertTrue(StartScript.SCRIPT.indexOf("exec 3>&-") < StartScript.SCRIPT.indexOf("mv -f -- \"\$log\""))
     }
 
     @Test
-    fun `the script prints only a bounded ready line`() {
-        assertTrue("cut -c1-${StartScript.MAX_READY_CHARS}" in StartScript.SCRIPT)
+    fun `only bounded ready lines are accepted even after stripping decorations`() {
+        val ready = "server listening on http://127.0.0.1:4096"
+        val atLimit = "\u001B]" + "x".repeat(StartScript.MAX_READY_CHARS - ready.length - 3) + "\u0007" + ready
+        assertEquals(4096, StartScript.readyPort(atLimit, null))
+        assertEquals(null, StartScript.readyPort(" $atLimit", null))
         assertTrue(StartScript.MAX_READY_CHARS < ServerStarter.MAX_OUTPUT_BYTES / 4)
     }
 

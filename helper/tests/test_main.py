@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import queue
+import selectors
 import shutil
 import signal
 import socket
@@ -25,6 +26,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from notifyd import ntfy, rules, sse
 
@@ -464,6 +466,31 @@ class MainLoopTest(MainLoopBase):
         self.assertEqual(self.result.get("code"), 0)
         self.finish()
 
+    def test_shutdown_aborts_ntfy_retries_without_firing_remaining_attempts(self):
+        server = self.opencode()
+        write_config(self.config_path, server.url)
+        self.ntfy.statuses = [503] * 5
+
+        real_sender = ntfy.NtfySender
+
+        def local_sender(*args, **kwargs):
+            # Keep the production sender's sleep callback and retry policy.
+            kwargs.update(server=self.ntfy.url, allow_http=ntfy.ALLOW_HTTP_FOR_TESTS_ONLY,
+                          backoff=10.0, max_backoff=10.0)
+            return real_sender(*args, **kwargs)
+
+        with patch.object(ntfy, "NtfySender", local_sender):
+            self.start(sender_factory=None)  # use _default_sender
+            self.assertTrue(wait_for(lambda: server.connections() == [200]))
+            server.events.put(form_event())
+            self.assertTrue(wait_for(lambda: "retry 1 of" in self.stderr.getvalue()))
+        self.assertEqual(self.ntfy.count(), 1)
+        started = time.monotonic()
+        self.assertEqual(self.finish(), 0)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertIn("notification send aborted on shutdown", self.stderr.getvalue())
+        self.assertEqual(self.ntfy.count(), 1)
+
 
 class StartupTest(unittest.TestCase):
     def setUp(self):
@@ -713,7 +740,17 @@ class SignalTest(unittest.TestCase):
     def test_sigterm_while_there_is_no_server(self):
         write_config(self.config_path, "http://127.0.0.1:%d" % free_port())
         proc = self.spawn()
-        time.sleep(1.0)
+        deadline = time.monotonic() + WAIT
+        stderr = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stderr, selectors.EVENT_READ)
+            while b"notifyd started" not in stderr:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    self.fail("timed out waiting for notifyd to start")
+                chunk = os.read(proc.stderr.fileno(), 4096)
+                self.assertTrue(chunk, "notifyd closed stderr before startup")
+                stderr.extend(chunk)
         self.assertIsNone(proc.poll())
         proc.send_signal(signal.SIGTERM)
         proc.communicate(timeout=WAIT)
