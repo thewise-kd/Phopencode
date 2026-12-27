@@ -311,7 +311,15 @@ class SyncBufferAndStatusTest {
     }
 
     @Test
-    fun `live writes after the snapshot compare by the last accepted event rather than both maxima`() = runTest {
+    fun `live writes compare by the last accepted event without a fetched watermark`() = runTest {
+        val f = SyncFixture()
+        f.start(backgroundScope)
+        runCurrent()
+        assertLiveOrder(f)
+    }
+
+    @Test
+    fun `live writes compare by the last accepted event with a fetched watermark`() = runTest {
         val f = SyncFixture()
         f.client.control.stall()
         f.start(backgroundScope)
@@ -320,6 +328,10 @@ class SyncBufferAndStatusTest {
         runCurrent()
         f.client.control.resume()
         runCurrent()
+        assertLiveOrder(f)
+    }
+
+    private fun TestScope.assertLiveOrder(f: SyncFixture) {
         assertEquals(SyncPhase.Live, f.phase)
         assertEquals(SessionStatus.Idle, f.session.status)
 
@@ -329,9 +341,15 @@ class SyncBufferAndStatusTest {
         f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_end", 11, 40)))
         runCurrent()
         assertEquals(SessionStatus.Idle, f.session.status)
+        f.emit(ServerEvent.ExecutionStarted(SESSION, meta("evt_delayed_start", 35)))
+        runCurrent()
+        assertEquals(SessionStatus.Idle, f.session.status)
         f.emit(ServerEvent.ExecutionStarted(SESSION, meta("evt_next", 50)))
         runCurrent()
         assertEquals(SessionStatus.Running, f.session.status)
+        f.emit(ServerEvent.ExecutionSucceeded(SESSION, durableMeta("evt_next_end", 9, 55)))
+        runCurrent()
+        assertEquals(SessionStatus.Idle, f.session.status)
     }
 
     private fun TestScope.restartFirstFetch(
