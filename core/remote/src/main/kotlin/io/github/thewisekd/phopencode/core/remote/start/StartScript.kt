@@ -99,8 +99,10 @@ internal object StartScript {
             esac
           done 2>/dev/null < "/proc/$pid/status"
           if [ -z "$launcher_state" ]; then
-            # Some non-Linux ps implementations support stat but not nlwp.
-            set -- $(ps -p "$pid" -o stat= -o nlwp= 2>/dev/null || ps -p "$pid" -o stat= 2>/dev/null)
+            # Some ps implementations print stat before failing on nlwp. Discard that partial row.
+            launcher_info=$(ps -p "$pid" -o stat= -o nlwp= 2>/dev/null) ||
+              launcher_info=$(ps -p "$pid" -o stat= 2>/dev/null)
+            set -- $launcher_info
             launcher_state=${1-} launcher_threads=${2-}
           fi
           case $launcher_state:$launcher_threads in

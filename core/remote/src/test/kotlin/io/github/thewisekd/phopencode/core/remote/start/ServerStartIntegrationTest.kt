@@ -220,12 +220,14 @@ class ServerStartIntegrationTest {
     }
 
     @Test
-    fun `an unreaped launcher cannot report ready or prevent verified child cleanup`() {
+    fun `procfs detects an unreaped launcher and permits verified cleanup without ps pid queries`() {
+        stubPidQuery("exit 1")
         checkUnreapedLauncher(StartScript.startCommand(ServerStartOptions(timeout = 3.seconds)))
     }
 
     @Test
     fun `ps detects an unreaped launcher when its status file is unavailable`() {
+        hideThreadFlag()
         checkUnreapedLauncher(startWithoutStatus())
     }
 
@@ -235,12 +237,19 @@ class ServerStartIntegrationTest {
         checkUnreapedLauncher(startWithoutStatus())
     }
 
-    private fun hideThreadCounts() {
+    private fun hideThreadCounts() = stubPidQuery("""case "$*" in *nlwp*) exit 1 ;; esac""")
+
+    private fun hideThreadFlag() = stubPidQuery("""/usr/bin/ps "$@" | tr -d l; exit""")
+
+    /** Keep ps -A available for group verification. */
+    private fun stubPidQuery(script: String) {
         val ps = server.bin.resolve("ps")
         ps.writeText(
             $$$"""
             #!/bin/sh
-            case "$*" in *nlwp*) exit 1 ;; esac
+            if [ "$1" = -p ]; then
+              $$$script
+            fi
             exec /usr/bin/ps "$@"
             """.trimIndent(),
         )
@@ -273,18 +282,26 @@ class ServerStartIntegrationTest {
     }
 
     @Test
-    fun `a worker still serves after the launcher main thread exits`() {
+    fun `procfs recognizes a serving worker without ps pid queries`() {
+        stubPidQuery("exit 1")
         checkServingWorker(StartScript.startCommand(ServerStartOptions(timeout = 3.seconds)))
     }
 
     @Test
-    fun `ps recognizes a serving worker even when its leader is a zombie`() {
+    fun `ps thread count identifies a serving worker without the multithreaded flag`() {
+        hideThreadFlag()
         checkServingWorker(startWithoutStatus())
     }
 
     @Test
     fun `a ps without thread counts can still flag a multithreaded launcher`() {
         hideThreadCounts()
+        checkServingWorker(startWithoutStatus())
+    }
+
+    @Test
+    fun `the stat retry discards partial output from a failed thread count query`() {
+        stubPidQuery("""case "$*" in *nlwp*) /usr/bin/ps -p "$2" -o stat=; exit 1 ;; esac""")
         checkServingWorker(startWithoutStatus())
     }
 
