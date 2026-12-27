@@ -11,8 +11,10 @@ Standard library only; runs on Python 3.9.
 """
 import base64
 import http.client
+import ipaddress
 import json
 import logging
+import re
 import socket
 import ssl
 import threading
@@ -43,6 +45,7 @@ DEFAULT_MAX_EVENT_BYTES = 8 * 1024 * 1024
 _LINE_OVERHEAD = len("\ufeffdata: ".encode("utf-8"))
 _BOM = "\ufeff"
 _RETRYABLE_STATUSES = frozenset({408, 429})
+_URL_UNSAFE = re.compile(r"[\x00-\x20\x7f\\]")
 
 
 class SseError(Exception):
@@ -252,11 +255,34 @@ class _Secret:
     __str__ = __repr__
 
 
+class _LocalhostConnection(http.client.HTTPConnection):
+    """Keep localhost for Host, but dial only trusted literals in the system's order."""
+
+    def connect(self) -> None:
+        # Different services can listen on the same port on IPv4 and IPv6. Never add a
+        # fallback the resolver didn't return, or try a duplicate more than once.
+        remaining = {
+            (socket.AF_INET, ("127.0.0.1", self.port)),
+            (socket.AF_INET6, ("::1", self.port, 0, 0)),
+        }
+        last_error = OSError("no trusted localhost address")
+        for family, _, _, _, address in socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM):
+            if (family, address) not in remaining:
+                continue
+            remaining.remove((family, address))
+            try:
+                self.sock = socket.create_connection((address[0], self.port), self.timeout)
+                return
+            except OSError as error:
+                last_error = error
+        raise last_error
+
+
 class SseClient:
     """Reads `GET /api/event` of one opencode server, with Basic auth and reconnects.
 
-    `base_url` is `http(s)://host:port` with an optional path prefix and no credentials, query or
-    fragment. `types` lists the event types wanted: they are sent as `types` query parameters and
+    `base_url` is an `https` URL (or `http` on a loopback host) with an optional path prefix and
+    no credentials, query or fragment. `types` lists the event types wanted: they are sent as `types` query parameters and
     only those are yielded (the server also sends `server.connected`, which is dropped unless
     listed). Empty or None means every type.
 
@@ -423,8 +449,10 @@ class SseClient:
 
     def _new_connection(self) -> http.client.HTTPConnection:
         if self._scheme == "https":
-            context = self._ssl_context or ssl.create_default_context()
+            context = self._ssl_context if self._ssl_context is not None else _default_ssl_context()
             return http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout, context=context)
+        if self._host == "localhost":
+            return _LocalhostConnection(self._host, self._port, timeout=self._timeout)
         return http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
 
     def _open(self, conn: http.client.HTTPConnection) -> http.client.HTTPResponse:
@@ -471,11 +499,13 @@ class _LineReader:
     """
 
     _CHUNK = 64 * 1024
+    _CR = ord(b"\r")
+    _LF = ord(b"\n")
 
     def __init__(self, response: http.client.HTTPResponse, limit: int):
         self._response = response
         self._limit = limit
-        self._buffer = b""
+        self._buffer = bytearray()
         self._scanned = 0  # bytes of the buffer known to hold no line end
         self._skip_lf = False  # the last line ended in CR, so a leading LF belongs to it
 
@@ -483,23 +513,23 @@ class _LineReader:
         """One line without its ending; None at the end of the body."""
         while True:
             if self._skip_lf and self._buffer:
-                if self._buffer[:1] == b"\n":
-                    self._buffer = self._buffer[1:]
+                if self._buffer[0] == self._LF:
+                    del self._buffer[:1]
                 self._skip_lf = False
             end = self._find_end()
             if end >= 0:
-                line = self._buffer[:end]
-                terminator = self._buffer[end:end + 1]
-                self._buffer = self._buffer[end + 1:]
+                line = self._buffer[:end].decode("utf-8", "replace")
+                self._skip_lf = self._buffer[end] == self._CR
+                del self._buffer[:end + 1]
                 self._scanned = 0
-                self._skip_lf = terminator == b"\r"
-                return line.decode("utf-8", "replace")
+                return line
             if len(self._buffer) > self._limit:
+                self._buffer.clear()
                 raise SseError("event too large")
             chunk = self._read()
             if not chunk:
                 return None
-            self._buffer += chunk
+            self._buffer.extend(chunk)
 
     def _find_end(self) -> int:
         buffer = self._buffer
@@ -523,10 +553,31 @@ class _LineReader:
             raise _io_error(error) from None
 
 
+def _default_ssl_context() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+def _is_loopback(host: str) -> bool:
+    if not host or "%" in host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _parse_base_url(base_url: str):
     """Returns (scheme, host, port, path prefix). Errors never repeat the URL: it may hold a secret."""
     if not isinstance(base_url, str):
         raise ValueError("base_url must be text")
+    if not base_url.isascii():
+        raise ValueError("base_url must be ASCII")
+    if _URL_UNSAFE.search(base_url):
+        raise ValueError("base_url must not contain spaces or control characters")
     try:
         parts = urlsplit(base_url)
         port = parts.port
@@ -535,10 +586,14 @@ def _parse_base_url(base_url: str):
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError("base_url must use http or https")
-    if "@" in parts.netloc:
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         raise ValueError("base_url must not hold credentials")
     if not parts.hostname:
         raise ValueError("base_url has no host")
+    if scheme == "http" and not _is_loopback(parts.hostname):
+        raise ValueError("base_url must use https for non-loopback hosts")
+    if port is not None and port == 0:
+        raise ValueError("base_url has an invalid port")
     if parts.query or parts.fragment or "?" in base_url or "#" in base_url:
         raise ValueError("base_url must not have a query or fragment")
     if port is None:

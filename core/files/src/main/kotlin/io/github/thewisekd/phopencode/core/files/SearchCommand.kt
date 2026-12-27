@@ -16,6 +16,7 @@ import io.github.thewisekd.phopencode.core.ssh.quote.ShellQuote
  * `--`, so neither a leading `-` nor any shell syntax in them has an effect.
  */
 internal object SearchCommand {
+    const val MARKER_PREFIX = "phopencode-search="
     const val RG = "rg"
     const val GREP = "grep"
     const val HEAD = "head"
@@ -27,12 +28,12 @@ internal object SearchCommand {
         val head = ShellQuote.join(listOf("head", "-c", query.maxOutputBytes.toString()))
         // The status after a pipeline is its last stage's: head's.
         val capped = { tool: String, name: String ->
-            "{ $tool 2>/dev/null; echo \"$name \$?\" >&2; } | $head 2>/dev/null; echo \"$HEAD \$?\" >&2"
+            "{ $tool 2>/dev/null; echo \"$MARKER_PREFIX$name \$?\" >&2; } | $head 2>/dev/null; echo \"$MARKER_PREFIX$HEAD \$?\" >&2"
         }
-        return "if ! command -v head >/dev/null 2>&1; then echo $NONE >&2; " +
+        return "if ! command -v head >/dev/null 2>&1; then echo $MARKER_PREFIX$NONE >&2; " +
             "elif command -v rg >/dev/null 2>&1; then ${capped(rg, RG)}; " +
             "elif command -v grep >/dev/null 2>&1; then ${capped(grep, GREP)}; " +
-            "else echo $NONE >&2; fi"
+            "else echo $MARKER_PREFIX$NONE >&2; fi"
     }
 
     private fun ripgrep(directory: String, query: ContentQuery): List<String> = buildList {
@@ -84,28 +85,46 @@ internal object SearchCommand {
         data object Unknown : Outcome
     }
 
-    /** Reads the markers; a missing or garbled one is [Outcome.Unknown]. */
+    /**
+     * Reads the [MARKER_PREFIX] markers on stderr, ignoring unrelated lines such as shell-startup
+     * warnings. A missing, duplicate, or garbled marker is [Outcome.Unknown].
+     */
     fun outcome(stderr: ByteArray): Outcome {
         val lines = stderr.decodeToString().lines().map { it.trim() }.filter { it.isNotEmpty() }
-        if (NONE in lines) return Outcome.Unavailable
+        var unavailable = false
         var tool: SearchTool? = null
         var status: Int? = null
         var headStatus: Int? = null
-        lines.forEach { line ->
-            val parts = line.split(' ')
-            val value = parts.getOrNull(1)?.toIntOrNull()
-            if (parts.size != 2 || value == null) return Outcome.Unknown
+        for (line in lines) {
+            if (!line.startsWith(MARKER_PREFIX)) continue
+            val body = line.removePrefix(MARKER_PREFIX)
+            if (body == NONE) {
+                if (unavailable) return Outcome.Unknown
+                unavailable = true
+                continue
+            }
+            val parts = body.split(' ')
+            if (parts.size != 2 || parts[1].any { it !in '0'..'9' }) return Outcome.Unknown
+            val value = parts[1].toIntOrNull() ?: return Outcome.Unknown
             when (parts[0]) {
-                RG -> tool = SearchTool.Ripgrep
-                GREP -> tool = SearchTool.Grep
+                RG -> {
+                    if (tool != null) return Outcome.Unknown
+                    tool = SearchTool.Ripgrep
+                    status = value
+                }
+                GREP -> {
+                    if (tool != null) return Outcome.Unknown
+                    tool = SearchTool.Grep
+                    status = value
+                }
                 HEAD -> {
+                    if (headStatus != null) return Outcome.Unknown
                     headStatus = value
-                    return@forEach
                 }
                 else -> return Outcome.Unknown
             }
-            status = value
         }
+        if (unavailable) return if (tool == null && headStatus == null) Outcome.Unavailable else Outcome.Unknown
         return Outcome.Ran(tool ?: return Outcome.Unknown, status ?: return Outcome.Unknown, headStatus ?: return Outcome.Unknown)
     }
 }

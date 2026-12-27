@@ -28,8 +28,13 @@ import kotlinx.serialization.json.JsonPrimitive
  */
 internal class MalformedEvent : RuntimeException(null, null, false, false)
 
-/** Longest number text read. A JSON number is unbounded, and parsing a huge one costs time. */
+/**
+ * Bounds on numbers read here. [MAX_NUMBER_TEXT] caps parsing time; [MAX_NUMBER_SCALE] (wider than
+ * IEEE-754 `Double`: `5e-324` to `1.8e308`) stops short scientific literals such as `1e-100000000`
+ * from creating a [BigDecimal] whose scale blows up later arithmetic or string conversion.
+ */
 private const val MAX_NUMBER_TEXT = 1_100
+private const val MAX_NUMBER_SCALE = 400
 
 internal fun JsonObject.str(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
@@ -60,7 +65,10 @@ internal fun JsonObject.long(key: String): Long? = numberText(key)?.toLongOrNull
 
 internal fun JsonObject.bigInteger(key: String): BigInteger? = numberText(key)?.toBigIntegerOrNull()
 
-internal fun JsonObject.decimal(key: String): BigDecimal? = numberText(key)?.toBigDecimalOrNull()
+private fun boundedDecimal(text: String): BigDecimal? =
+    text.toBigDecimalOrNull()?.takeIf { it.scale() in -MAX_NUMBER_SCALE..MAX_NUMBER_SCALE }
+
+internal fun JsonObject.decimal(key: String): BigDecimal? = numberText(key)?.let(::boundedDecimal)
 
 internal fun JsonObject.bool(key: String): Boolean? {
     val primitive = get(key) as? JsonPrimitive ?: return null
@@ -95,13 +103,13 @@ private val toDataValueFunction = DeepRecursiveFunction<JsonElement, DataValue> 
 
 internal fun toDataValue(element: JsonElement): DataValue = toDataValueFunction(element)
 
-/** A number too long to read becomes [DataValue.Null]. */
+/** A number outside the text-length or scale bounds becomes [DataValue.Null]. */
 private fun primitiveValue(primitive: JsonPrimitive): DataValue = when {
     primitive is JsonNull -> DataValue.Null
     primitive.isString -> DataValue.Text(primitive.content)
     primitive.content == "true" -> DataValue.Bool(true)
     primitive.content == "false" -> DataValue.Bool(false)
-    else -> numberText(primitive)?.toBigDecimalOrNull()?.let(DataValue::Num) ?: DataValue.Null
+    else -> numberText(primitive)?.let(::boundedDecimal)?.let(DataValue::Num) ?: DataValue.Null
 }
 
 // Shared shapes

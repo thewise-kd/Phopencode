@@ -125,9 +125,9 @@ io.insert-koin:koin-compose-android:4.2.2
 io.insert-koin:koin-compose-viewmodel-android:4.2.2
 io.insert-koin:koin-core-jvm:4.2.2
 io.insert-koin:koin-core-viewmodel-android:4.2.2
-org.bouncycastle:bcpkix-jdk18on:1.84
-org.bouncycastle:bcprov-jdk18on:1.84
-org.bouncycastle:bcutil-jdk18on:1.84
+org.bouncycastle:bcpkix-jdk18on:1.87
+org.bouncycastle:bcprov-jdk18on:1.87
+org.bouncycastle:bcutil-jdk18on:1.87
 org.eclipse.jdt:org.eclipse.jdt.annotation:2.4.100
 org.jetbrains:annotations:23.0.0
 org.jetbrains:markdown-jvm:0.7.17

@@ -3,7 +3,7 @@
 The file is one JSON object, UTF-8, at most MAX_FILE_BYTES:
 
     {
-      "server_url": "http://127.0.0.1:4096",   required; http or https, no credentials
+      "server_url": "http://127.0.0.1:4096",   required; https, or http on loopback only, no credentials
       "username": "opencode",                   optional; basic-auth user, default "opencode"
       "password": "<password>",                 required; basic-auth password
       "ntfy_server": "https://ntfy.sh",         optional; https only, default https://ntfy.sh
@@ -21,6 +21,7 @@ and no ConfigError message ever repeats a value read from the file, only field n
 """
 import errno
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -168,7 +169,9 @@ def from_mapping(fields: Mapping[str, Any]) -> Config:
         raise ConfigError("ntfy_topic must be 1 to 64 of A-Z, a-z, 0-9, '_' and '-'")
 
     return Config(
-        server_url=_check_url("server_url", values["server_url"], ("http", "https")),
+        server_url=_check_url(
+            "server_url", values["server_url"], ("http", "https"), http_loopback_only=True
+        ),
         username=username,
         password=Secret(password),
         ntfy_server=_check_url("ntfy_server", values["ntfy_server"], ("https",)),
@@ -304,8 +307,23 @@ def _safe_names(names: List[str]) -> List[str]:
     return safe
 
 
-def _check_url(name: str, value: str, schemes: Tuple[str, ...]) -> str:
+def _is_loopback(host: str) -> bool:
+    if not host or "%" in host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_url(
+    name: str, value: str, schemes: Tuple[str, ...], http_loopback_only: bool = False
+) -> str:
     allowed = " or ".join(schemes)
+    if not value.isascii():
+        raise ConfigError("%s must be ASCII" % name)
     if _URL_UNSAFE.search(value):
         raise ConfigError("%s must not contain spaces or control characters" % name)
     try:
@@ -316,12 +334,15 @@ def _check_url(name: str, value: str, schemes: Tuple[str, ...]) -> str:
         port = None
     if parts is None:
         raise ConfigError("%s is not a valid URL" % name)
-    if parts.scheme.lower() not in schemes:
+    scheme = parts.scheme.lower()
+    if scheme not in schemes:
         raise ConfigError("%s must be an %s URL" % (name, allowed))
     if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         raise ConfigError("%s must not contain credentials" % name)
     if not parts.hostname:
         raise ConfigError("%s must name a host" % name)
+    if http_loopback_only and scheme == "http" and not _is_loopback(parts.hostname):
+        raise ConfigError("%s must use https for non-loopback hosts" % name)
     if port is not None and port == 0:
         raise ConfigError("%s has an invalid port" % name)
     if parts.query or parts.fragment or "?" in value or "#" in value:

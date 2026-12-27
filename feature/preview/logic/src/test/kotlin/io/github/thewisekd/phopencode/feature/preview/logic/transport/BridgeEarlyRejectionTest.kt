@@ -41,7 +41,7 @@ class BridgeEarlyRejectionTest {
         val cookie = bridge.cookie()
         val size = 1024 * 1024
         Client(bridge.origin.bridgePort, timeoutMillis = 10_000).use { client ->
-            client.send("POST /upload HTTP/1.1\r\nHost: x\r\nCookie: $cookie\r\nContent-Length: $size\r\n\r\n")
+            client.send("POST /upload HTTP/1.1\r\nHost: ${bridge.hostHeader()}\r\nCookie: $cookie\r\nContent-Length: $size\r\n\r\n")
             Thread {
                 runCatching {
                     val piece = ByteArray(16 * 1024)

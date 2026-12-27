@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.core.remote.wiring
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
 import io.github.thewisekd.phopencode.core.ssh.quote.ShellQuote
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
@@ -140,11 +141,41 @@ internal class WiringServer : AutoCloseable {
     }
 
     /**
-     * Whether the command line the server received runs [command]: the client's exec hands the
-     * command to a small wrapper as its last word, quoted for `sh`.
+     * Whether the command line the server received runs [command]: either directly, as a legacy
+     * shell-quoted last word, or as the `phopencode-exec <encoded>` token produced by
+     * `ProcessHeader.wrap`.
      */
     private fun runs(received: String, command: String): Boolean =
-        received == command || received.endsWith(" " + ShellQuote.quote(command))
+        received == command ||
+            received.endsWith(" " + ShellQuote.quote(command)) ||
+            decodeWrapped(received) == command
+
+    private fun decodeWrapped(received: String): String? {
+        val marker = " phopencode-exec "
+        val index = received.lastIndexOf(marker)
+        if (index < 0) return null
+        val token = received.substring(index + marker.length)
+        if (token.length < 2 || token.first() != 'x' || token.last() != 'x') return null
+        val bytes = ByteArrayOutputStream(token.length)
+        var i = 1
+        val end = token.length - 1
+        while (i < end) {
+            val c = token[i]
+            if (c == '_') {
+                if (i + 4 >= end || token[i + 1] != '0') return null
+                val d1 = token[i + 2] - '0'
+                val d2 = token[i + 3] - '0'
+                val d3 = token[i + 4] - '0'
+                if (d1 !in 0..7 || d2 !in 0..7 || d3 !in 0..7) return null
+                bytes.write((d1 shl 6) or (d2 shl 3) or d3)
+                i += 5
+            } else {
+                bytes.write(c.code)
+                i++
+            }
+        }
+        return bytes.toByteArray().decodeToString()
+    }
 
     /** Live processes in any group this server started. */
     fun survivors(): List<Long> = LocalProcesses.inGroups(groups.values.flatten().toSet())

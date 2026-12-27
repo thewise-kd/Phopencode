@@ -353,4 +353,36 @@ class ContentSearchShellTest {
         assertTrue(exec.commands.isEmpty())
         assertFalse(top.resolve("pwned").exists())
     }
+
+    @Test
+    fun `content search tolerates unrelated shell-startup lines on stderr`() = runBlocking {
+        tool("head")
+        tool("grep")
+        val dir = folder("noisy")
+        dir.resolve("a.txt").writeText("needle\n")
+        val base = LocalShellExec(top, mapOf("PATH" to bin.toString(), "LC_ALL" to "C.UTF-8"))
+        val noisyExec = object : io.github.thewisekd.phopencode.core.ssh.api.RemoteExec by base {
+            override suspend fun run(
+                request: io.github.thewisekd.phopencode.core.ssh.api.ExecRequest,
+                maxOutputBytes: Long,
+            ): io.github.thewisekd.phopencode.core.ssh.api.ExecResult {
+                val res = base.run(request, maxOutputBytes)
+                val startupNoise = (
+                    "mesg: ttyname failed: Inappropriate ioctl for device\n" +
+                        "bash: warning: setlocale: LC_ALL: cannot change locale\n"
+                    ).encodeToByteArray()
+                return io.github.thewisekd.phopencode.core.ssh.api.ExecResult(
+                    res.stdout,
+                    startupNoise + res.stderr,
+                    res.exitCode,
+                    res.exitSignal,
+                )
+            }
+        }
+        val noisyService = RemoteFileService(sftp, noisyExec, FakeFsApi())
+        val result = noisyService.searchContent(dir.toString(), ContentQuery("needle"))
+        assertEquals(SearchTool.Grep, result.tool)
+        assertEquals(listOf(ContentMatch("$dir/a.txt", 1, "needle")), result.matches)
+        assertFalse(result.incomplete)
+    }
 }

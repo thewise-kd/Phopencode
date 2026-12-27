@@ -24,6 +24,16 @@ internal class Stamp private constructor(private val seq: Long?, private val cre
         else -> null
     }
 
+    /** A snapshot covers both maxima, even when the highest sequence has an earlier timestamp. */
+    fun advanceWatermark(previous: Stamp?): Stamp? {
+        if (seq == null && createdAt == null) return previous
+        if (previous == null) return this
+        return Stamp(
+            seq = if (compareValues(seq, previous.seq) > 0) seq else previous.seq,
+            createdAt = if (compareValues(createdAt, previous.createdAt) > 0) createdAt else previous.createdAt,
+        )
+    }
+
     companion object {
         /** A point known only by its time, such as a message from a fetched list. */
         fun ofTime(at: Instant): Stamp = Stamp(null, at)

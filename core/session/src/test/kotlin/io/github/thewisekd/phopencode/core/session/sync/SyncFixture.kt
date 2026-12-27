@@ -72,6 +72,9 @@ internal class FlakyMessages(private val real: MessageApi) : MessageApi by real 
 
     @Volatile var afterList: (() -> Unit)? = null
 
+    /** Optional override for [list], for scripted pagination tests. */
+    @Volatile var listOverride: ((MessageQuery) -> Page<Message>)? = null
+
     /**
      * Deliveries the server changed, which the fake server cannot store itself: [inbox] answers with
      * them. Pair it with the matching [ServerEvent.InboxDeliveryChanged].
@@ -94,7 +97,8 @@ internal class FlakyMessages(private val real: MessageApi) : MessageApi by real 
             failOn = null
             throw ApiException(error)
         }
-        return real.list(sessionId, query).also {
+        val page = listOverride?.invoke(query) ?: real.list(sessionId, query)
+        return page.also {
             afterList?.let { hook ->
                 afterList = null
                 hook()
@@ -136,6 +140,8 @@ internal class GatedSessions(private val real: SessionApi) : SessionApi by real 
 internal class SyncFixture(
     pageSize: Int = 2,
     maxBuffered: Int = SessionSync.DEFAULT_MAX_BUFFERED,
+    maxPages: Int = SessionSync.DEFAULT_MAX_PAGES,
+    maxMessages: Int = SessionSync.DEFAULT_MAX_MESSAGES,
     events: Flow<ServerEvent>? = null,
 ) {
     val client = FakeOpencodeClient()
@@ -150,6 +156,8 @@ internal class SyncFixture(
         retryDelays = RetryDelays(initial = 1.seconds, max = 4.seconds),
         pageSize = pageSize,
         maxBuffered = maxBuffered,
+        maxPages = maxPages,
+        maxMessages = maxMessages,
     )
 
     init {

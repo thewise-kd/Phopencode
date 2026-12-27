@@ -160,9 +160,9 @@ Foundation at https://www.eclipse.org. The full license text is
 | `io.insert-koin:koin-compose-viewmodel-android` | 4.2.2 | Apache-2.0 |
 | `io.insert-koin:koin-core-jvm` | 4.2.2 | Apache-2.0 |
 | `io.insert-koin:koin-core-viewmodel-android` | 4.2.2 | Apache-2.0 |
-| `org.bouncycastle:bcpkix-jdk18on` | 1.84 | Bouncy Castle Licence (MIT) |
-| `org.bouncycastle:bcprov-jdk18on` | 1.84 | Bouncy Castle Licence (MIT) |
-| `org.bouncycastle:bcutil-jdk18on` | 1.84 | Bouncy Castle Licence (MIT) |
+| `org.bouncycastle:bcpkix-jdk18on` | 1.87 | Bouncy Castle Licence (MIT) |
+| `org.bouncycastle:bcprov-jdk18on` | 1.87 | Bouncy Castle Licence (MIT) |
+| `org.bouncycastle:bcutil-jdk18on` | 1.87 | Bouncy Castle Licence (MIT) |
 | `org.eclipse.jdt:org.eclipse.jdt.annotation` | 2.4.100 | EPL-2.0 |
 | `org.jetbrains:annotations` | 23.0.0 | Apache-2.0 |
 | `org.jetbrains:markdown-jvm` | 0.7.17 | Apache-2.0 |
@@ -208,7 +208,7 @@ Where each text comes from:
 
 - Apache License 2.0: the `LICENSE.txt` the AndroidX artifacts carry.
 - Bouncy Castle Licence (Copyright (c) 2000-2023 The Legion of the Bouncy Castle Inc.): the
-  `org.bouncycastle.LICENSE` class inside `bcprov-jdk18on` 1.84.
+  `org.bouncycastle.LICENSE` class inside `bcprov-jdk18on` 1.87.
 - MIT License (SLF4J) (Copyright (c) 2004-2022 QOS.ch Sarl): `META-INF/LICENSE.txt` inside
   `slf4j-api` 2.0.17.
 - MIT License (JCodings) (Copyright (c) 2025 JRuby Team): `LICENSE.txt` of

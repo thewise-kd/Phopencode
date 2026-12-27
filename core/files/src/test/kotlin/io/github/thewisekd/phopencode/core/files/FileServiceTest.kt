@@ -110,6 +110,16 @@ class FileServiceTest {
     }
 
     @Test
+    fun `downloading a directory fails with NotAFile without writing to the sink`() = runTest {
+        files.addDirectory("$root/dir")
+        files.addSymlink("$root/dir-link", "$root/dir")
+        val sink = ByteArrayOutputStream()
+        assertEquals(FileError.NotAFile, failure { service.download("dir", sink) })
+        assertEquals(FileError.NotAFile, failure { service.download("dir-link", sink) })
+        assertEquals(0, sink.size())
+    }
+
+    @Test
     fun `cancellation during the not-a-folder check is not swallowed`() = runTest {
         val cancelling = object : io.github.thewisekd.phopencode.core.ssh.api.SftpClient by sftp {
             override suspend fun list(path: String): List<FileEntry> = throw SshException.Sftp(SftpFailure.Failed)
@@ -320,6 +330,85 @@ class FileServiceTest {
         val all = service.findByName("", "f", limit = 5)
         assertEquals(5, all.entries.size)
         assertFalse(all.truncated)
+    }
+
+    @Test
+    fun `name search drops out-of-root absolute paths and computes truncated after filtering`() = runTest {
+        val dir = "$root/src"
+        files.addDirectory(dir)
+        fs.seed(
+            Location(dir),
+            listOf(
+                FileEntry("/etc/item-passwd", FileEntryType.File),
+                FileEntry("$root/other/item-outside.kt", FileEntryType.File),
+                FileEntry("$dir/item-abs.kt", FileEntryType.File),
+                FileEntry("item-rel.kt", FileEntryType.File),
+            ),
+        )
+        // The first probe fills, but a larger probe confirms there are only two valid results.
+        val filtered = service.findByName("src", "item", limit = 3)
+        assertEquals(
+            listOf("$dir/item-abs.kt", "$dir/item-rel.kt"),
+            filtered.entries.map { it.path },
+        )
+        assertFalse(filtered.truncated, "truncated must be computed after filtering out-of-root entries")
+
+        val refilled = service.findByName("src", "item", limit = 2)
+        assertEquals(filtered.entries, refilled.entries)
+        assertFalse(refilled.truncated)
+
+        // When more than limit valid entries remain after filtering, truncated is true.
+        fs.seed(
+            Location(dir),
+            listOf(
+                FileEntry("/etc/item-passwd", FileEntryType.File),
+                FileEntry("item-1.kt", FileEntryType.File),
+                FileEntry("item-2.kt", FileEntryType.File),
+                FileEntry("item-3.kt", FileEntryType.File),
+            ),
+        )
+        // The outside path consumes the extra slot, hiding item-3.kt from the first probe.
+        val afterDrop = service.findByName("src", "item", limit = 2)
+        assertEquals(listOf("$dir/item-1.kt", "$dir/item-2.kt"), afterDrop.entries.map { it.path })
+        assertTrue(afterDrop.truncated)
+
+        fs.seed(
+            Location(dir),
+            listOf(
+                FileEntry("item-1.kt", FileEntryType.File),
+                FileEntry("item-2.kt", FileEntryType.File),
+                FileEntry("item-3.kt", FileEntryType.File),
+            ),
+        )
+        val over = service.findByName("src", "item", limit = 2)
+        assertEquals(listOf("$dir/item-1.kt", "$dir/item-2.kt"), over.entries.map { it.path })
+        assertTrue(over.truncated)
+    }
+
+    @Test
+    fun `name search reaches a valid match in the last slot of the largest probe`() = runTest {
+        fs.seed(
+            Location(root),
+            List(FileService.MAX_NAME_RESULTS) { FileEntry("../item-$it", FileEntryType.File) } +
+                FileEntry("item-last", FileEntryType.File),
+        )
+        val result = service.findByName("", "item", limit = 2)
+        assertEquals(listOf("$root/item-last"), result.entries.map { it.path })
+        assertTrue(result.truncated)
+        assertEquals(listOf("fs.find", "fs.find"), control.calls)
+    }
+
+    @Test
+    fun `name search reports possible truncation when filtered paths fill even the largest probe`() = runTest {
+        fs.seed(
+            Location(root),
+            List(FileService.MAX_NAME_RESULTS + 1) { FileEntry("../item-$it", FileEntryType.File) } +
+                FileEntry("item-last", FileEntryType.File),
+        )
+        val result = service.findByName("", "item", limit = 2)
+        assertTrue(result.entries.isEmpty())
+        assertTrue(result.truncated)
+        assertEquals(listOf("fs.find", "fs.find"), control.calls)
     }
 
     @Test

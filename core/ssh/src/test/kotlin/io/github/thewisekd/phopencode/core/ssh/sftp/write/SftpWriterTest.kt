@@ -46,9 +46,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeout
+import org.apache.sshd.sftp.common.SftpConstants
 import org.junit.jupiter.api.Timeout
 
 @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -453,7 +456,8 @@ class SftpWriterTest {
         work.resolve("c").createSymbolicLinkPointingTo(Path.of("regular/../sub"))
         assertFailure(SftpFailure.NotFound) { writer.write("b", "new", SftpWriteOptions(overwrite = true)) }
         assertFailure(SftpFailure.NotFound) { writer.mkdir("c/new") }
-        assertFailure(SftpFailure.NotFound) { writer.mkdir("c/new", parents = true) }
+        // With parents, the unresolvable link itself occupies a required directory name.
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("c/new", parents = true) }
         assertFailure(SftpFailure.NotFound) { writer.rename("c/x", "moved") }
         assertFailure(SftpFailure.NotFound) { writer.delete("c/x") }
         assertFailure(SftpFailure.NotFound) { writer.write("c/x", "new", SftpWriteOptions(overwrite = true)) }
@@ -481,6 +485,287 @@ class SftpWriterTest {
         assertFailure(SftpFailure.Failed) { writer.write("long1", "newer", SftpWriteOptions(overwrite = true)) }
         assertEquals("new", work.resolve("real.txt").readText())
         assertNoLeftovers()
+    }
+
+    @Test
+    fun `writeAtomic refuses a symlink introduced at the target recheck`() = test {
+        val writer = writer()
+        val file = work.resolve("file")
+        file.writeText("old")
+        work.resolve("destination").writeText("keep")
+        val before = server.requests(SftpConstants.SSH_FXP_LSTAT)
+        server.onRequest = { type ->
+            if (type == SftpConstants.SSH_FXP_LSTAT && server.requests(type) == before + 2) {
+                Files.delete(file)
+                file.createSymbolicLinkPointingTo(Path.of("destination"))
+            }
+        }
+        assertFailure(SftpFailure.Failed) { writer.write("file", "new", SftpWriteOptions(overwrite = true)) }
+        assertTrue(file.isSymbolicLink())
+        assertEquals("keep", file.readText())
+        assertNoLeftovers()
+    }
+
+    @Test
+    fun `writeAtomic refuses a link swapped into the resolved destination during upload`() = test {
+        val writer = writer()
+        val file = work.resolve("file")
+        file.writeText("old")
+        work.resolve("alias").createSymbolicLinkPointingTo(Path.of("file"))
+        work.resolve("destination").writeText("keep")
+
+        assertFailure(SftpFailure.Failed) {
+            writer.writeAtomic("alias", "new".byteInputStream(), SftpWriteOptions(overwrite = true)) {
+                Files.delete(file)
+                file.createSymbolicLinkPointingTo(Path.of("destination"))
+            }
+        }
+        assertFalse("posix-rename@openssh.com" in server.extensions)
+        assertTrue(work.resolve("alias").isSymbolicLink())
+        assertTrue(file.isSymbolicLink())
+        assertEquals("keep", file.readText())
+        assertNoLeftovers()
+    }
+
+    private inner class UploadTree {
+        private val ancestor = work.resolve("a")
+        private val folder = ancestor.resolve("dir").createDirectories()
+        private val outside = server.home.resolve("outside/dir").createDirectory()
+
+        init {
+            folder.resolve("file").writeText("old")
+            outside.resolve("file").writeText("keep")
+        }
+
+        fun swapAncestor() {
+            // Both names still refer to regular files through the new ancestor.
+            val temp = folder.listDirectoryEntries(".phopencode-*.tmp").single()
+            outside.resolve(temp.name).writeText("unrelated")
+            Files.move(ancestor, work.resolve("original"))
+            ancestor.createSymbolicLinkPointingTo(Path.of("../outside"))
+        }
+
+        fun assertIntact() {
+            assertTrue(ancestor.isSymbolicLink())
+            val original = work.resolve("original/dir")
+            assertEquals("old", original.resolve("file").readText())
+            val temp = original.listDirectoryEntries(".phopencode-*.tmp").single()
+            assertEquals(setOf("file", temp.name), outside.listDirectoryEntries().map { it.name }.toSet())
+            assertEquals("keep", outside.resolve("file").readText())
+            assertEquals("unrelated", outside.resolve(temp.name).readText())
+            assertFalse("posix-rename@openssh.com" in server.extensions)
+        }
+    }
+
+    @Test
+    fun `writeAtomic rejects a changed ancestor before committing or cleaning up through it`() = test {
+        val writer = writer()
+        val tree = UploadTree()
+
+        assertFailure(SftpFailure.PathRejected) {
+            writer.writeAtomic("a/dir/file", "new".byteInputStream(), SftpWriteOptions(overwrite = true)) {
+                tree.swapAncestor()
+            }
+        }
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_RENAME))
+        tree.assertIntact()
+    }
+
+    @Test
+    fun `writeAtomic rejects a changed ancestor before probing the default mode of a new file`() = test {
+        val writer = writer()
+        val tree = UploadTree()
+
+        assertFailure(SftpFailure.PathRejected) {
+            writer.writeAtomic("a/dir/new", "new".byteInputStream()) { tree.swapAncestor() }
+        }
+        assertEquals(1, server.requests(SftpConstants.SSH_FXP_OPEN), "Only the upload temp may be opened")
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_RENAME))
+        tree.assertIntact()
+    }
+
+    @Test
+    fun `writeAtomic rejects an ancestor swapped during close before posix-rename`() = test {
+        val writer = writer()
+        val tree = UploadTree()
+        server.onRequest = { type ->
+            if (type == SftpConstants.SSH_FXP_CLOSE && server.requests(type) == 1) tree.swapAncestor()
+        }
+
+        assertFailure(SftpFailure.PathRejected) { writer.write("a/dir/file", "new", SftpWriteOptions(overwrite = true)) }
+        assertTrue("fsync@openssh.com" in server.extensions)
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_RENAME))
+        tree.assertIntact()
+    }
+
+    @Test
+    fun `writeAtomic fallback rejects an ancestor swapped during plain rename before moving a file aside`() = test {
+        val writer = writer(openSshExtensions = "statvfs@openssh.com=2")
+        val tree = UploadTree()
+        server.onRequest = { type ->
+            if (type == SftpConstants.SSH_FXP_RENAME && server.requests(type) == 1) tree.swapAncestor()
+        }
+
+        assertFailure(SftpFailure.PathRejected) { writer.write("a/dir/file", "new", SftpWriteOptions(overwrite = true)) }
+        assertEquals(1, server.requests(SftpConstants.SSH_FXP_RENAME), "No backup rename may follow the failed rename")
+        tree.assertIntact()
+    }
+
+    @Test
+    fun `writeAtomic fallback refuses a link discovered after plain rename fails`() = test {
+        val writer = writer(openSshExtensions = "statvfs@openssh.com=2")
+        val file = work.resolve("file")
+        file.writeText("old")
+        work.resolve("destination").writeText("keep")
+        server.onRequest = { type ->
+            if (type == SftpConstants.SSH_FXP_RENAME && server.requests(type) == 1) {
+                Files.delete(file)
+                file.createSymbolicLinkPointingTo(Path.of("destination"))
+            }
+        }
+
+        assertFailure(SftpFailure.Failed) { writer.write("file", "new", SftpWriteOptions(overwrite = true)) }
+        assertEquals(1, server.requests(SftpConstants.SSH_FXP_RENAME))
+        assertTrue(file.isSymbolicLink())
+        assertEquals("keep", file.readText())
+        assertNoLeftovers()
+    }
+
+    @Test
+    fun `writeAtomic bounds total symlink hops across parent and target segments to 40`() = test {
+        val writer = writer()
+        val dir = work.resolve("dir").createDirectory()
+        dir.resolve("real.txt").writeText("old")
+        fun chain(base: Path, prefix: String, links: Int, finalTarget: String) {
+            for (i in 1..links) {
+                val target = if (i == links) finalTarget else "$prefix${i + 1}"
+                base.resolve("$prefix$i").createSymbolicLinkPointingTo(Path.of(target))
+            }
+        }
+        // 20 parent hops + 20 target hops = 40 total -> allowed
+        chain(work, "d20_", 20, "dir")
+        chain(dir, "f20_", 20, "real.txt")
+        writer.write("d20_1/f20_1", "forty", SftpWriteOptions(overwrite = true))
+        assertEquals("forty", dir.resolve("real.txt").readText())
+
+        // One more parent hop makes 41.
+        work.resolve("extra").createSymbolicLinkPointingTo(Path.of("d20_1"))
+        assertFailure(SftpFailure.Failed) {
+            writer.write("extra/f20_1", "too-many", SftpWriteOptions(overwrite = true))
+        }
+        assertEquals("forty", dir.resolve("real.txt").readText())
+        // The same limit applies when the whole 40-hop path is the target of another link.
+        work.resolve("nested").createSymbolicLinkPointingTo(Path.of("d20_1/f20_1"))
+        assertFailure(SftpFailure.Failed) {
+            writer.write("nested", "still-too-many", SftpWriteOptions(overwrite = true))
+        }
+        assertEquals("forty", dir.resolve("real.txt").readText())
+        assertNoLeftovers()
+    }
+
+    @Test
+    fun `mkdir parents bounds total symlink hops across segments to 40`() = test {
+        val writer = writer()
+        val d1 = work.resolve("d1").createDirectory()
+        val d2 = d1.resolve("d2").createDirectory()
+        fun chain(base: Path, prefix: String, links: Int, finalTarget: String) {
+            for (i in 1..links) {
+                val target = if (i == links) finalTarget else "$prefix${i + 1}"
+                base.resolve("$prefix$i").createSymbolicLinkPointingTo(Path.of(target))
+            }
+        }
+        chain(work, "p20_", 20, "d1")
+        chain(d1, "q20_", 20, "d2")
+        writer.mkdir("p20_1/q20_1/ok", parents = true)
+        assertTrue(d2.resolve("ok").isDirectory())
+
+        work.resolve("extra").createSymbolicLinkPointingTo(Path.of("p20_1"))
+        assertFailure(SftpFailure.Failed) { writer.mkdir("extra/q20_1/nope", parents = true) }
+        assertFalse(d2.resolve("nope").exists())
+    }
+
+    @Test
+    fun `mkdir parents reads each symlink occurrence just once`() = test {
+        val writer = writer()
+        work.resolve("a").createSymbolicLinkPointingTo(Path.of("."))
+        writer.mkdir("a/".repeat(40) + "new", parents = true)
+        assertEquals(40, server.requests(SftpConstants.SSH_FXP_READLINK))
+        assertTrue(work.resolve("new").isDirectory())
+    }
+
+    @Test
+    fun `mkdir parents rejects a changed ancestor before reading a relative link`() = test {
+        val writer = writer()
+        val ancestor = work.resolve("a")
+        ancestor.resolve("dir").createDirectories()
+        val outside = server.home.resolve("outside/dir").createDirectory()
+        outside.resolve("b").createSymbolicLinkPointingTo(Path.of("sub"))
+        outside.resolve("sub").createDirectory()
+        val before = server.requests(SftpConstants.SSH_FXP_LSTAT)
+        server.onRequest = { type ->
+            // When b is inspected, its immediate parent still looks like a directory through a.
+            if (type == SftpConstants.SSH_FXP_LSTAT && server.requests(type) == before + 3) {
+                Files.move(ancestor, work.resolve("original"))
+                ancestor.createSymbolicLinkPointingTo(Path.of("../outside"))
+            }
+        }
+
+        assertFailure(SftpFailure.PathRejected) { writer.mkdir("a/dir/b/new", parents = true) }
+        assertTrue(ancestor.isSymbolicLink())
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_READLINK))
+        assertFalse(outside.resolve("sub/new").exists())
+    }
+
+    @Test
+    fun `mkdir parents rejects a dangling symlink inside the root with AlreadyExists`() = test {
+        val writer = writer()
+        work.resolve("dangling").createSymbolicLinkPointingTo(Path.of("missing-target"))
+        work.resolve("existing").createDirectory()
+        work.resolve("indirect").createSymbolicLinkPointingTo(Path.of("missing-target/../existing"))
+        work.resolve("outside-dangling").createSymbolicLinkPointingTo(Path.of("../outside/missing-target"))
+
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("dangling", parents = true) }
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("dangling/sub", parents = true) }
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("indirect", parents = true) }
+        assertFailure(SftpFailure.AlreadyExists) { writer.mkdir("indirect/sub", parents = true) }
+        assertFalse(work.resolve("existing/sub").exists())
+        assertFailure(SftpFailure.PathRejected) { writer.mkdir("outside-dangling", parents = true) }
+        assertFailure(SftpFailure.PathRejected) { writer.mkdir("outside-dangling/sub", parents = true) }
+        assertFalse(work.resolve("missing-target").exists())
+        assertFalse(server.home.resolve("outside/missing-target").exists())
+    }
+
+    @Test
+    fun `cancelling recursive delete stops childNames READDIR batches and closes the folder handle`() = test {
+        val writer = writer()
+        val many = work.resolve("many").createDirectory()
+        val longPrefix = "entry_".repeat(20)
+        repeat(600) { many.resolve("${longPrefix}$it.txt").writeText("") }
+
+        var thrown: Throwable? = null
+        val startReaddir = server.requests(SftpConstants.SSH_FXP_READDIR)
+        val startRemove = server.requests(SftpConstants.SSH_FXP_REMOVE)
+        coroutineScope {
+            val deleting = launch {
+                try {
+                    writer.delete("many", recursive = true)
+                } catch (failure: Throwable) {
+                    thrown = failure
+                    throw failure
+                }
+            }
+            server.onRequest = { type -> if (type == SftpConstants.SSH_FXP_READDIR) deleting.cancel() }
+        }
+        server.onRequest = {}
+        assertTrue(thrown is CancellationException, "Cancelling must not become <$thrown>")
+        assertEquals(
+            1,
+            server.requests(SftpConstants.SSH_FXP_READDIR) - startReaddir,
+            "childNames must stop sending READDIR batches after cancellation",
+        )
+        assertEquals(0, server.requests(SftpConstants.SSH_FXP_REMOVE) - startRemove, "No file may be deleted after cancellation")
+        eventually("folder handle closed") { server.openHandles() == 0 }
+        assertTrue(many.isDirectory())
     }
 
     @Test
@@ -592,6 +877,19 @@ class SftpWriterTest {
         writer.rename("a.txt", "b.txt", overwrite = true)
         assertEquals("a", work.resolve("b.txt").readText())
         assertFalse(work.resolve("a.txt").exists())
+        assertNoLeftovers()
+    }
+
+    @Test
+    fun `ordinary rename fallback can replace a link without changing its referent`() = test {
+        val writer = writer(openSshExtensions = "statvfs@openssh.com=2")
+        work.resolve("file").writeText("new")
+        work.resolve("destination").writeText("keep")
+        val link = work.resolve("link").createSymbolicLinkPointingTo(Path.of("destination"))
+        writer.rename("file", "link", overwrite = true)
+        assertFalse(link.isSymbolicLink())
+        assertEquals("new", link.readText())
+        assertEquals("keep", work.resolve("destination").readText())
         assertNoLeftovers()
     }
 

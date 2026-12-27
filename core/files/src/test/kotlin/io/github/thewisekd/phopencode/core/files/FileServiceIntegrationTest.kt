@@ -113,6 +113,15 @@ class FileServiceIntegrationTest {
     }
 
     @Test
+    fun `downloading a directory over SSH fails with NotAFile`() = runBlocking {
+        project.resolve("subdir").createDirectories()
+        val service = service()
+        val sink = java.io.ByteArrayOutputStream()
+        assertEquals(FileError.NotAFile, error { service.download("subdir", sink) })
+        assertEquals(0, sink.size())
+    }
+
+    @Test
     fun `delete does not follow a symlink out of the root`() = runBlocking {
         val outside = server.home.resolve("outside").createDirectories()
         outside.resolve("keep").writeText("x")

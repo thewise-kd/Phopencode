@@ -147,6 +147,59 @@ class NotifyCommandsTest {
     }
 
     @Test
+    fun `TMPDIR and HOME with repeated trailing slashes are stripped cleanly`() {
+        for (suffix in listOf("/", "///")) {
+            val name = newName()
+            val made = run(NotifyCommands.makeTemp(name), mapOf("TMPDIR" to tmp.absolutePath + suffix))
+            val path = assertNotNull(NotifyCommands.parseTemp(made.stdout, name), suffix)
+
+            assertEquals(0, made.exit, suffix)
+            assertEquals(File(tmp, name).absolutePath, path, suffix)
+            assertTrue(File(path).isDirectory, suffix)
+            assertEquals(0, run(NotifyCommands.removeTemp(name), mapOf("TMPDIR" to tmp.absolutePath + suffix)).exit, suffix)
+            assertFalse(File(path).exists(), suffix)
+        }
+        val slashName = newName()
+        assertEquals(3, run(NotifyCommands.makeTemp(slashName), mapOf("TMPDIR" to "///")).exit)
+        assertEquals(3, run(NotifyCommands.removeTemp(slashName), mapOf("TMPDIR" to "///")).exit)
+
+        val probeFromHome = NotifyCommands.parseProbe(
+            run(NotifyCommands.PROBE, mapOf("HOME" to home.absolutePath + "///")).stdout,
+        )
+        assertEquals(home.absolutePath + "/.config", probeFromHome?.configBase)
+        val xdg = File(sandbox, "xdg").absolutePath
+        val probeFromXdg = NotifyCommands.parseProbe(
+            run(NotifyCommands.PROBE, mapOf("XDG_CONFIG_HOME" to "$xdg///")).stdout,
+        )
+        assertEquals(xdg, probeFromXdg?.configBase)
+        assertNull(NotifyCommands.parseProbe(run(NotifyCommands.PROBE, mapOf("HOME" to "///")).stdout)?.configBase)
+    }
+
+    @Test
+    fun `probe and sendTest launch python3 in isolated mode`() {
+        assertTrue("python3 -I -c" in NotifyCommands.PROBE, NotifyCommands.PROBE)
+        val poison = File(sandbox, "poison").apply { mkdirs() }
+        File(poison, "sitecustomize.py").writeText("raise RuntimeError('PYTHONPATH must be ignored')\n")
+        File(poison, "json.py").writeText("raise RuntimeError('PYTHONPATH must be ignored')\n")
+
+        val probeRun = run(NotifyCommands.PROBE, mapOf("PYTHONPATH" to poison.absolutePath))
+        val probe = assertNotNull(NotifyCommands.parseProbe(probeRun.stdout))
+        assertEquals(0, probeRun.exit)
+        assertNotNull(probe.python, "probe ignores poisoned PYTHONPATH via -I")
+
+        val tempDir = File(tmp, "phopencode-notify.Ab3dE6gH").apply { mkdirs() }
+        val marker = File(tempDir, "isolated.txt")
+        File(tempDir, "notifyd.pyz").writeText(
+            "import json, sys\n" +
+                "with open(${ShellQuote.quote(marker.absolutePath)}, 'w') as f:\n" +
+                "    f.write(str(sys.flags.isolated) + ' ' + ' '.join(sys.argv[1:]))\n",
+        )
+        val sendRun = run(NotifyCommands.sendTest(tempDir.absolutePath), mapOf("PYTHONPATH" to poison.absolutePath))
+        assertEquals(0, sendRun.exit)
+        assertEquals("1 --send-test --config ${tempDir.absolutePath}/send-test.json", marker.readText())
+    }
+
+    @Test
     fun `the config folder is made private, its parents too`() {
         val dir = File(home, ".config/phopencode")
 
@@ -166,7 +219,7 @@ class NotifyCommandsTest {
         assertEquals(ShellQuote.join(listOf("sh", "$temp/install.sh", "$temp/notifyd.pyz")), NotifyCommands.install(temp))
         assertEquals(ShellQuote.join(listOf("sh", "$temp/uninstall.sh")), NotifyCommands.uninstall(temp))
         assertEquals(
-            ShellQuote.join(listOf("python3", "$temp/notifyd.pyz", "--send-test", "--config", "$temp/send-test.json")),
+            ShellQuote.join(listOf("python3", "-I", "$temp/notifyd.pyz", "--send-test", "--config", "$temp/send-test.json")),
             NotifyCommands.sendTest(temp),
         )
 

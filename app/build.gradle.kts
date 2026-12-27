@@ -40,6 +40,9 @@ android {
         resources {
             // bcprov, bcutil and bcpkix each carry this OSGi manifest; the APK needs none of them.
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+            // Starting in 1.85, bcprov, bcutil and bcpkix each carry META-INF/LICENSE.md, which AGP
+            // does not exclude by default; the app ships the Bouncy Castle license under assets/licenses/.
+            excludes += "META-INF/LICENSE.md"
         }
     }
 }

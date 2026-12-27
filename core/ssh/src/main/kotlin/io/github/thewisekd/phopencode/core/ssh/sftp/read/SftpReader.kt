@@ -8,6 +8,7 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.connect.RedactedFailure
 import io.github.thewisekd.phopencode.core.ssh.sftp.RealPaths
 import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot
+import io.github.thewisekd.phopencode.core.ssh.sftp.SftpRoot.Companion.isInvalidEntryName
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
@@ -62,14 +63,15 @@ internal class SftpReader(
     private val sftp: SFTPClient,
     root: String,
     private val connected: () -> Boolean = { true },
+    realRoot: SftpRoot? = null,
     private val onClose: () -> Unit = {},
 ) : AutoCloseable {
     private val paths = SftpRoot.of(root)
     private val closed = AtomicBoolean()
 
-    /** Bound to the real root, found on the server at the first read that needs it. */
+    /** Bound to the real root, shared with [SftpWriter] when opened together or found at the first read. */
     @Volatile
-    private var realPaths: RealPaths? = null
+    private var realPaths: RealPaths? = realRoot?.let { RealPaths(sftp.sftpEngine, RealPaths.Bounds(it, paths)) }
 
     val root: String get() = paths.path
 
@@ -127,12 +129,24 @@ internal class SftpReader(
         val folder = paths.resolve(path)
         return remote {
             sftpCall { sftp.sftpEngine.openDir(locate(folder, followLast = true)) }.closing { directory ->
-                val untilCancelled = RemoteResourceSelector {
-                    if (isActive) RemoteResourceSelector.Result.ACCEPT else RemoteResourceSelector.Result.BREAK
+                var invalidName = false
+                val selector = RemoteResourceSelector { info ->
+                    when {
+                        !isActive -> RemoteResourceSelector.Result.BREAK
+                        isInvalidEntryName(info.name) -> {
+                            invalidName = true
+                            RemoteResourceSelector.Result.BREAK
+                        }
+                        else -> RemoteResourceSelector.Result.ACCEPT
+                    }
                 }
-                val entries = sftpCall { directory.scan(untilCancelled) }
+                val entries = sftpCall { directory.scan(selector) }
                 ensureActive()
-                entries.filter { it.name != "." && it.name != ".." }.map { entry(child(folder, it.name), it.attributes) }
+                if (invalidName) throw SshException.Sftp(SftpFailure.Failed)
+                entries.filter { it.name != "." && it.name != ".." }.map {
+                    if (isInvalidEntryName(it.name)) throw SshException.Sftp(SftpFailure.Failed)
+                    entry(child(folder, it.name), it.attributes)
+                }
             }
         }
     }

@@ -30,14 +30,17 @@ internal object NotifyCommands {
      */
     private val PROBE_SCRIPT = """
         if command -v python3 >/dev/null 2>&1; then
-          v=${'$'}(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null </dev/null) || v=
+          v=${'$'}(python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null </dev/null) || v=
           printf 'python %s\n' "${'$'}{v:-broken}"
         else
           printf 'python missing\n'
         fi
         case "${'$'}{XDG_CONFIG_HOME:-}" in
-          /*) b=${'$'}XDG_CONFIG_HOME ;;
-          *) case "${'$'}{HOME:-}" in /*) b=${'$'}HOME/.config ;; *) b= ;; esac ;;
+          /*) b=${'$'}XDG_CONFIG_HOME; while [ "${'$'}{b%/}" != "${'$'}b" ]; do b=${'$'}{b%/}; done ;;
+          *) case "${'$'}{HOME:-}" in
+               /*) h=${'$'}HOME; while [ "${'$'}{h%/}" != "${'$'}h" ]; do h=${'$'}{h%/}; done; b=${'$'}{h:+${'$'}h/.config} ;;
+               *) b= ;;
+             esac ;;
         esac
         printf 'config %s\n' "${'$'}b"
     """.trimIndent()
@@ -51,7 +54,7 @@ internal object NotifyCommands {
      */
     private val TEMP_BASE = """
         LC_ALL=C
-        case "${'$'}{TMPDIR:-}" in /*) t=${'$'}{TMPDIR%/} ;; *) t=/tmp ;; esac
+        case "${'$'}{TMPDIR:-}" in /*) t=${'$'}TMPDIR; while [ "${'$'}{t%/}" != "${'$'}t" ]; do t=${'$'}{t%/}; done ;; *) t=/tmp ;; esac
         case ${'$'}t in ''|*[!A-Za-z0-9._/+@-]*|*//*|*/./*|*/../*|*/.|*/..) exit 3 ;; esac
         case ${'$'}1 in $TEMP_PREFIX*) ;; *) exit 2 ;; esac
         case ${'$'}{1#$TEMP_PREFIX} in ''|*[!A-Za-z0-9]*) exit 2 ;; esac
@@ -94,7 +97,7 @@ internal object NotifyCommands {
     fun uninstall(temp: String): String = ShellQuote.join(listOf("sh", file(temp, NotifyHelperFile.Uninstall)))
 
     fun sendTest(temp: String): String = ShellQuote.join(
-        listOf("python3", file(temp, NotifyHelperFile.Service), "--send-test", "--config", "$temp/$SEND_TEST_CONFIG"),
+        listOf("python3", "-I", file(temp, NotifyHelperFile.Service), "--send-test", "--config", "$temp/$SEND_TEST_CONFIG"),
     )
 
     /** Removes the private folder [name], found the way [makeTemp] found it; see [REMOVE_TEMP_SCRIPT]. */

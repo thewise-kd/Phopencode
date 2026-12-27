@@ -32,6 +32,7 @@ internal class RecordingLogger : HttpLogger {
 /** A scripted server and a transport pointed at it. Close it with `use`. */
 internal class TestServer(
     password: String = TEST_PASSWORD,
+    maxResponseBytes: Long = HttpTransport.DEFAULT_MAX_RESPONSE_BYTES,
     configure: OkHttpClient.Builder.() -> Unit = {},
 ) : AutoCloseable {
     val server = MockWebServer().apply { start() }
@@ -40,6 +41,7 @@ internal class TestServer(
         baseUrl = server.url("/"),
         credentials = BasicCredentials(password),
         logger = logger,
+        maxResponseBytes = maxResponseBytes,
         configure = configure,
     )
 

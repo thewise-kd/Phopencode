@@ -125,11 +125,11 @@ internal class WiringServer : AutoCloseable {
     fun openSubsystems(): Int = subsystems.get()
 
     /** How many processes of [command] the server started, as the app's exec wraps it. */
-    fun timesStarted(command: String): Int = started[ProcessHeader.wrap(command)]?.get() ?: 0
+    fun timesStarted(command: String): Int = started[ProcessHeader.wrap(command).commandLine]?.get() ?: 0
 
     /** Whether a process of [command], or one of its children, still runs. */
     fun isRunning(command: String): Boolean {
-        val ids = groups[ProcessHeader.wrap(command)]?.toSet().orEmpty()
+        val ids = groups[ProcessHeader.wrap(command).commandLine]?.toSet().orEmpty()
         return LocalProcesses.inGroups(ids).isNotEmpty()
     }
 

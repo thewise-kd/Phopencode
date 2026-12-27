@@ -44,14 +44,17 @@ internal class RemoteProcess private constructor(
     private var header: ProcessHeader.Header? = null
 
     private var leftover = ByteArray(0)
+    private var stdinPrefix: ByteArray? = null
 
     /** True once [close] has begun, whoever called it. */
     val isClosed: Boolean get() = closed.get()
 
     /** Starts [commandLine]. Then [readPidLine], while stderr is already being read. */
     fun start(commandLine: String, afterExecSent: () -> Unit = {}) {
+        val wrapped = ProcessHeader.wrap(commandLine)
+        stdinPrefix = wrapped.stdinPrefix
         execSent = true
-        command = channel.exec(ProcessHeader.wrap(commandLine))
+        command = channel.exec(wrapped.commandLine)
         afterExecSent()
     }
 
@@ -91,10 +94,11 @@ internal class RemoteProcess private constructor(
     fun writeStdin(stdin: ByteArray?) {
         val output = started().outputStream
         try {
+            stdinPrefix?.let { output.write(it) }
             if (stdin != null && stdin.isNotEmpty()) {
                 output.write(stdin)
-                output.flush()
             }
+            output.flush()
         } catch (_: IOException) {
             // See above.
         } finally {

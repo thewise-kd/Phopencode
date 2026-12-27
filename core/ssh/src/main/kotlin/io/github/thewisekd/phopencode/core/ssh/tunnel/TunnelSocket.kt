@@ -42,6 +42,7 @@ internal class TunnelSocket(
     private val session: SshjSession,
     private val hostFor: (InetSocketAddress) -> String? = LoopbackTarget::hostFor,
     private val refusal: String = TARGET_REFUSED,
+    private val afterChannelCreated: (TunnelChannel) -> Unit = {},
     private val onClose: (TunnelSocket) -> Unit = {},
 ) : Socket(null as SocketImpl?) {
     private val lock = Any()
@@ -94,9 +95,18 @@ internal class TunnelSocket(
         // The factory tracked this socket when it made it; a session that closed since closed it.
         if (closed) throw SocketException(SOCKET_IS_CLOSED)
         val opening = TunnelChannel(session.client.connection, host, endpoint.port)
-        synchronized(lock) {
-            if (closed) throw SocketException(SOCKET_IS_CLOSED)
-            channel = opening
+        afterChannelCreated(opening)
+        val alreadyClosed = synchronized(lock) {
+            if (closed) {
+                true
+            } else {
+                channel = opening
+                false
+            }
+        }
+        if (alreadyClosed) {
+            opening.cancel()
+            throw SocketException(SOCKET_IS_CLOSED)
         }
         val outcome = try {
             opening.openWithin(timeout.toLong())

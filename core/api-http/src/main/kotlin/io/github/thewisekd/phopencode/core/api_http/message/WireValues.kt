@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.core.api_http.message
 
+import io.github.thewisekd.phopencode.core.api_http.event.decode.toDataValue as decodeDataValue
 import io.github.thewisekd.phopencode.core.model.Cost
 import io.github.thewisekd.phopencode.core.model.DataValue
 import io.github.thewisekd.phopencode.core.model.ModelRef
@@ -10,12 +11,9 @@ import java.math.BigInteger
 import kotlin.time.Instant
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 
 /*
  * Small wire shapes that messages, inbox items and requests share. Wire classes are plain classes,
@@ -125,14 +123,8 @@ private fun counterOf(value: JsonElement?): BigInteger? {
     return BigDecimal(text).toBigIntegerExact()
 }
 
-/** Any JSON value as a [DataValue], keeping numbers exact. */
-internal fun JsonElement.toDataValue(): DataValue = when (this) {
-    is JsonNull -> DataValue.Null
-    is JsonObject -> DataValue.Fields(mapValues { (_, value) -> value.toDataValue() })
-    is JsonArray -> DataValue.Items(map { it.toDataValue() })
-    is JsonPrimitive -> when {
-        isString -> DataValue.Text(content)
-        booleanOrNull != null -> DataValue.Bool(booleanOrNull!!)
-        else -> content.toBigDecimalOrNull()?.let(DataValue::Num) ?: DataValue.Text(content)
-    }
-}
+/**
+ * Any JSON value as a [DataValue], keeping exact numbers within the decoder's text-length and scale
+ * bounds and recursing on the heap via the shared `DeepRecursiveFunction`.
+ */
+internal fun JsonElement.toDataValue(): DataValue = decodeDataValue(this)

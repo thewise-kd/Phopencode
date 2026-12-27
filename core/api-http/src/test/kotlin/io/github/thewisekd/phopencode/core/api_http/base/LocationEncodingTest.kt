@@ -1,9 +1,11 @@
 package io.github.thewisekd.phopencode.core.api_http.base
 
+import io.github.thewisekd.phopencode.core.api.ApiError
 import io.github.thewisekd.phopencode.core.api.Location
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.Serializable
@@ -74,11 +76,16 @@ class LocationEncodingTest {
     @Test
     fun `a path segment cannot add segments or a query`() = runTest {
         TestServer().use { t ->
+            assertIs<ApiError.BadRequest>(
+                apiError { t.transport.execute(ApiRequest(HttpMethod.GET, listOf("api", "session", "../x/y?z=1"))) },
+            )
+            assertEquals(0, t.server.requestCount)
+
             t.enqueue(body = "{}")
-            t.transport.execute(ApiRequest(HttpMethod.GET, listOf("api", "session", "../x/y?z=1")))
+            t.transport.execute(ApiRequest(HttpMethod.GET, listOf("api", "session", "x?z=1#f")))
 
             val url = t.server.takeRequest().url
-            assertEquals(listOf("api", "session", "../x/y?z=1"), url.pathSegments)
+            assertEquals(listOf("api", "session", "x?z=1#f"), url.pathSegments)
             assertEquals(0, url.querySize)
         }
     }

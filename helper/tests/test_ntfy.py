@@ -10,9 +10,11 @@ import io
 import logging
 import os
 import socket
+import ssl
 import threading
 import traceback
 import unittest
+import urllib.request
 
 from notifyd import ntfy
 
@@ -311,6 +313,51 @@ class RetryTest(SenderTestBase):
         self.sender(timeout=2, attempts=2, backoff=0, max_backoff=0).send("body")
         self.assertEqual(self.sleeps.calls, [0.0])
 
+    def test_aborts_retries_when_stop_is_signalled_during_wait(self):
+        self.server.recorder.statuses = [503] * 5
+        stop = threading.Event()
+        waiting = threading.Event()
+
+        def wait_for_stop(delay):
+            waiting.set()
+            return stop.wait(delay)
+
+        sender = self.sender(attempts=5, backoff=10.0, max_backoff=10.0, sleep=wait_for_stop)
+        outcome = {}
+
+        def run():
+            try:
+                sender.send("body")
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(waiting.wait(5.0), "send did not enter retry backoff")
+            self.assertTrue(thread.is_alive())
+            self.assertEqual(len(self.server.recorder.requests), 1)
+        finally:
+            stop.set()
+            thread.join(2.0)
+        self.assertFalse(thread.is_alive(), "send did not abort on stop")
+        self.assertEqual(len(self.server.recorder.requests), 1)
+        error = outcome.get("error")
+        self.assertIsInstance(error, ntfy.NtfyError)
+        self.assertEqual(error.status, 503)
+        self.assert_no_secret(str(error))
+
+    def test_aborts_retries_when_stop_is_already_set(self):
+        self.server.recorder.statuses = [503] * 5
+        stop = threading.Event()
+        stop.set()
+        sender = self.sender(attempts=5, backoff=0.0, max_backoff=0.0, sleep=stop.wait)
+        with self.assertRaises(ntfy.NtfyError) as ctx:
+            sender.send("body")
+        self.assertEqual(len(self.server.recorder.requests), 1)
+        self.assertEqual(ctx.exception.status, 503)
+        self.assert_no_secret(str(ctx.exception))
+
 
 class HttpsOnlyTest(unittest.TestCase):
     def setUp(self):
@@ -367,6 +414,26 @@ class HttpsOnlyTest(unittest.TestCase):
 
     def test_switch_is_not_a_bool(self):
         self.assertNotIsInstance(ntfy.ALLOW_HTTP_FOR_TESTS_ONLY, bool)
+
+    def test_default_tls_context_requires_tls_1_2(self):
+        sender = ntfy.NtfySender(self.topic)
+        handlers = [
+            h for h in sender._opener.handlers
+            if isinstance(h, urllib.request.HTTPSHandler)
+        ]
+        self.assertEqual(len(handlers), 1)
+        self.assertEqual(handlers[0]._context.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+    def test_non_ascii_and_invalid_port_server_urls_refused(self):
+        for url in (
+            "https://ntfy.example.org/caf\u00e9",
+            "https://caf\u00e9.example.org",
+            "https://ntfy.example.org:0",
+            "https://ntfy.example.org\\x",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    ntfy.NtfySender(self.topic, server=url)
 
 
 class SecrecyTest(SenderTestBase):

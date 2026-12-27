@@ -105,6 +105,7 @@ internal class SshjSession(
      * verdict; a session that answers stays up.
      */
     override suspend fun checkAlive(timeout: Duration): Boolean {
+        require(timeout.isPositive() && timeout.isFinite()) { "Timeout must be positive and finite" }
         if (closed.get() || !state.value) return false
         val verdict = scope.async { judge(timeout) }
         return try {

@@ -37,9 +37,13 @@ internal class TunnelChannel(
     host: String,
     port: Int,
     private val afterTimeout: () -> Unit = {},
+    private val beforeSend: () -> Unit = {},
 ) : DirectConnection(connection, host, port) {
+    private enum class OpenRequest { Unsent, Sending, Detached }
+
     private val lock = ReentrantLock()
     private val answer = lock.newCondition()
+    private var openRequest = OpenRequest.Unsent
     private var abandoned = false
     private var sendFailure: TransportException? = null
     private val closeRequested = AtomicBoolean()
@@ -66,7 +70,10 @@ internal class TunnelChannel(
      */
     fun openWithin(timeoutMillis: Long): Opening {
         require(timeoutMillis >= 0) { "Negative timeout" }
-        thread(isDaemon = true, name = SENDER_THREAD) { send() }
+        val startSender = lock.withLock { !abandoned && openRequest == OpenRequest.Unsent }
+        if (startSender) {
+            thread(isDaemon = true, name = SENDER_THREAD) { send() }
+        }
         var remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
         val outcome = try {
             lock.withLock {
@@ -109,14 +116,23 @@ internal class TunnelChannel(
 
     /**
      * Gives the channel up, from any thread, without sending anything: a waiting [openWithin]
-     * returns, and a confirmation arriving later gets a close request at once. A channel that is
-     * already open needs [requestClose] as well.
+     * returns, and a confirmation arriving later gets a close request at once. If `CHANNEL_OPEN`
+     * has not been sent yet, detaches the channel from the connection (`conn.forget(this)`) so it
+     * cannot leak in sshj's channel table. A channel that is already open needs [requestClose] as
+     * well.
      */
     fun cancel() {
-        lock.withLock {
+        val detach = lock.withLock {
             abandoned = true
             answer.signalAll()
+            if (openRequest == OpenRequest.Unsent) {
+                openRequest = OpenRequest.Detached
+                true
+            } else {
+                false
+            }
         }
+        if (detach) conn.forget(this)
     }
 
     /**
@@ -142,7 +158,16 @@ internal class TunnelChannel(
     }
 
     private fun send() {
-        if (lock.withLock { abandoned }) return
+        beforeSend()
+        val shouldSend = lock.withLock {
+            if (abandoned || openRequest != OpenRequest.Unsent) {
+                false
+            } else {
+                openRequest = OpenRequest.Sending
+                true
+            }
+        }
+        if (!shouldSend) return
         try {
             trans.write(buildOpenReq())
         } catch (failure: TransportException) {

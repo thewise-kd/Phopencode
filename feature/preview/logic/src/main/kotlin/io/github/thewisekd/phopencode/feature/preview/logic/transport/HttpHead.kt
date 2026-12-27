@@ -90,10 +90,10 @@ internal class HttpInput(private val source: InputStream) {
     }
 
     /** One line of at most [maxBytes], without its line end. */
-    fun readLine(maxBytes: Int): String {
+    fun readLine(maxBytes: Int, beforeRead: () -> Unit = {}): String {
         val line = ByteArrayOutputStream()
         while (true) {
-            if (position == limit && !fill {}) throw HttpViolation(HttpViolation.Kind.Malformed)
+            if (position == limit && !fill(beforeRead)) throw HttpViolation(HttpViolation.Kind.Malformed)
             val byte = buffer[position++].toInt() and BYTE
             if (byte == LF) return lineText(line)
             if (line.size() >= maxBytes) throw HttpViolation(HttpViolation.Kind.Malformed)
@@ -102,9 +102,10 @@ internal class HttpInput(private val source: InputStream) {
     }
 
     /** Reads what is buffered first, then from the stream; -1 at its end. */
-    fun read(target: ByteArray, offset: Int, length: Int): Int {
+    fun read(target: ByteArray, offset: Int, length: Int, beforeRead: () -> Unit = {}): Int {
         if (length == 0) return 0
         if (position == limit) {
+            beforeRead()
             val read = source.read(target, offset, length)
             if (read > 0) received += read
             return read

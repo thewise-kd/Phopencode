@@ -48,13 +48,13 @@
 #      missing, so an @reboot line may remain (`uninstalled`)
 #   5  files removed, but whether notifyd still runs cannot be told (`uninstalled unknown`)
 #   8  HOME or an XDG dir is not absolute or has unsupported characters, or HOME is not a
-#      directory
+#      directory, or removal is incomplete because an installation directory is linked
 #  12  another install.sh or uninstall.sh is running; nothing was changed
 #  13  flock not found (util-linux; needed for the lock); nothing was changed
 #  15  the lock cannot be taken for a reason other than another run holding it (for example
 #      a filesystem, such as some NFS homes, that cannot lock a read-only directory
 #      descriptor); nothing was changed
-# When several apply, the first of 3, 5, 4 wins.
+# When several apply, the first of 8, 3, 5, 4 wins.
 #
 # POSIX sh (runs under dash).
 set -eu
@@ -90,9 +90,17 @@ safe_path() {
         *) return 1 ;;
     esac
     case $1 in
-        *[!A-Za-z0-9._/+@-]*) return 1 ;;
+        /|*[!A-Za-z0-9._/+@-]*|*//*|*/.|*/..|*/./*|*/../*) return 1 ;;
     esac
     return 0
+}
+
+make_work() {
+    if [ -z "$WORK" ]; then
+        tmp_base=${TMPDIR:-/tmp}
+        while [ "${tmp_base%/}" != "$tmp_base" ]; do tmp_base=${tmp_base%/}; done
+        WORK=$(mktemp -d "${tmp_base:-/tmp}/phopencode-uninstall.XXXXXX")
+    fi
 }
 
 case $# in
@@ -113,15 +121,16 @@ esac
 
 # Paths, the same rules as install.sh and notifyd's config.default_path().
 HOME_DIR=${HOME:-}
+while [ "${HOME_DIR%/}" != "$HOME_DIR" ]; do HOME_DIR=${HOME_DIR%/}; done
 safe_path "$HOME_DIR" || fail 8 "HOME must be an absolute path made of A-Z a-z 0-9 . _ / + @ -"
 CONFIG_BASE=${XDG_CONFIG_HOME:-}
 case $CONFIG_BASE in
-    /*) ;;
+    /*) while [ "${CONFIG_BASE%/}" != "$CONFIG_BASE" ]; do CONFIG_BASE=${CONFIG_BASE%/}; done ;;
     *) CONFIG_BASE=$HOME_DIR/.config ;;
 esac
 DATA_BASE=${XDG_DATA_HOME:-}
 case $DATA_BASE in
-    /*) ;;
+    /*) while [ "${DATA_BASE%/}" != "$DATA_BASE" ]; do DATA_BASE=${DATA_BASE%/}; done ;;
     *) DATA_BASE=$HOME_DIR/.local/share ;;
 esac
 safe_path "$CONFIG_BASE" || fail 8 "XDG_CONFIG_HOME has unsupported characters"
@@ -135,7 +144,12 @@ LOG=$DATA/notifyd.log
 DIRS_FILE=$DATA/installed-dirs
 UNIT_DIR=$CONFIG_BASE/systemd/user
 UNIT=$UNIT_DIR/$UNIT_NAME
-WANTS_LINK=$UNIT_DIR/default.target.wants/$UNIT_NAME
+WANTS_DIR=$UNIT_DIR/default.target.wants
+WANTS_LINK=$WANTS_DIR/$UNIT_NAME
+
+real_unit_path() {
+    [ ! -L "$CONFIG_BASE/systemd" ] && [ ! -L "$UNIT_DIR" ]
+}
 
 # The lock on HOME, held to the exit.
 command -v flock >/dev/null 2>&1 || fail 13 "flock not found (util-linux); it is needed for the lock"
@@ -152,6 +166,10 @@ case $rc in
 esac
 
 # 1. The config file goes first: that is what makes notifyd exit.
+if [ -L "$CONFIG_DIR" ]; then
+    fail 8 "removal incomplete: $CONFIG_DIR is a symlink; verify its target, manually remove" \
+        "$CONFIG so notifyd can exit, then move the symlink aside and rerun uninstall.sh"
+fi
 rm -f "$CONFIG"
 
 USER_ID=$(id -u)
@@ -160,8 +178,9 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$USER_ID" ]; then
     export XDG_RUNTIME_DIR
 fi
 
-PYZ_PATTERN=$(printf '%s\n' "$PYZ" | sed 's/[.+]/\\&/g')
-PATTERN="^[^ ]*python[^ ]* +$PYZ_PATTERN( |\$)"
+# Old argv can have extra slashes after HOME or XDG_DATA_HOME.
+PYZ_PATTERN=$(printf '%s\n' "$PYZ" | sed 's/[.+]/\\&/g; s,/,/+,g')
+PATTERN="^[^ ]*python[^ ]* +(-I +)?$PYZ_PATTERN( |\$)"
 HAVE_PGREP=
 if command -v pgrep >/dev/null 2>&1; then
     HAVE_PGREP=yes
@@ -232,7 +251,13 @@ while [ "$STATE" = running ] && [ "$waited" -lt "$WAIT" ]; do
 done
 
 # 3. The service manager entries.
-if [ -n "$HAVE_UNIT" ]; then
+INCOMPLETE=
+if [ -n "$HAVE_UNIT" ] && { ! real_unit_path || [ -L "$WANTS_DIR" ]; }; then
+    # Even disable can unlink files through a linked directory.
+    INCOMPLETE=yes
+    say "error: removal incomplete: linked systemd directory; verify its target and manually" \
+        "remove the helper unit $UNIT and its enablement link $WANTS_LINK"
+elif [ -n "$HAVE_UNIT" ]; then
     if [ -n "$SYSTEMD" ]; then
         systemctl --user disable "$UNIT_NAME" >/dev/null 2>&1 \
             || say "warning: systemctl --user disable $UNIT_NAME failed; its files are removed"
@@ -250,7 +275,7 @@ cron_failed() {
     say "warning: $*; remove the crontab line ending with ' $MARKER' by hand"
 }
 if command -v crontab >/dev/null 2>&1; then
-    WORK=$(mktemp -d "${TMPDIR:-/tmp}/phopencode-uninstall.XXXXXX")
+    make_work
     rc=0
     crontab -l >"$WORK/current" 2>"$WORK/crontab.err" || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -287,22 +312,89 @@ else
 fi
 
 # 4. Files and the directories install.sh created, each only if empty.
-CREATED=
-if [ -f "$DIRS_FILE" ]; then
-    CREATED=$(sed -n '1!G;h;$p' "$DIRS_FILE")
-fi
-rm -f "$PYZ" "$LOG" "$DIRS_FILE" "$DATA"/.notifyd.pyz.*
-for dir in "$DATA" "$CONFIG_DIR" $CREATED; do
-    safe_path "$dir" || continue
+owned_file() {
+    [ ! -L "$1" ] && [ -f "$1" ] || return 1
+    ls -nd "$1" | {
+        read -r perms links owner rest && [ "$links" = 1 ] && [ "$owner" = "$USER_ID" ]
+    }
+}
+
+# Unmarked six-character mktemp names are indistinguishable from ordinary backups.
+# Clean marked files and legacy decimal PIDs only (Linux pid_max is at most 2^22,
+# exclusive). Check length before comparing so even very long dates are harmless.
+remove_temps() {
+    for temp in "$1".install-tmp.??????; do
+        case ${temp#"$1".install-tmp.} in
+            *[!A-Za-z0-9]*) continue ;;
+        esac
+        if owned_file "$temp"; then rm -f "$temp"; fi
+    done
+    for temp in "$1".[1-9]*; do
+        suffix=${temp#"$1".}
+        case $suffix in
+            *[!0-9]*) continue ;;
+        esac
+        [ "${#suffix}" -le 7 ] && [ "$suffix" -lt 4194304 ] || continue
+        if owned_file "$temp"; then rm -f "$temp"; fi
+    done
+}
+
+remove_if_empty_dir() {
+    dir=$1
+    safe_path "$dir" || return 0
+    # A manifest entry must be a path install.sh could actually have created. The config
+    # base already existed (it contained notifyd.json); only data parents may be new.
     case $dir in
-        "$HOME_DIR"/*|"$CONFIG_BASE"|"$CONFIG_BASE"/*|"$DATA_BASE"|"$DATA_BASE"/*) ;;
-        *) continue ;;
+        "$HOME_DIR"|"$CONFIG_BASE") return 0 ;;
+        "$CONFIG_BASE/systemd"|"$UNIT_DIR"|"$WANTS_DIR") real_unit_path || return 0 ;;
+        "$CONFIG_DIR"|"$DATA") ;;
+        "$HOME_DIR"/*|"$CONFIG_BASE"/*)
+            case $DATA_BASE in
+                "$dir"|"$dir"/*) ;;
+                *) return 0 ;;
+            esac
+            # Check the data base itself as well as its recorded parents for linked ancestors.
+            parent=${dir%/*}
+            while [ "$parent" != "$HOME_DIR" ] && [ "$parent" != "$CONFIG_BASE" ]; do
+                [ ! -L "$parent" ] || return 0
+                parent=${parent%/*}
+            done ;;
+        "$DATA_BASE") ;; # External data base, outside both trees.
+        *) return 0 ;;
     esac
-    if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+    if [ ! -L "$dir" ] && [ -d "$dir" ]; then
         rmdir "$dir" 2>/dev/null || true
     fi
-done
+}
 
+REVERSED_DIRS=
+if [ -L "$DATA" ]; then
+    INCOMPLETE=yes
+    say "error: removal incomplete: $DATA is a symlink; verify its target and manually remove" \
+        "the helper's notifyd.pyz, notifyd.log and installed-dirs there"
+elif [ -d "$DATA" ]; then
+    if owned_file "$DIRS_FILE"; then
+        make_work
+        sed -n '1!G;h;$p' "$DIRS_FILE" >"$WORK/dirs"
+        REVERSED_DIRS=$WORK/dirs
+    fi
+    rm -f "$PYZ" "$LOG" "$DIRS_FILE"
+    remove_temps "$DATA/.notifyd.pyz"
+    remove_if_empty_dir "$DATA"
+fi
+if real_unit_path && [ -d "$UNIT_DIR" ]; then
+    remove_temps "$UNIT_DIR/.$UNIT_NAME"
+fi
+remove_if_empty_dir "$CONFIG_DIR"
+if [ -n "$REVERSED_DIRS" ]; then
+    while IFS= read -r dir || [ -n "$dir" ]; do
+        remove_if_empty_dir "$dir"
+    done <"$REVERSED_DIRS"
+    # Removing nested data parents may just have emptied the config directory.
+    remove_if_empty_dir "$CONFIG_DIR"
+fi
+
+if [ -n "$INCOMPLETE" ]; then exit 8; fi
 case $STATE in
     running)
         say "notifyd is still running after ${WAIT}s; its files are removed and it exits by" \

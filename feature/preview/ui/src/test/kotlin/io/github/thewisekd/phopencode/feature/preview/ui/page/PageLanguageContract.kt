@@ -1,17 +1,26 @@
 package io.github.thewisekd.phopencode.feature.preview.ui.page
 
 import android.app.Application
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.ExternalLink
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageState
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageStatus
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewFailure
 import org.junit.Rule
 import org.junit.Test
 import org.robolectric.Shadows.shadowOf
+import kotlin.test.assertTrue
 
 /** One problem the page shows in place of the WebView: its title and its message. */
 internal data class ExpectedProblem(val title: String, val message: String)
@@ -144,5 +153,22 @@ abstract class PageLanguageContract {
         compose.onNodeWithText(strings.externalOpen).performClick()
 
         compose.onNodeWithText(strings.externalFailed).assertIsDisplayed()
+    }
+
+    @Test
+    fun `a long external address scrolls vertically and keeps both actions visible`() {
+        val longUrl = "https://docs.example.invalid/" + (1..250).joinToString("/") { "segment-$it" }
+        val state = PageState(port = PAGE_PORT, status = PageStatus.Loaded, pendingExternal = ExternalLink(longUrl))
+        compose.setPageScreen(state)
+        compose.waitForIdle()
+
+        val body = compose.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and hasAnyAncestor(isDialog()),
+        ).assertIsDisplayed()
+        val range = body.fetchSemanticsNode().config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
+        assertTrue(range != null && range.maxValue() > 0f, "external link dialog must scroll vertically: $range")
+        compose.onNodeWithText(strings.externalTitle).assertIsDisplayed()
+        compose.onNodeWithText(strings.externalOpen).assertIsDisplayed()
+        compose.onNodeWithText(strings.cancel).assertIsDisplayed()
     }
 }
