@@ -425,8 +425,10 @@ class HttpEventStreamTest {
 
     @Test
     fun `channel byte cap applies backpressure without losing or reordering events`() = realTime { h ->
-        h.assertMultibyteBackpressure { dispatcher, _ ->
-            HttpSseConnector(h.transport, maxEventBytes = 4_096, maxBufferedBytes = 2_500L, readerDispatcher = dispatcher)
+        for (mixedWidth in listOf(false, true)) {
+            h.assertMultibyteBackpressure(mixedWidth) { dispatcher, _ ->
+                HttpSseConnector(h.transport, maxEventBytes = 4_096, maxBufferedBytes = 2_500L, readerDispatcher = dispatcher)
+            }
         }
     }
 
@@ -449,15 +451,17 @@ class HttpEventStreamTest {
     }
 
     private suspend fun Harness.assertMultibyteBackpressure(
+        mixedWidth: Boolean = true,
         createConnector: (CoroutineDispatcher, String) -> HttpSseConnector,
     ) {
         val body = stream()
         // 500 bytes of data, 300 of type and 200 of retained id. Omitting either metadata
         // field would let a third event through; counting either twice changes the peak.
         val wide = "世界🙂".repeat(10) // 100 bytes of three- and four-byte characters.
-        val id = "ş".repeat(50) + wide
-        val type = "ç".repeat(100) + wide
-        val events = List(10) { i -> SseEvent(type, id, "$i:" + "é".repeat(199) + wide) }
+        val id = if (mixedWidth) "ş".repeat(50) + wide else "ş".repeat(100)
+        val type = if (mixedWidth) "ç".repeat(100) + wide else "ç".repeat(150)
+        val payload = if (mixedWidth) "é".repeat(199) + wide else "é".repeat(249)
+        val events = List(10) { i -> SseEvent(type, id, "$i:$payload") }
         val eventBytes = (id + type + events.first().data).encodeToByteArray().size
         val expectedPeak = (2_500L / eventBytes) * eventBytes
         val executor = Executors.newSingleThreadExecutor()
