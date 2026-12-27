@@ -10,6 +10,7 @@ import io.github.thewisekd.phopencode.core.ssh.quote.ShellQuote
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
@@ -220,6 +221,40 @@ class ServerStartIntegrationTest {
 
     @Test
     fun `an unreaped launcher cannot report ready or prevent verified child cleanup`() {
+        checkUnreapedLauncher(StartScript.startCommand(ServerStartOptions(timeout = 3.seconds)))
+    }
+
+    @Test
+    fun `ps detects an unreaped launcher when its status file is unavailable`() {
+        checkUnreapedLauncher(startWithoutStatus())
+    }
+
+    @Test
+    fun `a ps without thread counts can still identify an unreaped launcher`() {
+        hideThreadCounts()
+        checkUnreapedLauncher(startWithoutStatus())
+    }
+
+    private fun hideThreadCounts() {
+        val ps = server.bin.resolve("ps")
+        ps.writeText(
+            $$$"""
+            #!/bin/sh
+            case "$*" in *nlwp*) exit 1 ;; esac
+            exec /usr/bin/ps "$@"
+            """.trimIndent(),
+        )
+        Files.setPosixFilePermissions(ps, PosixFilePermissions.fromString("rwx------"))
+    }
+
+    private fun startWithoutStatus(): String {
+        val command = StartScript.startCommand(ServerStartOptions(timeout = 3.seconds))
+        val status = "/proc/\$pid/status"
+        check(status in command)
+        return command.replace(status, "/dev/null")
+    }
+
+    private fun checkUnreapedLauncher(command: String) {
         givenFake("exit-ready")
         home.resolve("orphan").writeText(ORPHAN)
         // Adopt the detached launcher and wait only for the supervisor, leaving the launcher a zombie.
@@ -231,10 +266,58 @@ class ServerStartIntegrationTest {
             sys.exit(subprocess.call(sys.argv[1:]))
         """.trimIndent()
         val prefix = ShellQuote.join(listOf("python3", "-c", subreaper))
-        val output = runStartScript("$prefix ${StartScript.startCommand(ServerStartOptions(timeout = 3.seconds))}")
+        val output = runStartScript("$prefix $command")
         assertEquals("phopencode-start-pid=${recordedPid()!!}\nphopencode-start=exited\n", output)
         assertTrue(record.resolve("stopped.exit-ready").exists())
         assertFalse(Procs.alive(record.resolve("pid-child.exit-ready").readText().trim().toLong()))
+    }
+
+    @Test
+    fun `a worker still serves after the launcher main thread exits`() {
+        checkServingWorker(StartScript.startCommand(ServerStartOptions(timeout = 3.seconds)))
+    }
+
+    @Test
+    fun `ps recognizes a serving worker even when its leader is a zombie`() {
+        checkServingWorker(startWithoutStatus())
+    }
+
+    @Test
+    fun `a ps without thread counts can still flag a multithreaded launcher`() {
+        hideThreadCounts()
+        checkServingWorker(startWithoutStatus())
+    }
+
+    private fun checkServingWorker(command: String) {
+        givenFake("worker")
+        home.resolve("worker").writeText(
+            """
+            import ctypes, os, socket, threading, time
+            from pathlib import Path
+
+            def serve():
+                while not any(line.startswith('State:') and line.split()[1] == 'Z'
+                              for line in Path('/proc/self/status').read_text().splitlines()):
+                    time.sleep(0.01)
+                with socket.socket() as listener:
+                    listener.bind(('127.0.0.1', 0))
+                    listener.listen()
+                    print('server listening on http://127.0.0.1:', listener.getsockname()[1], sep='', flush=True)
+                    with listener.accept()[0] as client:
+                        client.sendall(b'!')
+                os._exit(0)
+
+            threading.Thread(target=serve).start()
+            ctypes.CDLL(None).pthread_exit(None)
+            """.trimIndent(),
+        )
+        val output = runStartScript(command)
+        val prefix = "phopencode-start-pid=${recordedPid()!!}\nphopencode-start-ready=server listening on http://127.0.0.1:"
+        assertTrue(output.startsWith(prefix), output)
+        Socket("127.0.0.1", output.removePrefix(prefix).trim().toInt()).use {
+            it.soTimeout = 3000
+            assertEquals('!'.code, it.getInputStream().read())
+        }
     }
 
     @Test
@@ -256,14 +339,33 @@ class ServerStartIntegrationTest {
     }
 
     @Test
+    fun `a replacement log cannot turn a configuration failure into a port conflict`() {
+        val child = earlyExit("exit-replaced")
+        assertEquals("EADDRINUSE\n", stateDir.resolve("server-${recordedPid()!!}.log").readText())
+        assertFalse(Procs.alive(child))
+    }
+
+    @Test
     fun `without procfs the log path still reports a port conflict but cannot verify a group`() {
         givenFake("inuse")
         home.resolve("orphan").writeText(ORPHAN)
         val command = StartScript.startCommand(ServerStartOptions(timeout = 3.seconds)).replace("/proc/", "/dev/null/")
         val output = runStartScript(command)
         assertEquals("phopencode-start-pid=${recordedPid()!!}\nphopencode-start=port-in-use\n", output)
-        assertTrue(Procs.alive(record.resolve("pid-child.inuse").readText().trim().toLong()))
+        assertUnsignalled(record.resolve("pid-child.inuse").readText().trim().toLong())
         assertFalse(record.resolve("stopped.inuse").exists())
+    }
+
+    private fun assertUnsignalled(child: Long) {
+        record.resolve("ping").writeText("")
+        val start = TimeSource.Monotonic.markNow()
+        while (!record.resolve("pong").exists()) {
+            assertFalse(record.resolve("signalled").exists(), "Child received TERM")
+            assertTrue(start.elapsedNow() < 5.seconds, "Child did not respond")
+            Thread.sleep(20)
+        }
+        assertTrue(Procs.alive(child))
+        assertFalse(record.resolve("signalled").exists())
     }
 
     @Test
@@ -271,8 +373,7 @@ class ServerStartIntegrationTest {
         val child = earlyExit("exit-redirected")
         try {
             assertTrue(Files.isRegularFile(record.resolve("other.log")))
-            assertTrue(Procs.alive(child))
-            assertFalse(record.resolve("signalled").exists())
+            assertUnsignalled(child)
         } finally {
             StartTestServer.kill(child)
             awaitGone(child)
@@ -560,9 +661,11 @@ class ServerStartIntegrationTest {
             case $mode in
               exit-redirected) exec >"$rec/other.log" 2>&1; trap ': > "$rec/signalled"; exit 0' TERM ;;
               exit-resistant) trap '' TERM ;;
-              *) trap 'sleep 0.3; : > "$rec/stopped.$mode"; exit 0' TERM ;;
+              *) trap ': > "$rec/signalled"; sleep 0.3; : > "$rec/stopped.$mode"; exit 0' TERM ;;
             esac
             echo $$ > "$rec/pid-child.$mode"
+            while [ ! -f "$rec/ping" ]; do sleep 0.05; done
+            : > "$rec/pong"
             while :; do sleep 1; done
         """.trimIndent() + "\n"
 
@@ -588,18 +691,20 @@ class ServerStartIntegrationTest {
               while [ ! -s "${'$'}rec/pid-child.${'$'}mode" ]; do sleep 0.01; done
             fi
             case ${'$'}mode in
+              worker) exec python3 "${'$'}HOME/worker" ;;
               ok) echo "opencode starting"; echo "server listening on http://127.0.0.1:${'$'}port" ;;
               color) printf '\033[32mserver listen\033[1ming on\033[0m http://127.0.0.1:4096\n' ;;
               decorated) printf '\033]%0469d\007server listening on http://127.0.0.1:4096\n' 0 ;;
               wide) echo "server listening on http://0.0.0.0:${'$'}port" ;;
               inuse) echo "error: Failed to start server. Is port ${'$'}port in use? EADDRINUSE" >&2; exit 1 ;;
               exit-ready) printf 'server listen\033[1ming on http://127.0.0.1:4096\n'; exit 3 ;;
-              inuse-swept-*|inuse-replaced)
-                echo "EADDRINUSE" >&2
+              inuse-swept-*|inuse-replaced|exit-replaced)
+                if [ "${'$'}mode" = exit-replaced ]; then echo "fatal: no config" >&2; else echo "EADDRINUSE" >&2; fi
                 log="${'$'}HOME/.local/state/phopencode/server-${'$'}${'$'}.log"
                 while [ ! -f "${'$'}log" ]; do sleep 0.01; done
                 rm -f "${'$'}log"
                 if [ "${'$'}mode" = inuse-replaced ]; then echo replacement > "${'$'}log"; fi
+                if [ "${'$'}mode" = exit-replaced ]; then echo EADDRINUSE > "${'$'}log"; fi
                 exit 3 ;;
               exit|exit-*) echo "fatal: no config" >&2; exit 3 ;;
               split) printf 'server listening on http://127.0.0.1:41'; sleep 1; printf '23\n' ;;

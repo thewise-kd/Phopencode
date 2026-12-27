@@ -90,12 +90,23 @@ internal object StartScript {
         launcher_alive() {
           # Signal zero also succeeds for an exited launcher awaiting reaping.
           kill -0 "$pid" 2>/dev/null || return 1
-          launcher_state=
+          # On Linux pthread_exit can leave a zombie leader while other threads still serve.
+          launcher_state= launcher_threads=
           while read -r key value rest; do
-            if [ "$key" = State: ]; then launcher_state=$value; break; fi
+            case $key in
+              State:) launcher_state=$value ;;
+              Threads:) launcher_threads=$value; break ;;
+            esac
           done 2>/dev/null < "/proc/$pid/status"
-          if [ -z "$launcher_state" ]; then launcher_state=$(ps -p "$pid" -o stat= 2>/dev/null); fi
-          case $launcher_state in Z*|X*|x*) return 1 ;; esac
+          if [ -z "$launcher_state" ]; then
+            # Some non-Linux ps implementations support stat but not nlwp.
+            set -- $(ps -p "$pid" -o stat= -o nlwp= 2>/dev/null || ps -p "$pid" -o stat= 2>/dev/null)
+            launcher_state=${1-} launcher_threads=${2-}
+          fi
+          case $launcher_state:$launcher_threads in
+            *l*:) ;; # Without a count, honor ps's multithreaded flag.
+            Z*|X*|x*) [ "${launcher_threads:-1}" -gt 1 ] 2>/dev/null || return 1 ;;
+          esac
           kill -0 "$pid" 2>/dev/null
         }
         launch_group_alive() {
