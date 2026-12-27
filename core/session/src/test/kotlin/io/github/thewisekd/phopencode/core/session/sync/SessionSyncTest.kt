@@ -600,6 +600,31 @@ class SessionSyncTest {
     }
 
     @Test
+    fun `page growth recovers within the page budget after two failed probes`() = runTest {
+        val f = SyncFixture(pageSize = 8, maxPages = 32)
+        val history = (1..96).map { user(it) }
+        val failedProbes = mutableSetOf<Int>()
+        f.messages.listOverride = { query ->
+            val offset = query.cursor?.value?.toInt() ?: 0
+            val limit = checkNotNull(query.limit)
+            if (limit > 1 && (offset == 0 || failedProbes.size < 2 || offset in failedProbes)) {
+                if (offset > 0) failedProbes += offset
+                throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
+            }
+            val end = minOf(offset + limit, history.size)
+            val next = if (end == history.size) null else PageCursor(end.toString())
+            Page(items = history.subList(offset, end), nextCursor = next)
+        }
+
+        f.start(backgroundScope)
+        runCurrent()
+
+        assertEquals(2, failedProbes.size)
+        assertEquals(SyncPhase.Live, f.phase)
+        assertEquals(history, f.session.messages)
+    }
+
+    @Test
     fun `a single message over the byte limit ends the sync without restarting`() = runTest {
         val f = SyncFixture(pageSize = 5)
         val limits = mutableListOf<Int>()
