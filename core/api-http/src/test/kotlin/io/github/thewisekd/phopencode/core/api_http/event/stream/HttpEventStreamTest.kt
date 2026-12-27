@@ -454,9 +454,12 @@ class HttpEventStreamTest {
         val body = stream()
         // 500 bytes of data, 300 of type and 200 of retained id. Omitting either metadata
         // field would let a third event through; counting either twice changes the peak.
-        val id = "ş".repeat(100)
-        val type = "ç".repeat(150)
-        val events = List(10) { i -> SseEvent(type, id, "$i:" + "é".repeat(249)) }
+        val wide = "世界🙂".repeat(10) // 100 bytes of three- and four-byte characters.
+        val id = "ş".repeat(50) + wide
+        val type = "ç".repeat(100) + wide
+        val events = List(10) { i -> SseEvent(type, id, "$i:" + "é".repeat(199) + wide) }
+        val eventBytes = (id + type + events.first().data).encodeToByteArray().size
+        val expectedPeak = (2_500L / eventBytes) * eventBytes
         val executor = Executors.newSingleThreadExecutor()
         executor.asCoroutineDispatcher().use { dispatcher ->
             val connector = createConnector(dispatcher, id)
@@ -466,7 +469,7 @@ class HttpEventStreamTest {
                 events.forEach { body.write("event: $type\ndata: ${it.data}\n\n") }
                 // Only suspension frees the reader thread while the streaming body is open.
                 val peak = executor.submit<Long> { connector.bufferedBytesHighWater }
-                assertEquals(2_000L, peak.get(5, TimeUnit.SECONDS))
+                assertEquals(expectedPeak, peak.get(5, TimeUnit.SECONDS))
 
                 val received = mutableListOf<SseEvent>()
                 withTimeout(5_000) {
@@ -476,7 +479,7 @@ class HttpEventStreamTest {
                     }
                 }
                 assertEquals(events, received)
-                assertEquals(2_000L, connector.bufferedBytesHighWater)
+                assertEquals(expectedPeak, connector.bufferedBytesHighWater)
             } finally {
                 connection.close()
             }
