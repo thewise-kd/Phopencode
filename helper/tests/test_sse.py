@@ -19,6 +19,7 @@ from notifyd import sse
 
 # Assembled at runtime so that no literal secret sits in the repository.
 PASSWORD = "sentinel" + "-pw-" + "Q7x" + "\u00e7"
+BASIC_AUTH = "Basic " + base64.b64encode(("opencode:" + PASSWORD).encode("utf-8")).decode("ascii")
 CONTENT = "SENTINEL" + "_CONTENT_" + "9f2"
 
 
@@ -275,7 +276,7 @@ class ClientConnectionTest(unittest.TestCase):
         self.assertEqual(["evt_v6", "evt_v4", "evt_v4", "evt_v6"], [e.id for e in events])
         for _, headers in v6.requests + v4.requests:
             self.assertEqual("localhost:4096", headers["Host"])
-            self.assertIn("Authorization", headers)
+            self.assertEqual(BASIC_AUTH, headers["Authorization"])
 
     def test_http_localhost_never_adds_unlisted_or_untrusted_candidates(self):
         unsafe = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, 4096))
@@ -295,8 +296,7 @@ class ClientConnectionTest(unittest.TestCase):
             events = list(c.connect_once())
             path, headers = server.requests[0]
         self.assertEqual("/api/event", urlsplit(path).path)
-        expected = "Basic " + base64.b64encode(("opencode:" + PASSWORD).encode("utf-8")).decode("ascii")
-        self.assertEqual(expected, headers["Authorization"])
+        self.assertEqual(BASIC_AUTH, headers["Authorization"])
         self.assertEqual("text/event-stream", headers["Accept"])
         self.assertEqual(["server.connected"], [e.type for e in events])
 

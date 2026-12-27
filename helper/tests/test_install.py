@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 import unittest
+from itertools import product
 from pathlib import Path
 
 HELPER = Path(__file__).resolve().parent.parent
@@ -860,21 +861,30 @@ class UninstallTest(unittest.TestCase):
         self.assertFalse(box.unit.parent.exists())
 
     def test_removes_only_recorded_data_parents_under_config_base(self):
-        for xdg in (False, True):
-            with self.subTest(xdg=xdg):
+        for xdg, existing_local in product((False, True), repeat=2):
+            with self.subTest(xdg=xdg, existing_local=existing_local):
                 box = Sandbox(self, xdg=xdg)
                 box.write_config()
                 local = box.config_home / "local"
+                if existing_local:
+                    local.mkdir()
                 extra = {"XDG_DATA_HOME": str(local / "share")}
                 result = box.install(extra=extra)
                 self.assertEqual(result.returncode, 0, result.err)
                 manifest = local / "share" / "phopencode" / "installed-dirs"
-                self.assertIn(str(local), manifest.read_text().splitlines())
-                # Process the forged entry last, when the pre-existing config base is empty.
-                manifest.write_text(str(box.config_home) + "\n" + manifest.read_text())
+                recorded = manifest.read_text().splitlines()
+                self.assertIn(str(local / "share"), recorded)
+                if existing_local:
+                    self.assertNotIn(str(local), recorded)
+                else:
+                    self.assertIn(str(local), recorded)
+                    # Process the forged entry last, when the pre-existing config base is empty.
+                    manifest.write_text(str(box.config_home) + "\n" + manifest.read_text())
                 result = box.uninstall(extra=extra)
                 self.assertEqual(result.returncode, 0, result.err)
-                self.assertEqual(list(box.config_home.iterdir()), [])
+                self.assertEqual(list(box.config_home.iterdir()), [local] if existing_local else [])
+                if existing_local:
+                    self.assertEqual(list(local.iterdir()), [])
 
     def test_removes_config_dir_when_recorded_data_parents_were_inside_it(self):
         box = Sandbox(self, xdg=True)
