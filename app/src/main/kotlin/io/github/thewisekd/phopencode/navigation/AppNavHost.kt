@@ -1,7 +1,6 @@
 package io.github.thewisekd.phopencode.navigation
 
 import android.content.Intent
-import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -9,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -18,6 +18,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navOptions
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
+import io.github.thewisekd.phopencode.core.navigation.NotifyRoute
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
@@ -29,6 +30,7 @@ import io.github.thewisekd.phopencode.feature.git.ui.gitGraph
 import io.github.thewisekd.phopencode.feature.notify.ui.notifyGraph
 import io.github.thewisekd.phopencode.feature.preview.ui.previewGraph
 import io.github.thewisekd.phopencode.feature.sessions.ui.sessionsGraph
+import io.github.thewisekd.phopencode.feature.settings.ui.deletingAppData
 import io.github.thewisekd.phopencode.feature.settings.ui.settingsGraph
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -78,7 +80,7 @@ fun NavController.openDeepLink(intent: Intent): Boolean {
     return true
 }
 
-/** Deferred links must pass the same graph check before replacing a previously accepted URI. */
+/** Deferred taps must pass the same graph check as immediate links. */
 internal fun NavController.matchingDeepLink(intent: Intent): NavDeepLinkRequest? {
     val uri = intent.data ?: return null
     return NavDeepLinkRequest.Builder.fromUri(uri).build().takeIf { graph.hasDeepLink(it) }
@@ -92,12 +94,13 @@ class GuideReset {
 private const val RECOVERY_GUIDE = "postWipeGuide"
 
 /** The marker survives recreation and leaves with this guide entry, unlike the global reset request. */
-internal fun NavController.showsRecoveryGuide(): Boolean =
-    currentBackStackEntry?.savedStateHandle?.get<Boolean>(RECOVERY_GUIDE) == true
+internal fun NavController.wipeInProgress(): Boolean =
+    deletingAppData() || currentBackStackEntry?.savedStateHandle?.get<Boolean>(RECOVERY_GUIDE) == true
 
-/** Keeps the latest tap through recreation, only for the activity that received it. */
-internal class DeferredNotification : ViewModel() {
-    var uri: Uri? = null
+/** Pending is the only notification destination. Save just the tap, never the incoming URI. */
+internal class DeferredNotification(state: SavedStateHandle) : ViewModel() {
+    val queued = state.getMutableStateFlow("pendingNotification", false)
+    var resolveOnMount = false
 }
 
 /** Wait for the server list so the notification cannot cover a retry prompt or the post-wipe guide. */
@@ -108,13 +111,19 @@ internal fun DeliverDeferredNotification(
     notification: DeferredNotification,
 ) {
     LaunchedEffect(navController, reset, notification) {
-        // A different host can take the reset while this one is already on Servers. Either event
-        // wakes delivery; check the live stack because the winner may just have installed its guide.
-        combine(navController.currentBackStackEntryFlow, reset.pending) { _, _ -> Unit }.collect {
-            val uri = notification.uri ?: return@collect
-            if (reset.pending.value || !navController.showsServerListAlone()) return@collect
-            notification.uri = null
-            navController.openDeepLink(Intent(Intent.ACTION_VIEW, uri))
+        // An early tap over an ordinary restored screen behaves just like a live singleTop tap.
+        if (notification.resolveOnMount) {
+            notification.resolveOnMount = false
+            if (!reset.pending.value && !navController.wipeInProgress()) {
+                notification.queued.value = false
+                navController.navigate(NotifyRoute.Pending) { launchSingleTop = true }
+            }
+        }
+        // A fast handoff can conflate the reset pulse. The tap itself must also wake delivery.
+        combine(navController.currentBackStackEntryFlow, reset.pending, notification.queued) { _, _, _ -> Unit }.collect {
+            if (!notification.queued.value || reset.pending.value || !navController.showsServerListAlone()) return@collect
+            notification.queued.value = false
+            navController.navigate(NotifyRoute.Pending) { launchSingleTop = true }
         }
     }
 }

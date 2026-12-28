@@ -19,7 +19,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.DEFAULT_ARGS_KEY
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewmodel.MutableCreationExtras
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import io.github.thewisekd.phopencode.connection.LeaveFailedRestore
@@ -30,7 +32,6 @@ import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
 import io.github.thewisekd.phopencode.feature.settings.ui.prefs.ProvideAppLanguage
-import io.github.thewisekd.phopencode.feature.settings.ui.deletingAppData
 import io.github.thewisekd.phopencode.keepalive.AskForKeepAliveNotifications
 import io.github.thewisekd.phopencode.keepalive.KeepAliveConnection
 import io.github.thewisekd.phopencode.keepalive.NotificationAsks
@@ -41,7 +42,7 @@ import io.github.thewisekd.phopencode.navigation.GuideReset
 import io.github.thewisekd.phopencode.navigation.OpenGuideOnFirstLaunch
 import io.github.thewisekd.phopencode.navigation.matchingDeepLink
 import io.github.thewisekd.phopencode.navigation.openDeepLink
-import io.github.thewisekd.phopencode.navigation.showsRecoveryGuide
+import io.github.thewisekd.phopencode.navigation.wipeInProgress
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
@@ -76,7 +77,10 @@ import org.koin.android.ext.android.inject
 class MainActivity : ComponentActivity() {
     private val settings: SettingsRepository by inject()
     private val guideReset: GuideReset by inject()
-    private val notification by viewModels<DeferredNotification>()
+    // Restore the tap from this task's saved state only, never from external intent extras.
+    private val notification by viewModels<DeferredNotification>(extrasProducer = {
+        MutableCreationExtras(defaultViewModelCreationExtras).apply { this[DEFAULT_ARGS_KEY] = Bundle.EMPTY }
+    })
     private val keepAliveConnection: KeepAliveConnection by inject()
     private val notificationAsks: NotificationAsks by inject()
     private val restore: RestoreConnection by inject()
@@ -140,12 +144,16 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val nav = navController
-        // The host that took the recovery guide may not have received a tap yet.
-        val recovering = guideReset.pending.value || nav?.deletingAppData() == true || nav?.showsRecoveryGuide() == true
-        if (intent.data != null && (notification.uri != null || recovering)) {
-            // Before the recreated host mounts, only accept the known notification URI.
-            val matches = if (nav == null) intent.dataString == DeepLinks.PENDING else nav.matchingDeepLink(intent) != null
-            if (matches) notification.uri = intent.data
+        val beforeMount = nav?.currentDestination == null
+        val recovering = guideReset.pending.value || nav?.wipeInProgress() == true
+        if (intent.data != null && (beforeMount || notification.queued.value || recovering)) {
+            // Keep the launch intent intact: Navigation can restart a new task or ignore a link
+            // entirely when restoring a nonempty stack. Resolve early taps once it mounts instead.
+            val matches = if (beforeMount) intent.dataString == DeepLinks.PENDING else nav?.matchingDeepLink(intent) != null
+            if (matches && !notification.queued.value) {
+                notification.resolveOnMount = beforeMount && !recovering
+                notification.queued.value = true
+            }
             return
         }
         setIntent(intent)

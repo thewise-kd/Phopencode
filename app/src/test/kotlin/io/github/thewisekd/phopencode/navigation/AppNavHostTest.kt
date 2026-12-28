@@ -1,11 +1,11 @@
 package io.github.thewisekd.phopencode.navigation
 
-import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.lifecycle.SavedStateHandle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
@@ -13,7 +13,6 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import io.github.thewisekd.phopencode.StopKoinRule
 import io.github.thewisekd.phopencode.ThemeSettingsFake
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
-import io.github.thewisekd.phopencode.core.navigation.DeepLinks
 import io.github.thewisekd.phopencode.core.navigation.NotifyRoute
 import io.github.thewisekd.phopencode.core.navigation.Route
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
@@ -96,7 +95,7 @@ class AppNavHostTest {
     @Test
     fun `a waiting server list delivers its tap when another host takes the guide`() {
         val reset = GuideReset().apply { pending.value = true }
-        val notification = DeferredNotification().apply { uri = Uri.parse(DeepLinks.PENDING) }
+        val notification = DeferredNotification(SavedStateHandle()).apply { queued.value = true }
         val settings = ThemeSettingsFake(AppSettings(guideSeen = true))
         val startOther = mutableStateOf(false)
         lateinit var other: NavHostController

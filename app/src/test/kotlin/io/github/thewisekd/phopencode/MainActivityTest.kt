@@ -333,6 +333,16 @@ class MainActivityTest {
     }
 
     @Test
+    fun `launch extras cannot supply a saved pending tap`() {
+        storeGuide(seen = true)
+        val intent = view("phopencode://unknown").putExtra("pendingNotification", true)
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            compose.waitForIdle()
+            assertServersAlone(scenario)
+        }
+    }
+
+    @Test
     fun `a tap opens immediately over the ordinary first launch guide`() {
         storeGuide(seen = false)
         launch { scenario ->
@@ -365,13 +375,32 @@ class MainActivityTest {
             deliver(owner, DeepLinks.PENDING)
             assertTrue(reset.pending.value)
             launch { other ->
-                if (tapOnGuide) deliver(other, DeepLinks.PENDING)
+                if (tapOnGuide) {
+                    other.recreate()
+                    compose.waitForIdle()
+                    deliver(other, DeepLinks.PENDING)
+                }
                 dismissGuide(other)
                 if (tapOnGuide) popPendingToServers(other) else assertServersAlone(other)
             }
             owner.onActivity { assertNotNull(it.navController).popBackStack() }
             compose.waitForIdle()
             popPendingToServers(owner)
+        }
+    }
+
+    @Test
+    fun `a tap wakes delivery even if the reset is claimed in the same main thread turn`() {
+        storeGuide(seen = true)
+        val reset = GlobalContext.get().get<GuideReset>()
+        launch { scenario ->
+            scenario.onActivity {
+                reset.pending.value = true
+                InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
+                reset.pending.value = false
+            }
+            compose.waitForIdle()
+            popPendingToServers(scenario)
         }
     }
 
