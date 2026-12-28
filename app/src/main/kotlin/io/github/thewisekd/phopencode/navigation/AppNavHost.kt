@@ -31,6 +31,7 @@ import io.github.thewisekd.phopencode.feature.settings.ui.settingsGraph
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 
 /**
@@ -76,13 +77,18 @@ fun NavController.openDeepLink(intent: Intent): Boolean {
     return true
 }
 
+/** Survives a locale-driven recreation between the completed wipe and the navigation event. */
+class GuideReset {
+    internal val pending = MutableStateFlow(false)
+}
+
 /**
  * Opens the usage guide, `SettingsRoute.Guide`, above the server list on a launch while
  * [AppSettings.guideSeen] is false (P14.1). Compose it beside [AppNavHost], with the same
  * [navController].
  *
  * - It waits for the stored settings before it decides, so a guide already seen never flashes.
- * - It decides once per activity: the decision is saved state, so a rotation or a restored process
+ * - It decides once per activity or successful wipe: the decision is saved state, so a rotation or a restored process
  *   does not open the guide again, even if it was left without being recorded as seen.
  * - It opens the guide only when the server list alone is shown: a deep link that started the
  *   app, or a screen opened while the settings were read, is not covered. The guide then waits for
@@ -90,15 +96,27 @@ fun NavController.openDeepLink(intent: Intent): Boolean {
  * - Settings that cannot be read open no guide: the app must stay usable.
  */
 @Composable
-fun OpenGuideOnFirstLaunch(navController: NavHostController, settings: SettingsRepository) {
+fun OpenGuideOnFirstLaunch(navController: NavHostController, settings: SettingsRepository, reset: GuideReset? = null) {
     var decided by rememberSaveable { mutableStateOf(false) }
-    if (decided) return
-    LaunchedEffect(navController, settings) {
-        val seen = guideSeen(settings)
-        if (!seen && navController.showsServerListAlone()) {
-            navController.navigate(SettingsRoute.Guide) { launchSingleTop = true }
+    LaunchedEffect(navController, settings, reset) {
+        if (!decided) {
+            val seen = guideSeen(settings)
+            if (!seen && navController.showsServerListAlone()) {
+                navController.navigate(SettingsRoute.Guide) { launchSingleTop = true }
+                reset?.pending?.value = false
+            }
+            decided = true
         }
-        decided = true
+        val requests = reset?.pending ?: return@LaunchedEffect
+        requests.collect { pending ->
+            if (!pending) return@collect
+            // DataDeleted takes Preferences off the stack. Opening earlier would lose the guide
+            // in the same pop, or cover the error screen on an incomplete deletion.
+            navController.currentBackStackEntryFlow.first { navController.showsServerListAlone() }
+            if (requests.compareAndSet(true, false)) {
+                navController.navigate(SettingsRoute.Guide) { launchSingleTop = true }
+            }
+        }
     }
 }
 

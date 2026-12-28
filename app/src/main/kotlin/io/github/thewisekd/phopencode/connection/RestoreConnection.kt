@@ -15,6 +15,7 @@ import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
 import io.github.thewisekd.phopencode.core.storage_api.ProfileRepository
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
@@ -116,21 +117,31 @@ class RestoreConnection(
     /** Whether the connect screen was opened: from then on the connection is the user's. Main thread only writes. */
     private val takenOver = MutableStateFlow(false)
 
+    private val recordLock = Any()
+    private var wasActive = false
+
     init {
         scope.launch { followDisconnects() }
     }
 
     /** Records a move to idle from any other state, and clears the record once a connection stands. */
     private suspend fun followDisconnects() {
-        var previous: ConnectionState? = null
         state.collect { now ->
-            when {
-                now is ConnectionState.Connected -> record.record(disconnected = false)
-                now == ConnectionState.Idle && previous != null && previous != ConnectionState.Idle ->
-                    record.record(disconnected = true)
+            synchronized(recordLock) {
+                if (now != state.value) return@synchronized
+                when {
+                    now is ConnectionState.Connected -> record.record(disconnected = false)
+                    now == ConnectionState.Idle && wasActive -> record.record(disconnected = true)
+                }
+                wasActive = now != ConnectionState.Idle
             }
-            previous = now
         }
+    }
+
+    /** A queued idle emission from the wipe's disconnect must not write the marker back. */
+    internal fun clearDisconnectRecord() = synchronized(recordLock) {
+        wasActive = false
+        record.clear()
     }
 
     /**
@@ -276,6 +287,8 @@ interface DisconnectRecord {
     fun disconnected(): Boolean
 
     fun record(disconnected: Boolean)
+
+    fun clear() = record(false)
 }
 
 /**
@@ -320,6 +333,13 @@ class FileDisconnectRecord(directory: File) : DisconnectRecord {
         } catch (_: SecurityException) {
             // The same.
         }
+    }
+
+    /** Unlike a routine connection update, a wipe always retries the unlink and reports failure. */
+    override fun clear() = synchronized(lock) {
+        known = false
+        Files.deleteIfExists(file.toPath())
+        Unit
     }
 
     internal companion object {

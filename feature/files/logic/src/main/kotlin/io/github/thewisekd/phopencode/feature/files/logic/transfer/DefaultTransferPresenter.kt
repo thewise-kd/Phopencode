@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -441,6 +443,29 @@ class DefaultTransferQueue(
      */
     internal fun cancelAllJobs() {
         drain().forEach { it.cancel() }
+    }
+
+    /**
+     * Settings wipe, after disconnect. A hidden runner can still be closing its stream and a
+     * removed download can still be cleaning up on [cleanupContext]. Keep their grants until both
+     * are done. Recheck under the lock before discarding the history and its document references.
+     */
+    suspend fun clearAll() {
+        while (true) {
+            val runners = drain()
+            if (runners.isNotEmpty()) {
+                runners.forEach { it.cancelAndJoin() }
+                continue
+            }
+            documentsInUse.first { !it }
+            synchronized(lock) {
+                if (!documentsInUse.value) {
+                    entries = emptyList()
+                    publish()
+                    return
+                }
+            }
+        }
     }
 
     private suspend fun run(id: TransferId, attempt: Int) {

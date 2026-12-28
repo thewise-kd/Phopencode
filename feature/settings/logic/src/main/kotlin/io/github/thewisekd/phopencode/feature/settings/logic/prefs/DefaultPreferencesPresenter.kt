@@ -15,6 +15,7 @@ import io.github.thewisekd.phopencode.feature.settings.logic.contract.Preference
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesState
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 
 /**
@@ -77,7 +79,7 @@ import kotlinx.coroutines.yield
  * @param settings The stored preferences.
  * @param locales Puts a stored language on screen at once.
  * @param disconnector Ends the active connection before all data is deleted.
- * @param scope The destination's scope; work started here stops with it.
+ * @param scope The destination's scope; only a confirmed wipe already underway outlives it.
  */
 class DefaultPreferencesPresenter(
     private val settings: SettingsRepository,
@@ -211,7 +213,8 @@ class DefaultPreferencesPresenter(
             }
             is Work.Theme -> save({ settings.setTheme(item.theme) }) { it.copy(theme = item.theme) }
             is Work.Limit -> save({ settings.setFileSizeLimit(item.bytes) }) { it.copy(fileSizeLimitBytes = item.bytes) }
-            Work.DeleteAll -> deleteAll()
+            // Once started, a confirmed wipe must finish even if its screen leaves the stack.
+            Work.DeleteAll -> withContext(NonCancellable) { deleteAll() }
         }
     }
 

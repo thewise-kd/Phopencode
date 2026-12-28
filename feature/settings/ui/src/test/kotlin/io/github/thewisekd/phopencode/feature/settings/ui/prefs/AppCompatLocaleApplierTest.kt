@@ -21,8 +21,7 @@ import kotlin.test.assertEquals
  *
  * From API 33 it goes to the framework's LocaleManager itself, which changes the language of a plain
  * ComponentActivity at once: AppCompat alone would find no AppCompat activity there and do nothing.
- * Below 33 the choice is only stored by AppCompat; the app's plain ComponentActivity does not pick it
- * up until an app-level change, an accepted limitation of P10.9.
+ * Below 33 the choice is kept by AppCompat; MainActivityTest covers the UI's resource override.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26, 36])
@@ -76,11 +75,6 @@ class AppCompatLocaleApplierTest {
         assertEquals("en", appLocales())
     }
 
-    /**
-     * The documented limitation below API 33: the choice is only stored through AppCompatDelegate
-     * (the plain ComponentActivity does not pick it up), and storing it never crashes, with or
-     * without a context.
-     */
     @Test
     fun `below 33 the choice is stored through AppCompatDelegate without crashing`() {
         assumeTrue(Build.VERSION.SDK_INT < 33)

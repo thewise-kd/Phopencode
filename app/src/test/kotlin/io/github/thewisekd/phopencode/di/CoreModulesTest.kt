@@ -80,7 +80,8 @@ class CoreModulesTest {
 
         assertSame(repositories.profiles, koin.get<ProfileRepository>())
         assertSame(repositories.knownHosts, koin.get<KnownHostsStore>())
-        assertSame(repositories.settings, koin.get<SettingsRepository>())
+        val settings = assertIs<WipingSettingsRepository>(koin.get<SettingsRepository>())
+        assertSame(repositories.settings, settings.storage)
         assertSame(repositories.keyIndex, koin.get<SshKeyIndex>())
         assertSame(repositories.recentFolders, koin.get<RecentFoldersStore>())
         // The implementations are internal to core/storage; their names tell the real ones.
@@ -88,7 +89,7 @@ class CoreModulesTest {
         listOf(
             koin.get<ProfileRepository>(),
             koin.get<KnownHostsStore>(),
-            koin.get<SettingsRepository>(),
+            settings.storage,
             koin.get<SshKeyIndex>(),
             koin.get<RecentFoldersStore>(),
         ).forEach { store ->

@@ -20,6 +20,25 @@ class DefaultRegistryCatalogTest {
     private val registry = DefaultRegistryCatalog(connection)
 
     @Test
+    fun `wipe forgets every list and a late refresh cannot refill it`() = runTest {
+        registry.commands()
+        registry.agents()
+        registry.models()
+        connection.control.stall()
+        val refresh = async { registry.readCommands(refresh = true) }
+        runCurrent()
+        registry.clear()
+        connection.control.resume()
+        refresh.await()
+        registry.commands()
+        registry.agents()
+        registry.models()
+        assertEquals(3, connection.count("catalog.commands"))
+        assertEquals(2, connection.count("catalog.agents"))
+        assertEquals(2, connection.count("catalog.models"))
+    }
+
+    @Test
     fun `each list is read once per connection and kept`() = runTest {
         assertEquals(listOf(Fixtures.review, Fixtures.init), registry.commands())
         assertEquals(listOf(Fixtures.review, Fixtures.init), registry.commands())

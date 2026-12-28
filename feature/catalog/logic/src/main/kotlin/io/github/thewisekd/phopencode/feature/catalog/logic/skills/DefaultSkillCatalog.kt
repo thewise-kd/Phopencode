@@ -36,7 +36,7 @@ class DefaultSkillCatalog(private val connection: CatalogConnection) : SkillCata
         val outcome = CompletableDeferred<Result<List<Skill>>?>()
     }
 
-    /** What a caller does, decided under [lock]. */
+    /** What a caller does, decided under the cache's monitor. */
     private sealed interface Step {
         class Return(val skills: List<Skill>) : Step
 
@@ -48,30 +48,39 @@ class DefaultSkillCatalog(private val connection: CatalogConnection) : SkillCata
         class Wait(val read: Read) : Step
     }
 
-    private val lock = Any()
+    private class Cache {
+        var kept: Kept? = null
+        var reading: Read? = null
+        var newest = Long.MIN_VALUE
+    }
 
-    // Guarded by [lock].
-    private var kept: Kept? = null
-    private var reading: Read? = null
-    private var newest = Long.MIN_VALUE
+    @Volatile private var cache = Cache()
 
-    override suspend fun skills(refresh: Boolean): List<Skill> =
-        connection.call { catalog, generation -> skillsOf(catalog, generation, refresh) }
+    /** A read already in flight (including a retry) can only update its old cache. */
+    fun clear() {
+        cache = Cache()
+    }
+
+    override suspend fun skills(refresh: Boolean): List<Skill> {
+        val current = cache
+        return connection.call { catalog, generation -> current.skillsOf(catalog, generation, refresh) }
+    }
 
     /** As [skills], with the generation the call ran on; null when no connection stood. */
     override suspend fun readSkills(refresh: Boolean): CatalogRead<List<Skill>> {
+        val current = cache
         var ranOn: Long? = null
         return CatalogRead.of({ ranOn }) {
             connection.call { catalog, generation ->
                 ranOn = generation
-                skillsOf(catalog, generation, refresh)
+                current.skillsOf(catalog, generation, refresh)
             }
         }
     }
 
-    private suspend fun skillsOf(catalog: CatalogApi, generation: Long, refresh: Boolean): List<Skill> {
+    private suspend fun Cache.skillsOf(catalog: CatalogApi, generation: Long, refresh: Boolean): List<Skill> {
         while (true) {
-            when (val step = synchronized(lock) { step(generation, refresh) }) {
+            when (val step = synchronized(this) { step(generation, refresh) }) {
                 is Step.Return -> return step.skills
                 Step.ReadAlone -> return catalog.skills()
                 is Step.Start -> return readInto(step.read, catalog)
@@ -80,8 +89,8 @@ class DefaultSkillCatalog(private val connection: CatalogConnection) : SkillCata
         }
     }
 
-    /** Called holding [lock]. */
-    private fun step(generation: Long, refresh: Boolean): Step {
+    /** Called holding the cache's monitor. */
+    private fun Cache.step(generation: Long, refresh: Boolean): Step {
         if (generation < newest) return Step.ReadAlone
         newest = generation
         // A read on its way is newer than anything kept: every caller of its generation joins it.
@@ -92,7 +101,7 @@ class DefaultSkillCatalog(private val connection: CatalogConnection) : SkillCata
         return Step.Start(Read(generation).also { reading = it })
     }
 
-    private suspend fun readInto(read: Read, catalog: CatalogApi): List<Skill> {
+    private suspend fun Cache.readInto(read: Read, catalog: CatalogApi): List<Skill> {
         var outcome: Result<List<Skill>>? = null
         try {
             outcome = try {
@@ -101,10 +110,10 @@ class DefaultSkillCatalog(private val connection: CatalogConnection) : SkillCata
                 Result.failure(e)
             }
             outcome.onSuccess { skills ->
-                synchronized(lock) { if (read.generation == newest) kept = Kept(read.generation, skills) }
+                synchronized(this) { if (read.generation == newest) kept = Kept(read.generation, skills) }
             }
         } finally {
-            synchronized(lock) { if (reading === read) reading = null }
+            synchronized(this) { if (reading === read) reading = null }
             read.outcome.complete(outcome)
         }
         return checkNotNull(outcome).getOrThrow()

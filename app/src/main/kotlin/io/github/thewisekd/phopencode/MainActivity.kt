@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -26,10 +27,12 @@ import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
+import io.github.thewisekd.phopencode.feature.settings.ui.prefs.ProvideAppLanguage
 import io.github.thewisekd.phopencode.keepalive.AskForKeepAliveNotifications
 import io.github.thewisekd.phopencode.keepalive.KeepAliveConnection
 import io.github.thewisekd.phopencode.keepalive.NotificationAsks
 import io.github.thewisekd.phopencode.navigation.AppNavHost
+import io.github.thewisekd.phopencode.navigation.GuideReset
 import io.github.thewisekd.phopencode.navigation.OpenGuideOnFirstLaunch
 import io.github.thewisekd.phopencode.navigation.openDeepLink
 import kotlinx.coroutines.flow.Flow
@@ -41,8 +44,8 @@ import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 
 /**
- * The only activity. It follows the system language: it sets no locale of its own, so
- * the per-app language Android keeps for `locales_config.xml` applies as well.
+ * The only activity. [ProvideAppLanguage] applies the stored preference below API 33; on newer
+ * phones Android owns the app locale. The whole window is protected from screen capture.
  *
  * The theme follows the stored [ThemePreference] (see [rememberDarkTheme]); a change recomposes
  * the content in place, without recreating the activity. The system bar icons follow the same
@@ -65,6 +68,7 @@ import org.koin.android.ext.android.inject
  */
 class MainActivity : ComponentActivity() {
     private val settings: SettingsRepository by inject()
+    private val guideReset: GuideReset by inject()
     private val keepAliveConnection: KeepAliveConnection by inject()
     private val notificationAsks: NotificationAsks by inject()
     private val restore: RestoreConnection by inject()
@@ -77,6 +81,7 @@ class MainActivity : ComponentActivity() {
         private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) intent?.let(::startsOwnTask)
@@ -99,13 +104,15 @@ class MainActivity : ComponentActivity() {
                 onDispose {}
             }
             AskForKeepAliveNotifications(keepAliveConnection, notificationAsks)
-            PhopencodeTheme(darkTheme = darkTheme) {
-                AppNavHost(
-                    modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
-                    navController = navController,
-                )
-                OpenGuideOnFirstLaunch(navController, settings)
-                LeaveFailedRestore(restore, navController)
+            ProvideAppLanguage(settings) {
+                PhopencodeTheme(darkTheme = darkTheme) {
+                    AppNavHost(
+                        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                        navController = navController,
+                    )
+                    OpenGuideOnFirstLaunch(navController, settings, guideReset)
+                    LeaveFailedRestore(restore, navController)
+                }
             }
         }
     }

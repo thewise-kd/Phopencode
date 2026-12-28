@@ -4,9 +4,13 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.view.WindowManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.core.view.WindowCompat
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -17,9 +21,12 @@ import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
 import io.github.thewisekd.phopencode.core.navigation.DeepLinks
 import io.github.thewisekd.phopencode.core.navigation.NotifyRoute
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
+import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
+import io.github.thewisekd.phopencode.di.WipingSettingsRepository
+import io.github.thewisekd.phopencode.navigation.GuideReset
 import io.github.thewisekd.phopencode.navigation.placeholderTag
 import org.junit.Rule
 import org.junit.Test
@@ -162,6 +169,53 @@ class MainActivityTest {
                 val previous = assertNotNull(navController.previousBackStackEntry)
                 assertTrue(previous.destination.hasRoute(ConnectRoute.ServerList::class))
             }
+        }
+    }
+
+    @Test
+    fun `the window protects all screens against capture including after recreation`() {
+        storeGuide(seen = true)
+        launch { scenario ->
+            repeat(2) { index ->
+                if (index == 1) scenario.recreate()
+                scenario.onActivity { activity ->
+                    assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                }
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [26], qualifiers = "en")
+    fun `stored language changes visible resources on a plain activity and system removes the override`() {
+        val settings = storeGuide(seen = true)
+        launch { scenario ->
+            compose.onNodeWithText("Servers").assertIsDisplayed()
+            runBlocking { settings.setLanguage(AppLanguage.TURKISH) }
+            compose.onNodeWithText("Sunucular").assertIsDisplayed()
+            scenario.recreate()
+            compose.onNodeWithText("Sunucular").assertIsDisplayed()
+            runBlocking { settings.setLanguage(AppLanguage.SYSTEM) }
+            compose.onNodeWithText("Servers").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `wipe opens the guide once when preferences returns to the server list`() {
+        val reset = GlobalContext.get().get<GuideReset>()
+        val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) {}
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
+            compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag(placeholderTag(SettingsRoute.Guide)).assertIsDisplayed()
+            scenario.onActivity { assertNotNull(it.navController).popBackStack() }
+            compose.waitForIdle()
+            scenario.recreate()
+            compose.onNodeWithTag(placeholderTag(ConnectRoute.ServerList)).assertIsDisplayed()
         }
     }
 

@@ -22,6 +22,20 @@ class DefaultSkillCatalogTest {
     private val catalog = DefaultSkillCatalog(server.connection)
 
     @Test
+    fun `a wipe forgets skills even when a refresh completes afterwards`() = runTest {
+        val client = server.connect()
+        catalog.skills()
+        client.control.stall()
+        val refresh = async { catalog.readSkills(refresh = true) }
+        client.control.awaitRunningCalls(1)
+        catalog.clear()
+        client.control.resume()
+        refresh.await()
+        catalog.skills()
+        assertEquals(3, client.skillReads())
+    }
+
+    @Test
     fun `the list is read once per connection and kept`() = runTest {
         val client = server.connect()
         client.catalog.setSkills(listOf(skill("review"), skill("deploy")))

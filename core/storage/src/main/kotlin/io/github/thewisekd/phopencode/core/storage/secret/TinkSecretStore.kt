@@ -14,12 +14,13 @@ import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.nio.file.DirectoryStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.ProviderException
@@ -100,17 +101,49 @@ internal class TinkSecretStore(
     }
 
     override suspend fun deleteAll() = locked {
-        val entries = entriesDir.toPath()
-        val children = try {
-            Files.newDirectoryStream(entries).use(DirectoryStream<Path>::toList)
-        } catch (_: NoSuchFileException) {
-            emptyList()
-        }
-        children.forEach(Files::deleteIfExists)
-        Files.deleteIfExists(entries)
-        Files.deleteIfExists(keysetFile.toPath())
+        // Neither an unreadable directory nor a single failed unlink may prevent key destruction.
         data = null
-        masterKey.delete()
+        var failure: IOException? = null
+        fun attempt(block: () -> Unit) {
+            try {
+                block()
+            } catch (e: Exception) {
+                val problem = e as? IOException ?: IOException("Could not erase secrets", e)
+                failure?.addSuppressed(problem) ?: run { failure = problem }
+            }
+        }
+
+        // Inspect each directory itself, never the target of a substituted link. This store's
+        // writes and temporary files are protected by the same mutex as this whole operation.
+        fun directory(path: Path): Boolean = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).isDirectory
+        } catch (_: NoSuchFileException) {
+            false
+        }
+
+        attempt { masterKey.delete() }
+        attempt {
+            val base = root.toPath()
+            if (!directory(base)) {
+                Files.deleteIfExists(base)
+                return@attempt
+            }
+            attempt { Files.deleteIfExists(keysetFile.toPath()) }
+            attempt {
+                Files.newDirectoryStream(base, "$KEYSET_FILE*$TEMP_SUFFIX").use { orphans ->
+                    for (path in orphans) attempt { Files.deleteIfExists(path) }
+                }
+            }
+            val entries = entriesDir.toPath()
+            attempt {
+                if (directory(entries)) Files.newDirectoryStream(entries).use { children ->
+                    for (path in children) attempt { Files.deleteIfExists(path) }
+                }
+            }
+            attempt { Files.deleteIfExists(entries) }
+        }
+        failure?.let { throw it }
+        Unit
     }
 
     override fun toString(): String = "TinkSecretStore"

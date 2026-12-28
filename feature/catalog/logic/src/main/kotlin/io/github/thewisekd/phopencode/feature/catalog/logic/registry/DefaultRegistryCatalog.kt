@@ -31,28 +31,37 @@ import kotlinx.coroutines.ensureActive
  * @param connection The catalog of the active connection.
  */
 class DefaultRegistryCatalog(private val connection: CatalogConnection) : RegistryCatalog {
-    private val commands = Kept<List<Command>> { it.commands() }
-    private val agents = Kept<List<Agent>> { it.agents() }
-    private val models = Kept { catalog ->
-        coroutineScope {
-            val models = async { catalog.models() }
-            val providers = async { catalog.providers() }
-            val defaultModel = async { catalog.defaultModel() }
-            ModelCatalog(models = models.await(), providers = providers.await(), defaultModel = defaultModel.await())
+    private inner class Cache {
+        val commands = Kept<List<Command>> { it.commands() }
+        val agents = Kept<List<Agent>> { it.agents() }
+        val models = Kept { catalog ->
+            coroutineScope {
+                val models = async { catalog.models() }
+                val providers = async { catalog.providers() }
+                val defaultModel = async { catalog.defaultModel() }
+                ModelCatalog(models = models.await(), providers = providers.await(), defaultModel = defaultModel.await())
+            }
         }
     }
 
-    override suspend fun commands(refresh: Boolean): List<Command> = commands.read(refresh)
+    @Volatile private var cache = Cache()
 
-    override suspend fun agents(refresh: Boolean): List<Agent> = agents.read(refresh)
+    /** Late reads and their waiters only ever touch their old cache. */
+    fun clear() {
+        cache = Cache()
+    }
 
-    override suspend fun models(refresh: Boolean): ModelCatalog = models.read(refresh)
+    override suspend fun commands(refresh: Boolean): List<Command> = cache.commands.read(refresh)
 
-    override suspend fun readCommands(refresh: Boolean): CatalogRead<List<Command>> = commands.tagged(refresh)
+    override suspend fun agents(refresh: Boolean): List<Agent> = cache.agents.read(refresh)
 
-    override suspend fun readAgents(refresh: Boolean): CatalogRead<List<Agent>> = agents.tagged(refresh)
+    override suspend fun models(refresh: Boolean): ModelCatalog = cache.models.read(refresh)
 
-    override suspend fun readModels(refresh: Boolean): CatalogRead<ModelCatalog> = models.tagged(refresh)
+    override suspend fun readCommands(refresh: Boolean): CatalogRead<List<Command>> = cache.commands.tagged(refresh)
+
+    override suspend fun readAgents(refresh: Boolean): CatalogRead<List<Agent>> = cache.agents.tagged(refresh)
+
+    override suspend fun readModels(refresh: Boolean): CatalogRead<ModelCatalog> = cache.models.tagged(refresh)
 
     /** Keeps descriptions and permissions out of logs. */
     override fun toString(): String = "DefaultRegistryCatalog"

@@ -20,6 +20,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -462,6 +463,23 @@ class DefaultPreferencesPresenterTest {
 
         assertEquals("1", presenter.state.value.fileSizeLimitText)
         assertNull(presenter.state.value.fileSizeProblem)
+    }
+
+    @Test
+    fun `leaving preferences during a confirmed wipe does not interrupt deletion or locale reset`() = runTest {
+        val settings = FakeSettings()
+        val gate = CompletableDeferred<Unit>()
+        settings.deleteGate = gate
+        val owner = kotlinx.coroutines.CoroutineScope(coroutineContext + kotlinx.coroutines.Job())
+        val presenter = DefaultPreferencesPresenter(settings, locales, disconnector, owner)
+        runCurrent()
+        presenter.onIntent(PreferencesIntent.RequestDelete)
+        presenter.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        owner.cancel()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("disconnect", "deleteAllData", "apply(SYSTEM)"), calls)
     }
 
     @Test
