@@ -117,6 +117,7 @@ class GitDiscardTest {
         val folder = folderInPlaceOfFile("precious.txt")
         Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("---------"))
         try {
+            assumeFalse(Files.isExecutable(folder), "Privileged user can still enter the directory")
             assertEquals(WorktreeDiscard.Refused, discard("b.txt"))
         } finally {
             Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"))
@@ -131,6 +132,7 @@ class GitDiscardTest {
         val folder = repo.resolve("b.txt").createDirectories()
         Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rw-------"))
         try {
+            assumeFalse(Files.isExecutable(folder), "Privileged user can still enter the directory")
             assertEquals(WorktreeDiscard.Refused, discard("b.txt"))
         } finally {
             Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"))
@@ -138,7 +140,7 @@ class GitDiscardTest {
         assertTrue(Files.isDirectory(folder))
     }
 
-    /** Change src after status so the prefix probe, rather than status, has to catch the problem. */
+    /** Change src just before its prefix probe, after the first status has allowed the discard. */
     private fun assertRefusedAtPrefix(beforePrefix: () -> Unit) {
         val intercepted = object : RemoteExec by sandbox.exec {
             override suspend fun run(request: ExecRequest, maxOutputBytes: Long): ExecResult {
@@ -164,6 +166,16 @@ class GitDiscardTest {
         assertTrue(repo.resolve("src").isSymbolicLink())
         assertFalse(outside.resolve("a.txt").exists())
         assertEquals("keep\n", outside.resolve("keep.txt").readText())
+    }
+
+    @Test
+    fun `a dangling ancestor symlink added after status survives the missing prefix probe`() {
+        removeSrc()
+        val src = repo.resolve("src")
+        val target = tmp.resolve("missing-target")
+        assertRefusedAtPrefix { Files.createSymbolicLink(src, target) }
+        assertEquals(target, Files.readSymbolicLink(src))
+        assertFalse(target.exists())
     }
 
     @Test

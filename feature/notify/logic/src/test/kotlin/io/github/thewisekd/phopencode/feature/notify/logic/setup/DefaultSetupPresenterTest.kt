@@ -370,13 +370,16 @@ class DefaultSetupPresenterTest {
 
         assertFalse(r.state.loading)
         assertNull(r.state.error)
-        assertNotNull(r.state.subscriptionLink)
-        assertNotNull(secrets.text(NotifySecrets.TOPIC))
+        val persisted = assertNotNull(secrets.text(NotifySecrets.TOPIC))
+        assertNotEquals(madeTopic, persisted, "the failed attempt and retry draw different topics")
+        assertEquals("ntfy://ntfy.sh/$persisted", r.state.subscriptionLink)
         assertEquals(listOf("status"), service.calls)
     }
 
     @Test
     fun `an edited server cannot be saved or reset while no topic is loaded, and recovers on refresh`() = runTest {
+        val savedServer = "https://saved.example.test"
+        secrets.seed(NotifySecrets.SERVER, savedServer)
         secrets.readFailure = IOException("unavailable")
         val r = loaded()
 
@@ -392,6 +395,7 @@ class DefaultSetupPresenterTest {
         runCurrent()
         assertTrue(service.calls.isEmpty())
         assertTrue(secrets.puts.isEmpty())
+        assertEquals(savedServer, secrets.text(NotifySecrets.SERVER))
         assertNull(r.state.subscriptionLink)
         assertEquals(NtfyServer.DEFAULT, r.state.server)
 
@@ -407,13 +411,15 @@ class DefaultSetupPresenterTest {
 
         assertFalse(r.state.loading)
         assertNull(r.state.error)
-        assertEquals("ntfy://ntfy.sh/$madeTopic", r.state.subscriptionLink)
+        assertEquals(savedServer, r.state.server.url)
+        assertEquals("ntfy://saved.example.test/$madeTopic", r.state.subscriptionLink)
         assertEquals(ownServer, r.state.serverText)
         assertTrue(r.state.serverEdited)
         assertEquals(listOf("status"), service.calls)
 
         r.presenter.onIntent(SetupIntent.SaveServer)
         runCurrent()
+        assertEquals(ownServer, secrets.text(NotifySecrets.SERVER))
         assertEquals(ownServer, r.state.server.url)
         assertEquals("ntfy://ntfy.example.test/$madeTopic", r.state.subscriptionLink)
     }

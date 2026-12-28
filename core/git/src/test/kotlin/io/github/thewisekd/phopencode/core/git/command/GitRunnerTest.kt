@@ -231,6 +231,36 @@ class GitRunnerTest {
         ExecResult(ByteArray(0), "${leadingStderr}fatal: cannot change to '$target': No such file or directory\n".toByteArray(), 128, null)
 
     @Test
+    fun `a signalled status cannot authorize checkout of a top-level modified file even with exit zero`() = runTest {
+        val exec = ScriptedExec { request, _ ->
+            assertTrue("'--ignored=matching'" in request.command)
+            ExecResult(modifiedStatus("b.txt").stdout, ByteArray(0), 0, "KILL")
+        }
+        val failed = assertIs<WorktreeDiscard.Failed>(GitRunner(exec).discardWorktree(dir, listOf("b.txt")))
+        assertEquals("KILL", failed.result.exitSignal)
+        assertEquals(1, exec.requests.size)
+    }
+
+    @Test
+    fun `a deleted file must still be deleted at a successful unsignalled final status`() = runTest {
+        val deleted = deletedStatus("b.txt")
+        val signalled = ExecResult(deleted.stdout, ByteArray(0), 0, "KILL")
+        for (last in listOf(signalled, modifiedStatus("b.txt"))) {
+            var checks = 0
+            val exec = ScriptedExec { request, _ ->
+                when {
+                    "'--ignored=matching'" in request.command -> if (++checks == 1) deleted else last
+                    "'version'" in request.command -> missingResult("$dir/b.txt")
+                    else -> error("unexpected command: ${request.command}")
+                }
+            }
+            val result = GitRunner(exec).discardWorktree(dir, listOf("b.txt"))
+            if (last === signalled) assertIs<WorktreeDiscard.Failed>(result) else assertEquals(WorktreeDiscard.Refused, result)
+            assertEquals(2, checks)
+        }
+    }
+
+    @Test
     fun `discardWorktree allows a deleted path only when directoryProbe fails with ENOENT`() = runTest {
         val cases = listOf(
             Triple(dir, "b.txt", ""),
@@ -249,7 +279,7 @@ class GitRunnerTest {
                 }
             }
             assertEquals(WorktreeDiscard.Discarded, GitRunner(exec).discardWorktree(workDir, listOf(path)), "$workDir / $path")
-            assertEquals(3, exec.requests.size)
+            assertEquals(4, exec.requests.size)
         }
     }
 
@@ -258,6 +288,7 @@ class GitRunnerTest {
         val failures = listOf(
             ok("git version 2.47.0\n"),
             missingResult("$dir/other.txt"),
+            ExecResult(ByteArray(0), missingResult("$dir/b.txt").stderr, 1, null),
             ExecResult(ByteArray(0), missingResult("$dir/b.txt").stderr, 128, "KILL"),
             ExecResult(ByteArray(0), "fatal: cannot change to '$dir/b.txt': Permission denied\n".toByteArray(), 128, null),
             ExecResult(ByteArray(0), "fatal: cannot change to '$dir/b.txt': Not a directory\n".toByteArray(), 128, null),
@@ -324,7 +355,7 @@ class GitRunnerTest {
             }
         }
         assertEquals(WorktreeDiscard.Discarded, GitRunner(missingExec).discardWorktree(dir, listOf("a/b/c.txt")))
-        assertEquals(5, missingExec.requests.size)
+        assertEquals(6, missingExec.requests.size)
     }
 
     @Test
@@ -332,8 +363,7 @@ class GitRunnerTest {
         val failures = listOf(
             ok("other/\n"),
             ok(""),
-            // A modified file cannot be in a missing folder. Something changed after status.
-            missingResult("$dir/src"),
+            ExecResult(ByteArray(0), missingResult("$dir/src").stderr, 1, null),
             ExecResult("src/\n".toByteArray(), ByteArray(0), 0, "KILL"),
             ExecResult(ByteArray(0), "fatal: not a git repository (or any of the parent directories): .git\n".toByteArray(), 128, null),
             ExecResult(
@@ -350,18 +380,28 @@ class GitRunnerTest {
             ExecResult(ByteArray(0), "git: not found\n".toByteArray(), 127, null),
             ExecResult(ByteArray(0), ByteArray(0), null, "KILL"),
         )
-        for (prefixResult in failures) {
+        suspend fun assertRefused(status: ExecResult, prefixResult: ExecResult) {
             val exec = ScriptedExec { request, _ ->
                 when {
-                    "'--ignored=matching'" in request.command -> modifiedStatus("src/a.txt")
+                    "'--ignored=matching'" in request.command -> status
+                    "'version'" in request.command -> missingResult("$dir/src/a.txt")
                     "'--show-prefix'" in request.command -> prefixResult
                     "'checkout-index'" in request.command -> error("checkout-index must not run")
                     else -> error("unexpected command: ${request.command}")
                 }
             }
             assertEquals(WorktreeDiscard.Refused, GitRunner(exec).discardWorktree(dir, listOf("src/a.txt")))
+            assertTrue(exec.requests.any { "'--show-prefix'" in it.command })
             assertTrue(exec.requests.none { "'checkout-index'" in it.command })
         }
+        val modified = modifiedStatus("src/a.txt")
+        val deleted = deletedStatus("src/a.txt")
+        for (failure in failures) {
+            assertRefused(modified, failure)
+            assertRefused(deleted, failure)
+        }
+        // Only a deleted file may have a genuinely missing parent.
+        assertRefused(modified, missingResult("$dir/src"))
     }
 
     @Test

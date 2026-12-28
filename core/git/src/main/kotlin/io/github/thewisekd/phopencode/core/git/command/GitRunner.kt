@@ -51,11 +51,14 @@ class GitRunner(private val exec: RemoteExec) {
      * not be reported by `status` (an untracked or ignored file or link where the folder was) and
      * `git -C <ancestor> rev-parse --show-prefix` must print exactly its own path. Only ancestors
      * of deleted files alone may be missing (`ENOENT`). This rejects a symlink outside any
-     * repository, a nested repository, an inaccessible directory or any other failure. Only then
+     * repository, a nested repository, an inaccessible directory or any other failure. For deletions,
+     * `status` must still allow the same deletions after the probes, since a dangling symlink also
+     * gives `ENOENT` when entered but appears in `status`. Only then
      * `checkout-index -f -u` writes the files. So a folder that replaced a tracked file, with
      * anything in it, is never removed, and an unchanged or unknown path is refused.
      *
-     * Known limit: a path replaced by a folder between the two steps would still be overwritten.
+     * Known limit: checks and checkout are not atomic; a replacement after its last check can still
+     * be overwritten.
      *
      * @param directory The work tree root ([GitCommands.revParseToplevel]): `status` prints root
      *   paths, so from a subfolder no path matches and the call is refused.
@@ -68,8 +71,9 @@ class GitRunner(private val exec: RemoteExec) {
         paths: List<String>,
         timeout: Duration? = ExecRequest.DEFAULT_TIMEOUT,
     ): WorktreeDiscard {
-        val check = run(GitCommands.discardCheck(directory, paths, timeout))
-        if (!check.succeeded) return WorktreeDiscard.Failed(check)
+        val status = GitCommands.discardCheck(directory, paths, timeout)
+        val check = run(status)
+        if (!check.succeeded || check.exitSignal != null) return WorktreeDiscard.Failed(check)
         val deleted = DiscardCheck.deletedPaths(paths, check.stdout) ?: return WorktreeDiscard.Refused
         // A directory hiding behind a plain deletion must never reach checkout-index -f.
         for (path in deleted) {
@@ -86,6 +90,13 @@ class GitRunner(private val exec: RemoteExec) {
             if (ancestor in required || !isMissingDirectory(prefix, GitCommands.childDirectory(directory, ancestor))) {
                 return WorktreeDiscard.Refused
             }
+        }
+        // chdir follows symlinks. Recheck once after all ENOENT probes to catch a dangling link
+        // that appeared at a deleted file or any of its ancestors since the initial status.
+        if (deleted.isNotEmpty()) {
+            val recheck = run(status)
+            if (!recheck.succeeded || recheck.exitSignal != null) return WorktreeDiscard.Failed(recheck)
+            if (DiscardCheck.deletedPaths(paths, recheck.stdout) != deleted) return WorktreeDiscard.Refused
         }
         val discard = run(GitCommands.discardWorktree(directory, paths.distinct(), timeout))
         return if (discard.succeeded) WorktreeDiscard.Discarded else WorktreeDiscard.Failed(discard)
@@ -213,7 +224,7 @@ sealed interface WorktreeDiscard {
      */
     data object Refused : WorktreeDiscard
 
-    /** A step exited non-zero, for example outside a repository. */
+    /** A step failed, for example outside a repository or when a status probe was signalled. */
     class Failed(val result: GitResult) : WorktreeDiscard {
         override fun toString(): String = "Failed($result)"
     }
