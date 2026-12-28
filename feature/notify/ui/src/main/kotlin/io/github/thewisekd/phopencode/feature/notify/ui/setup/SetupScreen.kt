@@ -1,6 +1,5 @@
 package io.github.thewisekd.phopencode.feature.notify.ui.setup
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -39,7 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -72,16 +70,15 @@ import io.github.thewisekd.phopencode.feature.notify.ui.R
 
 /** ntfy's page on its phone apps, with the store links: where a phone without the app is sent. */
 internal const val NTFY_APP_PAGE: String = "https://docs.ntfy.sh/subscribe/phone/"
+private const val NTFY_PACKAGE = "io.heckel.ntfy"
 
 /**
  * The notification setup, `NotifyRoute.Setup`. Draws [state] and sends [onIntent]; the presenter
  * decides everything else. Sections, each a rounded card under a heading, in the style of the other
  * screens:
- * - The ntfy app: why it is needed and the subscription link. Only the official ntfy package can
- *   receive the `ntfy://` subscription; when it cannot open the link, a
- *   note says the app is missing and offers ntfy's page on its phone apps. The topic is a secret:
- *   the screen shows the link with the topic replaced by dots, and the link itself reaches only the
- *   ntfy app, never a text, a description, a log or saved state.
+ * - The ntfy app: the subscription opens only after confirmation and only with [NTFY_PACKAGE].
+ *   The package name does not authenticate the publisher. The topic stays out of text, descriptions,
+ *   logs and saved state. If the launch fails, the screen offers ntfy's public phone apps page.
  * - The service on the server: its status, read again on demand, and install or remove. Removing
  *   asks first.
  * - A test notification, and whether the ntfy server took the last one.
@@ -217,8 +214,8 @@ private fun Section(heading: String, content: @Composable ColumnScope.() -> Unit
 }
 
 /** Never retry implicitly: any app can claim ntfy://, and the URI contains the secret topic. */
-private fun openSubscription(context: Context, link: String): Boolean = try {
-    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage("io.heckel.ntfy"))
+private fun Context.tryLaunch(intent: Intent): Boolean = try {
+    startActivity(intent)
     true
 } catch (_: RuntimeException) {
     // Missing or refused. The exception itself may contain the URI.
@@ -233,25 +230,12 @@ private fun openSubscription(context: Context, link: String): Boolean = try {
 private fun AppCard(state: SetupState) {
     val spacing = PhopencodeTheme.spacing
     val context = LocalContext.current
-    val uriHandler = LocalUriHandler.current
     var appMissing by rememberSaveable { mutableStateOf(false) }
-
-    /*
-     * Opens [uri] with the system. Compose's handler wraps ActivityNotFoundException in an
-     * IllegalArgumentException whose message holds the URI, so neither is logged or kept.
-     */
-    fun open(uri: String): Boolean = try {
-        uriHandler.openUri(uri)
-        true
-    } catch (_: ActivityNotFoundException) {
-        false
-    } catch (_: IllegalArgumentException) {
-        false
-    }
+    val link = state.subscriptionLink
+    var confirmingShare by remember(link) { mutableStateOf(false) }
 
     BodyText(stringResource(R.string.notify_setup_app_message))
     BodyText(stringResource(R.string.notify_setup_app_privacy))
-    val link = state.subscriptionLink
     if (link != null) {
         val description = stringResource(R.string.notify_setup_link_description, state.server.host)
         Text(
@@ -262,9 +246,23 @@ private fun AppCard(state: SetupState) {
             color = MaterialTheme.colorScheme.onSurface,
             style = PhopencodeTheme.codeTypography.body,
         )
+        if (confirmingShare) {
+            ConfirmDialog(
+                title = stringResource(R.string.notify_setup_share_title),
+                message = stringResource(R.string.notify_setup_share_message, NTFY_PACKAGE),
+                confirmLabel = stringResource(R.string.notify_setup_share_confirm),
+                onConfirm = {
+                    if (confirmingShare) {
+                        confirmingShare = false
+                        appMissing = !context.tryLaunch(Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage(NTFY_PACKAGE))
+                    }
+                },
+                onDismiss = { confirmingShare = false },
+            )
+        }
     }
     Button(
-        onClick = { if (link != null) appMissing = !openSubscription(context, link) },
+        onClick = { confirmingShare = true },
         enabled = link != null,
         modifier = Modifier
             .fillMaxWidth()
@@ -284,7 +282,13 @@ private fun AppCard(state: SetupState) {
             )
             OutlinedButton(
                 // With no browser either, there is nothing more to offer; the note stays.
-                onClick = { open(NTFY_APP_PAGE) },
+                onClick = {
+                    context.tryLaunch(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(NTFY_APP_PAGE))
+                            .addCategory(Intent.CATEGORY_BROWSABLE)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = spacing.touchTarget)

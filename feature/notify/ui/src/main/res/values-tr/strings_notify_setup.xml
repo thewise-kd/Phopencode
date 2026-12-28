@@ -8,6 +8,9 @@
     <string name="notify_setup_app_privacy">Konuyu bilen herkes bildirimleri okuyabilir, bu yüzden burada gizli tutulur. Bildirimler yalnızca kısa, sabit bir uyarı taşır; mesajlarınızı ya da kodunuzu asla taşımaz.</string>
     <string name="notify_setup_link_description">%1$s üzerindeki abonelik bağlantısı, konu gizli</string>
     <string name="notify_setup_open">ntfy\'da abone ol</string>
+    <string name="notify_setup_share_title">Özel konunuz paylaşılsın mı?</string>
+    <string name="notify_setup_share_message">%1$s paket adıyla kurulu uygulama bildirimlerinizi okuyabilecek. Bunun resmî ntfy uygulaması olduğunu doğrulayamıyoruz. Yalnızca uygulamaya güveniyorsanız devam edin.</string>
+    <string name="notify_setup_share_confirm">Konuyu paylaş</string>
     <string name="notify_setup_app_missing">ntfy uygulaması kurulu olmadığı için bağlantı açılamadı. ntfy\'ı kurun, ardından \"ntfy\'da abone ol\" düğmesine yeniden dokunun.</string>
     <string name="notify_setup_get_app">ntfy\'ı indir</string>
 

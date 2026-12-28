@@ -11,6 +11,9 @@
     <!-- What TalkBack reads for the hidden link. %1$s is the ntfy server's host. -->
     <string name="notify_setup_link_description">Subscription link on %1$s, topic hidden</string>
     <string name="notify_setup_open">Subscribe in ntfy</string>
+    <string name="notify_setup_share_title">Share your private topic?</string>
+    <string name="notify_setup_share_message">The app installed as %1$s will be able to read your notifications. We cannot verify that it is the official ntfy app. Only continue if you trust it.</string>
+    <string name="notify_setup_share_confirm">Share topic</string>
     <string name="notify_setup_app_missing">The ntfy app is not installed, so the link could not open. Install ntfy, then tap Subscribe in ntfy again.</string>
     <string name="notify_setup_get_app">Get ntfy</string>
 

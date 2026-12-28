@@ -234,9 +234,10 @@ private class BoundedLanguage(grammar: IGrammar, registry: GrammarRegistry, them
         object : TextMateAnalyzer(this, grammar, languageConfiguration, themes) {
             override fun tokenizeLine(line: CharSequence, state: MyState?, lineIndex: Int): LineTokenizeResult<MyState, Span> {
                 if (line.length <= MAX_TOKENIZED_LINE_LENGTH) return super.tokenizeLine(line, state, lineIndex)
-                // Skip both the grammar and folding regexes. Carry the incoming rule stack forward.
+                // A skipped line can close any open comment or string. Restart the grammar on the
+                // next line rather than letting a stale rule stack color the remainder of the file.
                 val plain = SpanFactory.obtainNoExt(0, EditorColorScheme.TEXT_NORMAL.toLong())
-                return LineTokenizeResult(MyState(state?.tokenizeState, null, -1, null), null, listOf(plain))
+                return LineTokenizeResult(MyState(null, null, -1, null), null, listOf(plain))
             }
         }
     }

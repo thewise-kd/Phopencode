@@ -226,6 +226,12 @@ class EnglishSetupScreenTest {
         compose.showSetup(loadedState, FakeUriHandler(missing = true))
 
         compose.onNodeWithText("Subscribe in ntfy").performScrollTo().performClick()
+        compose.onNodeWithText("Share your private topic?").assertIsDisplayed()
+        compose.onNodeWithText(
+            "The app installed as io.heckel.ntfy will be able to read your notifications. " +
+                "We cannot verify that it is the official ntfy app. Only continue if you trust it.",
+        ).assertExists()
+        compose.onNodeWithText("Share topic").performClick()
 
         shown(
             "The ntfy app is not installed, so the link could not open. Install ntfy, then tap " +

@@ -27,10 +27,13 @@ class LinkPolicyTest {
         links.handler.openUri(exact)
         assertEquals(LinkRequest.Confirm(exact), links.request)
         links.confirm("https://example.org/other")
+        assertEquals(LinkRequest.Confirm(exact), links.request)
         for (raw in listOf(" $exact", "https://example.org/" + "ç".repeat(1024), "\u0000".repeat(2048))) {
             links.handler.openUri(raw)
-            assertTrue(assertIs<LinkRequest.Blocked>(links.request).shown.length <= 4096)
+            val blocked = assertIs<LinkRequest.Blocked>(links.request)
+            assertTrue(blocked.shown.length <= 4096)
             links.confirm(exact)
+            assertEquals(blocked, links.request)
         }
     }
 

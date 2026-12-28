@@ -141,6 +141,25 @@ class CodeViewTest {
     }
 
     @Test
+    fun `a block comment closed on a skipped line does not color the rest of the file`() {
+        val endComment = "x".repeat(5000) + "*/"
+        val code = "fun main() {}"
+        compose.setCodeViewContent {
+            CodeViewBody(text = "/*\n$endComment\n$code", language = CodeLanguage.Kotlin, onEditor = { editor = it })
+        }
+        compose.waitUntil(WAIT_MS) { compose.runOnIdle { editor().editorLanguage is TextMateLanguage } }
+        compose.runOnIdle {
+            val analyzer = editor().editorLanguage.analyzeManager as TextMateAnalyzer
+            val comment = analyzer.tokenizeLine("/*", analyzer.initialState, 0)
+            val skipped = analyzer.tokenizeLine(endComment, comment.state, 1)
+            val next = analyzer.tokenizeLine(code, skipped.state, 2)
+            val fresh = analyzer.tokenizeLine(code, analyzer.initialState, 0)
+            assertTrue(fresh.spans.size > 1)
+            assertEquals(fresh.spans.map { it.column to it.style }, next.spans.map { it.column to it.style })
+        }
+    }
+
+    @Test
     fun `a known language gets a TextMate highlighter and plain text none`() {
         var language by mutableStateOf(CodeLanguage.Kotlin)
         compose.setCodeViewContent {
