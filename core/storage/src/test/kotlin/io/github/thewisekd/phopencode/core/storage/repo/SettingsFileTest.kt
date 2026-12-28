@@ -9,6 +9,7 @@ import app.cash.turbine.test
 import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
+import io.github.thewisekd.phopencode.core.storage_api.SettingsClearedException
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.testing.storage.FakeSecretStore
 import java.io.IOException
@@ -211,6 +212,26 @@ class SettingsFileTest {
         )
 
         assertFailsWith<IllegalStateException> { repository.observe().first() }
+    }
+
+    @Test
+    fun `only a confirmed settings clear reports partial wipe with preferences erased`() = runTest {
+        val opened = stores.settings()
+        val secrets = FakeSecretStore().apply { unavailable = true }
+        val repository = DataStoreSettingsRepository(
+            opened.store, secrets,
+            DataStoreProfileRepository(stores.profiles().store),
+            DataStoreKnownHostsStore(stores.knownHosts().store),
+            DataStoreSshKeyIndex(stores.keyIndex().store),
+            DataStoreRecentFoldersStore(stores.recentFolders().store),
+        )
+        repository.setLanguage(AppLanguage.TURKISH)
+        opened.store.failing = true
+        assertTrue(assertFailsWith<IOException> { repository.deleteAllData() } !is SettingsClearedException)
+        assertEquals(AppLanguage.TURKISH, repository.observe().first().language)
+        opened.store.failing = false
+        assertFailsWith<SettingsClearedException> { repository.deleteAllData() }
+        assertEquals(AppSettings(), repository.observe().first())
     }
 
     @Test

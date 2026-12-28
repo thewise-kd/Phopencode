@@ -28,6 +28,7 @@ import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
 import io.github.thewisekd.phopencode.feature.settings.ui.prefs.ProvideAppLanguage
+import io.github.thewisekd.phopencode.feature.settings.ui.deletingAppData
 import io.github.thewisekd.phopencode.keepalive.AskForKeepAliveNotifications
 import io.github.thewisekd.phopencode.keepalive.KeepAliveConnection
 import io.github.thewisekd.phopencode.keepalive.NotificationAsks
@@ -130,6 +131,10 @@ class MainActivity : ComponentActivity() {
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.data != null && (navController?.deletingAppData() == true || guideReset.pending.value)) {
+            guideReset.deferredLink = intent.data
+            return
+        }
         setIntent(intent)
         navController?.openDeepLink(intent)
     }

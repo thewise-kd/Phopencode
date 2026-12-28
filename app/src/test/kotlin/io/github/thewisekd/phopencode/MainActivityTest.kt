@@ -206,7 +206,7 @@ class MainActivityTest {
 
     @Test
     @Config(sdk = [26], qualifiers = "en")
-    fun `pending locale hides the wrong language and a failed observer retries`() {
+    fun `pending locale keeps the app usable and a failed observer retries`() {
         val stored = ThemeSettingsFake(AppSettings(guideSeen = true, language = AppLanguage.TURKISH))
         val ready = CompletableDeferred<Unit>()
         var fail = true
@@ -222,13 +222,36 @@ class MainActivityTest {
         }
         loadKoinModules(module { single<SettingsRepository> { flaky } })
         launch {
-            compose.onNodeWithText("Servers").assertDoesNotExist()
+            compose.onNodeWithText("Servers").assertIsDisplayed()
             ready.complete(Unit)
             compose.onNodeWithText("Sunucular").assertIsDisplayed()
             fail = false
             runBlocking { stored.setLanguage(AppLanguage.ENGLISH) }
             compose.mainClock.advanceTimeBy(2_000)
             compose.onNodeWithText("Servers").assertIsDisplayed()
+            runBlocking { stored.setLanguage(AppLanguage.TURKISH) }
+            compose.onNodeWithText("Sunucular").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun `a stalled initial read keeps the restored stack and accepts new deep links`() {
+        val settings = ThemeSettingsFake(null)
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            scenario.onActivity { assertNotNull(it.navController).navigate(ConnectRoute.Keys) }
+            compose.waitForIdle()
+            repeat(2) { scenario.recreate(); compose.waitForIdle() }
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<ConnectRoute.Keys>())
+                val initial = it.intent
+                InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
+                it.intent = initial
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.Keys>())
+            }
         }
     }
 
@@ -248,10 +271,19 @@ class MainActivityTest {
             compose.onNodeWithText("Delete").performClick()
             compose.waitForIdle()
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            scenario.onActivity {
+                val initial = it.intent
+                InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
+                it.intent = initial
+            }
+            compose.waitForIdle()
             gate.complete(Unit)
             compose.waitForIdle()
             compose.onNodeWithText("Not all data could be deleted. Delete again to finish.").performScrollTo().assertIsDisplayed()
             assertFalse(reset.pending.value)
+            scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            compose.waitForIdle()
+            scenario.onActivity { assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<NotifyRoute.Pending>()) }
         }
     }
 

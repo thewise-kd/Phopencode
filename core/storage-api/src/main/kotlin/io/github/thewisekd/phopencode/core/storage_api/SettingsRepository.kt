@@ -1,6 +1,10 @@
 package io.github.thewisekd.phopencode.core.storage_api
 
 import kotlinx.coroutines.flow.Flow
+import java.io.IOException
+
+/** A wipe failed elsewhere but the preferences were durably reset. The whole wipe still needs retrying. */
+class SettingsClearedException(cause: IOException) : IOException("Preferences cleared, data deletion incomplete", cause)
 
 enum class AppLanguage { SYSTEM, TURKISH, ENGLISH }
 
@@ -55,7 +59,8 @@ interface SettingsRepository {
     /**
      * Deletes everything the app stored: secrets ([SecretStore.deleteAll]), profiles, known hosts
      * and settings, which return to their defaults (so the first-run guide and the preview notice
-     * show again). Throws [java.io.IOException] if any part fails;
+     * show again). Throws [IOException] if any part fails ([SettingsClearedException] if the
+     * preferences themselves were successfully cleared);
      * calling again finishes the job.
      */
     suspend fun deleteAllData()

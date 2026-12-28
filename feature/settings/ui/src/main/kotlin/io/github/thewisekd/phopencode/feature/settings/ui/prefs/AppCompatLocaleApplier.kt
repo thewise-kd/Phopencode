@@ -78,20 +78,17 @@ fun ProvideAppLanguage(settings: SettingsRepository, content: @Composable () -> 
         content()
         return
     }
-    val observed by produceState<AppLanguage?>(null, settings) {
+    // Mount the graph on the first composition even if storage never answers. Delaying just the
+    // host can lose saved navigation state and singleTop intents during activity restoration.
+    val language by produceState(AppLanguage.SYSTEM, settings) {
         flow { emitAll(settings.observe()) }
             .retryWhen { failure, _ ->
                 if (failure !is Exception || failure is CancellationException) return@retryWhen false
-                // Keep a known locale during a transient failure. With no value yet, unblock
-                // startup using the system language while waiting to reconnect to the store.
-                if (value == null) value = AppLanguage.SYSTEM
                 delay(1_000)
                 true
             }
             .collect { value = it.language }
-        if (value == null) value = AppLanguage.SYSTEM
     }
-    val language = observed ?: return
     val base = LocalContext.current
     val system = LocalConfiguration.current
     val context = remember(base, system, language) {

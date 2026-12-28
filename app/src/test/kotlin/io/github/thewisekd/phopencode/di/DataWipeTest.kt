@@ -9,6 +9,7 @@ import io.github.thewisekd.phopencode.ThemeSettingsFake
 import io.github.thewisekd.phopencode.connection.DisconnectRecord
 import io.github.thewisekd.phopencode.connection.FileDisconnectRecord
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
+import io.github.thewisekd.phopencode.core.storage_api.SettingsClearedException
 import io.github.thewisekd.phopencode.keepalive.FileNotificationAsks
 import io.github.thewisekd.phopencode.keepalive.NotificationAsks
 import io.github.thewisekd.phopencode.navigation.GuideReset
@@ -82,7 +83,7 @@ class DataWipeTest {
         assertTrue(FileDisconnectRecord(context.noBackupFilesDir).disconnected())
         assertFalse(guide.pending.value)
         storageFailure = false
-        assertFailsWith<IOException> { settings.deleteAllData() }
+        assertFailsWith<SettingsClearedException> { settings.deleteAllData() }
         assertFalse(guide.pending.value)
         webFailure = false
         settings.deleteAllData()

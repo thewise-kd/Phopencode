@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.navigation
 
 import android.content.Intent
+import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -80,6 +81,7 @@ fun NavController.openDeepLink(intent: Intent): Boolean {
 /** Survives a locale-driven recreation between the completed wipe and the navigation event. */
 class GuideReset {
     internal val pending = MutableStateFlow(false)
+    internal var deferredLink: Uri? = null
 }
 
 /**
@@ -98,6 +100,18 @@ class GuideReset {
 @Composable
 fun OpenGuideOnFirstLaunch(navController: NavHostController, settings: SettingsRepository, reset: GuideReset? = null) {
     var decided by rememberSaveable { mutableStateOf(false) }
+    // Do not cover a retry prompt or race the post-wipe guide. Only the latest notification
+    // URI is needed, and only in memory through a possible locale-driven recreation.
+    LaunchedEffect(navController, reset) {
+        if (reset == null) return@LaunchedEffect
+        navController.currentBackStackEntryFlow.collect { entry ->
+            val uri = reset.deferredLink ?: return@collect
+            if (reset.pending.value || entry.destination.hasRoute<SettingsRoute.Preferences>() ||
+                entry.destination.hasRoute<SettingsRoute.Guide>()) return@collect
+            reset.deferredLink = null
+            navController.openDeepLink(Intent(Intent.ACTION_VIEW, uri))
+        }
+    }
     LaunchedEffect(navController, settings, reset) {
         if (!decided) {
             val seen = guideSeen(settings)

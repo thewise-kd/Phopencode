@@ -11,6 +11,7 @@ import androidx.webkit.WebStorageCompat
 import androidx.webkit.WebViewFeature
 import io.github.thewisekd.phopencode.connection.RestoreConnection
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
+import io.github.thewisekd.phopencode.core.storage_api.SettingsClearedException
 import io.github.thewisekd.phopencode.feature.catalog.logic.contract.RegistryCatalog
 import io.github.thewisekd.phopencode.feature.catalog.logic.contract.SkillCatalog
 import io.github.thewisekd.phopencode.feature.catalog.logic.registry.DefaultRegistryCatalog
@@ -77,7 +78,7 @@ internal class WipingSettingsRepository(
             storageCleared = true
         }
         failures.attempt { cleanup(storageCleared) }
-        failures.report()
+        failures.report(settingsCleared = storageCleared)
         guide.pending.value = true
     }
 }
@@ -99,8 +100,8 @@ private class WipeFailures {
         first?.addSuppressed(failure) ?: run { first = failure }
     }
 
-    fun report() {
-        first?.let { throw it }
+    fun report(settingsCleared: Boolean = false) {
+        first?.let { throw if (settingsCleared) SettingsClearedException(it) else it }
     }
 }
 
