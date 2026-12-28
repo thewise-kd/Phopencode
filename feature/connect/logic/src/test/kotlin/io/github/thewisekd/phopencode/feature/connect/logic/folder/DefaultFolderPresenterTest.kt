@@ -617,8 +617,11 @@ class DefaultFolderPresenterTest {
     }
 
     @Test
-    fun `without an active server nothing is opened and NotConnected shows`() = runTest {
-        val env = env(active = false)
+    fun `a restored picker lists home and recent folders when the background restore connects`() = runTest {
+        val env = env(connect = false, active = false)
+        env.givenHome()
+        env.recent.add(PROFILE_ID, "/data")
+        env.recent.add(OTHER_PROFILE_ID, "/srv/app")
         val presenter = env.presenter()
         runCurrent()
 
@@ -627,6 +630,56 @@ class DefaultFolderPresenterTest {
         assertFalse(state.loading)
         assertNull(state.path)
         assertTrue(env.connection.log.roots.isEmpty())
+
+        // Process restore connects directly, without a progress presenter setting ActiveServer.
+        env.connection.connect(OTHER_PROFILE)
+        runCurrent()
+
+        assertNull(presenter.state.value.error)
+        assertEquals("/home/tester", presenter.state.value.path)
+        assertEquals(listOf("notes", "projects"), presenter.names)
+        assertEquals(listOf("/srv/app"), presenter.state.value.recent)
+    }
+
+    @Test
+    fun `a picker opened after restore reads and edits only the connected profile's history`() = runTest {
+        val env = env(active = false)
+        env.recent.add(PROFILE_ID, "/srv/app")
+        env.recent.add(OTHER_PROFILE_ID, "/srv/app")
+        val presenter = env.presenter()
+        runCurrent()
+
+        assertNull(presenter.state.value.error)
+        assertEquals(listOf("data", "srv"), presenter.names)
+        assertEquals(listOf("/srv/app"), presenter.state.value.recent)
+        presenter.onIntent(FolderIntent.RemoveRecent("/srv/app"))
+        runCurrent()
+        assertTrue(presenter.state.value.recent.isEmpty())
+        presenter.onIntent(FolderIntent.Select("/data"))
+        runCurrent()
+
+        assertEquals(listOf<FolderEvent>(FolderEvent.Selected("/data")), env.events)
+        assertEquals(listOf("/data"), env.recent.list(PROFILE_ID))
+        assertEquals(listOf("/srv/app"), env.recent.list(OTHER_PROFILE_ID))
+    }
+
+    @Test
+    fun `a restored picker cannot fall back to the old connection after a server switch or clear`() = runTest {
+        val env = env(active = false)
+        env.recent.add(PROFILE_ID, "/data")
+        val presenter = env.presenter()
+        runCurrent()
+        assertEquals(listOf("/data"), presenter.state.value.recent)
+
+        env.activeServer.set(OTHER_PROFILE_ID)
+        open(presenter, "/srv")
+        assertEquals(FolderError.NotConnected, presenter.state.value.error)
+        assertTrue(presenter.state.value.recent.isEmpty())
+        env.activeServer.set(null)
+        open(presenter, "/srv")
+        assertEquals(FolderError.NotConnected, presenter.state.value.error)
+        assertTrue(presenter.state.value.recent.isEmpty())
+        assertEquals(1, env.connection.log.opened.size)
     }
 
     @Test

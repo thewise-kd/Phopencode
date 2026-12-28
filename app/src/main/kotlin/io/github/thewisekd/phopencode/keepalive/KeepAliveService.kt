@@ -91,9 +91,14 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        stopFollowing()
+        if (!inForeground) getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        super.onDestroy()
+    }
+
+    private fun stopFollowing() {
         scope?.cancel()
         scope = null
-        super.onDestroy()
     }
 
     /**
@@ -105,11 +110,13 @@ class KeepAliveService : Service() {
         val following = MainScope()
         scope = following
         following.launch {
-            connection.state.map(::keepAliveStatus).filterNotNull().distinctUntilChanged().collect { status ->
-                getSystemService(NotificationManager::class.java)
-                    .notify(NOTIFICATION_ID, keepAliveNotification(this@KeepAliveService, status))
-            }
+            connection.state.map(::keepAliveStatus).filterNotNull().distinctUntilChanged().collect(::post)
         }
+    }
+
+    private fun post(status: KeepAliveStatus) {
+        if (!inForeground) return
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, keepAliveNotification(this, status))
     }
 
     /**
@@ -119,7 +126,7 @@ class KeepAliveService : Service() {
      */
     private fun repost() {
         val status = keepAliveStatus(connection.state.value) ?: return
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, keepAliveNotification(this, status))
+        post(status)
     }
 
     /** False when the system refused, as when the app is not allowed to start one from the background. */
@@ -143,6 +150,8 @@ class KeepAliveService : Service() {
             stopPending = true
             return
         }
+        // Destruction can be delayed. No queued status may post again after foreground removal.
+        stopFollowing()
         stopPending = false
         if (inForeground) ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         inForeground = false

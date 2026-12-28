@@ -3,6 +3,8 @@ package io.github.thewisekd.phopencode.connection
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionSignals
 
 /**
@@ -18,12 +20,11 @@ class ForegroundSignalSource(private val signals: ConnectionSignals) : Applicati
     private var registered = false
     private var started = 0
 
-    /**
-     * Activities stopped for a configuration change whose replacements have not started yet. They
-     * still count in [started]: each replacement's start continues one of them, and is no new
-     * foreground. A count, not a flag, so that activities recreated together are each matched.
-     */
-    private var recreating = 0
+    // A visible relaunch stops and starts in the same main-thread transaction. If it finishes
+    // stopped, the next start is a real return from the background, not the missing replacement.
+    private val main = Handler(Looper.getMainLooper())
+    private var recreating = false
+    private val endRelaunch = Runnable { recreating = false }
 
     fun start(application: Application) {
         if (registered) return
@@ -32,20 +33,23 @@ class ForegroundSignalSource(private val signals: ConnectionSignals) : Applicati
     }
 
     override fun onActivityStarted(activity: Activity) {
-        if (recreating > 0) {
-            recreating--
-            return
-        }
         started++
-        if (started == 1) signals.appForegrounded()
+        if (started != 1) return
+        if (recreating) {
+            main.removeCallbacks(endRelaunch)
+            recreating = false
+        } else {
+            signals.appForegrounded()
+        }
     }
 
     override fun onActivityStopped(activity: Activity) {
-        if (activity.isChangingConfigurations) {
-            recreating++
-            return
+        if (started == 0) return
+        started--
+        if (started == 0 && activity.isChangingConfigurations) {
+            recreating = true
+            main.post(endRelaunch)
         }
-        if (started > 0) started--
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit

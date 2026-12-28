@@ -32,6 +32,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -94,7 +96,7 @@ import kotlinx.coroutines.yield
  *
  * Which server: the connection names its own profile in [ConnectionState.Connected.server]. A
  * client is opened or used only while the state is `Connected`, its `server.profileId` is
- * [ActiveServer]'s profile, and its generation is the one the client was opened on; otherwise the
+ * the [activeProfile], and its generation is the one the client was opened on; otherwise the
  * client is closed and browsing shows [FolderError.NotConnected]. So the previous server's
  * connection, still standing for a moment after the active server changes, is never browsed under
  * the new one, and the new server's connection serves on the next request whichever of the two
@@ -102,7 +104,7 @@ import kotlinx.coroutines.yield
  * checked again after a client is opened: a client whose connection changed while it opened is
  * closed unused. A listing belongs to the profile of the connection whose client made it.
  *
- * Recent folders follow [RecentFoldersStore.observe] for [ActiveServer]'s profile. A storage
+ * Recent folders follow [RecentFoldersStore.observe] for the [activeProfile]. A storage
  * failure shows [FolderError.StorageFailed], which a later listing does not clear; a failed read
  * is tried again a second later, and again after each further failure. Selecting a folder stores it and then reports it, even when storing failed: the pick matters more than the
  * history. It is stored under the profile the folder shown was listed for, and only while that
@@ -142,6 +144,10 @@ class DefaultFolderPresenter(
     override val events: Flow<FolderEvent> = eventChannel.receiveAsFlow()
 
     private val lock = Any()
+
+    /** Once the user has chosen a server, clearing it must not revive an old connection. */
+    @Volatile
+    private var mayRestore = activeServer.id.value == null
 
     /** Guarded by [lock]: the open client, or null. */
     private var client: OwnedSftp? = null
@@ -464,12 +470,28 @@ class DefaultFolderPresenter(
     }
 
     /**
-     * The connection standing now if it serves [profile], by default [ActiveServer]'s profile read
+     * Process restore connects without the progress screen that normally sets [ActiveServer].
+     * Until an explicit choice, use the standing connection's profile for both SFTP and history.
+     */
+    private fun activeProfile(
+        explicit: ServerProfileId? = activeServer.id.value,
+        state: ConnectionState = connection.state.value,
+    ): ServerProfileId? {
+        if (explicit != null) {
+            mayRestore = false
+            return explicit
+        }
+        if (!mayRestore) return null
+        return (state as? ConnectionState.Connected)?.server?.profileId
+    }
+
+    /**
+     * The connection standing now if it serves [profile], by default the [activeProfile] read
      * now: the state is `Connected` and its `server.profileId` is that profile. Null otherwise,
      * including without an active profile. A caller that has already read the active profile passes
      * it, so that a switch between two reads cannot mix two profiles.
      */
-    private fun serving(profile: ServerProfileId? = activeServer.id.value): ConnectionState.Connected? {
+    private fun serving(profile: ServerProfileId? = activeProfile()): ConnectionState.Connected? {
         if (profile == null) return null
         val connected = connection.state.value as? ConnectionState.Connected ?: return null
         return connected.takeIf { it.server.profileId == profile }
@@ -502,6 +524,8 @@ class DefaultFolderPresenter(
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun followRecent() {
         activeServer.id
+            .combine(connection.state, ::activeProfile)
+            .distinctUntilChanged()
             .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else recentOf(id) }
             .collect { recent -> mutableState.update { it.copy(recent = recent) } }
     }
@@ -528,7 +552,7 @@ class DefaultFolderPresenter(
      * between cannot put this server's folder in another server's history.
      */
     private fun select(requested: String) {
-        val active = activeServer.id.value
+        val active = activeProfile()
         val listedFor = synchronized(lock) { shownProfile }
         if (active == null) {
             mutableState.update { it.withError(FolderError.NotConnected).withConnectionDetail() }
@@ -555,7 +579,7 @@ class DefaultFolderPresenter(
 
     /** As in [select], the profile is the one active when the user asks. */
     private fun removeRecent(path: String) {
-        val id = activeServer.id.value ?: return
+        val id = activeProfile() ?: return
         scope.launch { storing { recentFolders.remove(id, path) } }
     }
 

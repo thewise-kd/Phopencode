@@ -227,6 +227,33 @@ class KeepAliveServiceTest {
     }
 
     @Test
+    fun `a successful stop ends notification updates even before destruction`() {
+        val controller = started()
+        assertEquals(1, connection.state.subscriptionCount.value)
+
+        controller.withIntent(KeepAliveService.stopIntent(context)).startCommand(0, 2)
+        connection.state.value = RECONNECTING
+        idle()
+
+        assertEquals(0, connection.state.subscriptionCount.value)
+        assertNull(shown())
+    }
+
+    @Test
+    fun `destruction outside the foreground removes a leftover ongoing notification`() {
+        val controller = started(KeepAliveService.stopIntent(context))
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        notifications.notify(KeepAliveService.NOTIFICATION_ID, keepAliveNotification(context, KeepAliveStatus.Connected))
+        assertNotNull(shown())
+
+        controller.destroy()
+        controllers.remove(controller)
+        idle()
+
+        assertNull(shown())
+    }
+
+    @Test
     fun `a stop sent right after the start reaches the service after it went to the foreground`() {
         val controller = Robolectric.buildService(KeepAliveService::class.java, Intent(context, KeepAliveService::class.java)).create()
         controllers += controller

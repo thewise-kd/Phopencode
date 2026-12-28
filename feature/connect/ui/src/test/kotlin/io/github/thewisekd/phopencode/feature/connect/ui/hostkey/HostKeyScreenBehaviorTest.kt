@@ -1,5 +1,7 @@
 package io.github.thewisekd.phopencode.feature.connect.ui.hostkey
 
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontFamily
@@ -76,6 +78,43 @@ class HostKeyScreenBehaviorTest {
         button(REJECT).performClick()
 
         assertEquals(listOf<HostKeyIntent>(HostKeyIntent.Reject), harness.intents)
+    }
+
+    @Test
+    fun `system back rejects a pending host key instead of popping the approval screen`() {
+        var dispatcher: OnBackPressedDispatcher? = null
+        val harness = HostKeyScreenHarness(asking(firstSeen), darkTheme = false, height = null)
+        compose.setContent {
+            dispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            harness.Content()
+        }
+
+        compose.runOnIdle { dispatcher!!.onBackPressed() }
+
+        assertEquals(listOf<HostKeyIntent>(HostKeyIntent.Reject), harness.intents)
+    }
+
+    @Test
+    fun `back cannot skip loading or interrupt a decision but can leave an obsolete request`() {
+        var dispatcher: OnBackPressedDispatcher? = null
+        val harness = HostKeyScreenHarness(HostKeyState(), darkTheme = false, height = null)
+        compose.setContent {
+            dispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            harness.Content()
+        }
+
+        compose.runOnIdle {
+            assertTrue(dispatcher!!.hasEnabledCallbacks())
+            dispatcher!!.onBackPressed()
+        }
+        harness.state.value = asking(firstSeen, deciding = true)
+        compose.runOnIdle {
+            assertTrue(dispatcher!!.hasEnabledCallbacks())
+            dispatcher!!.onBackPressed()
+        }
+        assertTrue(harness.intents.isEmpty())
+        harness.state.value = HostKeyState(loading = false, error = HostKeyError.NoRequest)
+        compose.runOnIdle { assertEquals(false, dispatcher!!.hasEnabledCallbacks()) }
     }
 
     @Test
