@@ -50,9 +50,10 @@ FORMAT_SPECIFIER = re.compile(
 )
 RESOURCE_ESCAPE = re.compile(r"\\(?:\\|u([0-9a-fA-F]{4}))")
 INDEXED_FORMAT = re.compile(r'%\d+\$')
-NUMBER_PERCENT = re.compile(r'\b\d+%')
-PERCENTAGE_PAIR = re.compile(r'% *[-xX] *\d+(?:[.,]\d+)?%(?![%\w])')
-PARENTHETICAL_STATUS = re.compile(r'\w[^%()]*\)')
+NUMBER_PERCENT = re.compile(r'(\(\s*)?\b\d+%')
+PERCENTAGE_PAIR = re.compile(r'% *[-xX] *\d+(?:[.,]\d+)?%')
+PARENTHETICAL_STATUS = re.compile(r'\w[^%()]*\)([^%()]*\))?')
+SYMBOLIC_PERCENT = re.compile(r'\b[A-Za-z]% [a-z]{2,}\s+\w')
 BIG_INTEGER_BASES = ('o', 'x', 'X')
 INTEGRAL_CONVERSIONS = ('d',) + BIG_INTEGER_BASES
 SIGNED_CONVERSIONS = INTEGRAL_CONVERSIONS + ('e', 'E', 'f', 'g', 'G', 'a', 'A')
@@ -146,23 +147,33 @@ def is_shipped(relative_parts):
 # String resources
 
 
-def percentage_prose(match, after_number, balanced):
+def percentage_prose(match, number):
     """Distinguish a literal percentage from an implicit numeric space flag."""
     text = match.string
     explicit, flags, conversion = match.groups()
     # Preserve indexed arguments and width-qualified percent escapes such as %-3%.
     if explicit or (conversion == '%' and ' ' not in flags):
         return False
-    # A dimension or range has two literal percentage endpoints, unlike "% x 100%%".
-    if after_number and PERCENTAGE_PAIR.match(text, match.start()):
-        return True
+    # Don't borrow the percent starting another token, e.g. "50% x 100%-3%".
+    pair = number and PERCENTAGE_PAIR.match(text, match.start())
+    if pair:
+        endpoint = FORMAT_SPECIFIER.match(text, pair.end() - 1)
+        if not endpoint:
+            return True
+        # The endpoint can itself end in prose, as in "50% x 100% done".
+        return (not endpoint[1] and endpoint[2] == ' '
+                and text[endpoint.end():endpoint.end() + 1].isalpha())
     if flags == ' (':
-        # A closing parenthesis may belong to the label around a numeric format.
-        return after_number and balanced and PARENTHETICAL_STATUS.match(text, match.end()) is not None
-    # Keep "100% done" and "% of total" literal, but count "% dms" and a standalone "% X".
-    standalone = not match.start() or not text[match.start() - 1].isalnum()
-    return (flags == ' ' and (after_number or (standalone and conversion in BIG_INTEGER_BASES))
-            and text[match.end():match.end() + 1].isalpha())
+        # An opening parenthesis around the number needs its own closing delimiter.
+        status = number and PARENTHETICAL_STATUS.match(text, match.end())
+        return bool(status and (not number[1] or status[1]))
+    if flags != ' ' or not text[match.end():match.end() + 1].isalpha():
+        return False
+    # Keep "100% done", "% of total" and "N% of total" literal, but count "% dms".
+    if number or conversion not in BIG_INTEGER_BASES:
+        return bool(number)
+    return (not match.start() or not text[match.start() - 1].isalnum()
+            or SYMBOLIC_PERCENT.match(text, match.start() - 1) is not None)
 
 
 def format_arguments(text):
@@ -171,11 +182,10 @@ def format_arguments(text):
     invalid_escape = False
     implicit, previous = 0, '0'
     # A digit ending a label like CPU0 isn't a percentage number.
-    percentages = {m.end() - 1 for m in NUMBER_PERCENT.finditer(text)}
-    balanced = text.count('(') == text.count(')')
+    percentages = {m.end() - 1: m for m in NUMBER_PERCENT.finditer(text)}
     for match in FORMAT_SPECIFIER.finditer(text):
         explicit, flags, conversion = match.groups()
-        if percentage_prose(match, match.start() in percentages, balanced):
+        if percentage_prose(match, percentages.get(match.start())):
             invalid_escape = True
             continue
         # An index, width or precision rules out prose such as "% saved".
