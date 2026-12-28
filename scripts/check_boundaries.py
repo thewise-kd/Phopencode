@@ -397,7 +397,7 @@ def assignment_matches(pattern, text, track_quotes, *, multiline=True):
                 quote = ""
             elif not quote and char in "\"'":
                 quote = char
-            elif not quote and char == "#" and (not cursor or text[cursor - 1] in SHELL_WORD_END):
+            elif multiline and not quote and char == "#" and (not cursor or text[cursor - 1] in SHELL_WORD_END):
                 # A comment's apostrophe must not change the next command's context.
                 newline = text.find("\n", cursor)
                 cursor = len(text) if newline < 0 else newline
@@ -536,7 +536,7 @@ def find_heuristic_secrets(text, path):
 
 
 def config_word_ended(text, end, outer_quote, boundary):
-    # A deployment argument can be the last word of a quoted YAML scalar.
+    # A deployment argument can be the last word of a quoted scalar.
     if outer_quote and text.startswith(outer_quote, end):
         end += 1
     return boundary.match(text, end) is not None and not CONFIG_REDIRECT.match(text, end)
@@ -547,6 +547,7 @@ def find_assignments(text, path, workflow_run=False):
     plain_config = config and not workflow_run
     file = Path(path)
     yaml_scalar = plain_config and file.suffix in YAML_SUFFIXES
+    quoted_scalar = yaml_scalar or (plain_config and file.suffix == '.toml')
     env = plain_config and not yaml_scalar and (file.suffix == '.env' or file.name.startswith('.env'))
     boundary = ENV_WORD_END if env else CONFIG_WORD_END
     # A shebang warrants scanning multiline quotes even in a config file,
@@ -555,7 +556,7 @@ def find_assignments(text, path, workflow_run=False):
                      or re.match(r'#![^\n]*\b(?:ba|da|z|k)?sh\b', text) is not None)
     shell_script = script_syntax and not plain_config
     quoted = SHELL_QUOTED_ASSIGNMENT if script_syntax else QUOTED_ASSIGNMENT
-    for match, outer_quote in assignment_matches(quoted, text, shell_script or yaml_scalar, multiline=shell_script):
+    for match, outer_quote in assignment_matches(quoted, text, shell_script or quoted_scalar, multiline=shell_script):
         keyword = match.group(1)
         double_quoted = match.group(2) is not None
         value = match.group(2) if double_quoted else match.group(3)
@@ -572,8 +573,9 @@ def find_assignments(text, path, workflow_run=False):
                 value = text[end + 1:close]
                 end = close + 3
         opening = match.start(2 if double_quoted else 3) - 1
-        shell_equals = re.fullmatch(r'=(?:\\\r?\n)*', text[match.end(1):opening])
-        if plain_config and shell_equals:
+        separator = text[match.end(1):opening]
+        shell_equals = re.fullmatch(r'=(?:\\\r?\n)*', separator)
+        if plain_config and (shell_equals or (env and separator.strip(' \t') == '=')):
             word_ended = config_word_ended(text, end, outer_quote, boundary)
         elif shell_script and shell_equals:
             # Shell punctuation such as '/' is part of the word, unlike prose.
@@ -621,8 +623,10 @@ def find_assignments(text, path, workflow_run=False):
                 yield match.start(), assignment_message(match.group(1))
     if config:
         pattern = ENV_ASSIGNMENT if env else CONFIG_ASSIGNMENT
-        for match, outer_quote in assignment_matches(pattern, text, workflow_run or yaml_scalar, multiline=workflow_run):
+        for match, outer_quote in assignment_matches(pattern, text, workflow_run or quoted_scalar, multiline=workflow_run):
             keyword, separator, value = match.groups()
+            if env and value.startswith('#') and text[match.start(3) - 1] in ' \t':
+                continue  # Empty value followed by a comment.
             # A shell statement in a config file, such as a workflow's `run:` line.
             if workflow_run and match.start(3) in shell_values:
                 continue  # already scanned as a shell assignment

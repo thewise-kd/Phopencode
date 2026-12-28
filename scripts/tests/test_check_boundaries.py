@@ -637,6 +637,28 @@ class PasswordAssignments(GitRepoCase):
                 self.assert_problem(f'{path}:{line}', 'hard-coded', result)
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
+    def test_env_comment_requires_space_before_the_hash(self):
+        key = f'DB_{PASSWORD.upper()}'
+        self.track('.env.example', f'{key}= #optional\ndb_{PASSWORD} =\t#optional\n'
+                   f'db_{PASSWORD}=#{REAL_VALUE}\ndb_{PASSWORD} = "$VALUE",{REAL_VALUE}\n')
+        result = self.check()
+        for line in (1, 2):
+            self.assertNotIn(f'.env.example:{line}:', result.stdout)
+        for line in (3, 4):
+            self.assert_problem(f'.env.example:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_quoted_arguments_in_toml_and_commented_yaml(self):
+        option = f'--{PASSWORD}=${{DB_PASSWORD}}'
+        key = f'DB_{PASSWORD.upper()}'
+        self.track('app.toml', f'args = ["{option}"]\nmore = ["{option}{REAL_VALUE}"]\n')
+        self.track('data.yml', f'# - "{key}=${{DB_PASSWORD}}"\n# - "{key}={REAL_VALUE}"\n')
+        result = self.check()
+        for path in ('app.toml', 'data.yml'):
+            self.assertNotIn(f'{path}:1:', result.stdout)
+            self.assert_problem(f'{path}:2', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
     def test_env_literals_keep_embedded_hash_and_collection_punctuation(self):
         entries = (f'db_{PASSWORD}=abc#{REAL_VALUE}\n'
                    f'DB_{PASSWORD.upper()}="$VALUE",{REAL_VALUE}\n'
