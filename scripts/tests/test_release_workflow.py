@@ -322,13 +322,15 @@ class Signing(unittest.TestCase):
         self.assertEqual(checkout["with"]["fetch-depth"], 0)
         sign = self.index_of(APKSIGNER + "sign")
         for check in ("check_boundaries", "check_strings", "audit_release"):
-            index = self.index_of(rf"(?m)^python3 scripts/{check}\.py$")
+            index = self.index_of(rf"\A\s*python3 scripts/{check}\.py\s*\Z")
             self.assertLess(index, sign)
             self.assertNotIn("if", self.steps[index], check)
             self.assertFalse(self.steps[index].get("continue-on-error"), check)
 
     def test_only_one_exact_expected_certificate_is_accepted(self):
         verify = self.steps[self.index_of(APKSIGNER + "verify")]
+        self.assertNotIn("if", verify)
+        self.assertFalse(verify.get("continue-on-error"))
         self.assertEqual(verify["env"]["RELEASE_CERT_SHA256"], "${{ vars.RELEASE_CERT_SHA256 }}")
         digest = hashlib.sha256(b"test certificate").hexdigest()
         signer = f"Signer #1 certificate SHA-256 digest: {digest}"
@@ -338,20 +340,21 @@ class Signing(unittest.TestCase):
                 tool = Path(directory, name)
                 tool.write_text(f"#!/bin/sh\n{body}\n")
                 tool.chmod(0o700)
-            for pin, output, status, accepted in (
-                (digest.upper(), signer, 0, True),
-                (digest, signer, 1, False),
-                ("", signer, 0, False),
-                ("*", signer, 0, False),
-                ("0" * 64, signer, 0, False),
-                (digest, signer + "0", 0, False),
-                (digest, signer.replace("certificate", "public key"), 0, False),
-                (digest, signer + "\n" + signer.replace("#1", "#2"), 0, False),
-                (digest, signer + f"\nSigner #2 certificate SHA-256 digest: {other}", 0, False),
-                (digest, "Signer #1 certificate DN: CN=Android Debug\n" + signer, 0, False),
+            both = signer + "\n" + signer.replace("#1", "#2")
+            for pin, count, output, status, accepted in (
+                (digest.upper(), 1, signer, 0, True),
+                (digest, 1, signer, 1, False),
+                ("", 1, signer, 0, False),
+                ("*", 1, signer, 0, False),
+                ("0" * 64, 1, signer, 0, False),
+                (digest, 1, signer + "0", 0, False),
+                (digest, 1, signer.replace("certificate", "public key"), 0, False),
+                (digest, 1, both, 0, False),  # Extra digest despite a single reported signer.
+                (digest, 2, both, 0, False),
+                (digest, 2, signer + f"\nSigner #2 certificate SHA-256 digest: {other}", 0, False),
+                (digest, 1, "Signer #1 certificate DN: CN=Android Debug\n" + signer, 0, False),
             ):
-                with self.subTest(pin=pin, output=output, status=status):
-                    count = 2 if "Signer #2" in output else 1
+                with self.subTest(pin=pin, count=count, output=output, status=status):
                     result = subprocess.run(
                         ["bash", "-c", run_of(verify)], capture_output=True, text=True,
                         env=dict(PATH=os.defpath, TOOLS=directory, OUT=directory, APK_NAME="test.apk",
@@ -392,8 +395,9 @@ class Release(unittest.TestCase):
                 gh.write_text('#!/bin/sh\nprintf \'%s\\0\' "$@" >> "$RUNNER_TEMP/args"\n')
                 gh.chmod(0o700)
                 apk = f"release-out/Phopencode-{tag}.apk"
+                previous = "release-out/Phopencode-v1.2.2.apk"
                 (root / "release-out").mkdir()
-                for name in (apk, apk + ".sha256", "release-out/extra.apk", "diagnostics.txt"):
+                for name in (apk, apk + ".sha256", previous, previous + ".sha256", "diagnostics.txt"):
                     (root / name).touch()
                 subprocess.run(["bash", "-c", self.script], check=True, cwd=root, capture_output=True,
                                env=dict(PATH=directory + os.pathsep + os.defpath, RUNNER_TEMP=directory, TAG=tag))
@@ -417,6 +421,7 @@ class Release(unittest.TestCase):
         steps = steps_of(self.workflow["jobs"][self.job_id])
         verify = next(s for s in steps if 'sha256sum -c "Phopencode-$TAG.apk.sha256"' in run_of(s))
         self.assertLess(steps.index(verify), steps.index(self.step))
+        self.assertNotIn("if", self.step, "Publishing requires successful verification")
         self.assertNotIn("if", verify)
         self.assertFalse(verify.get("continue-on-error"))
         self.assertFalse(secret_env_names(verify))

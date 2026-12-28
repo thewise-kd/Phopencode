@@ -97,7 +97,7 @@ class Triggers(unittest.TestCase):
         self.assertIn("python3 scripts/audit_release.py", commands)
         self.assertIn("python3 scripts/capture_fixtures.py --check --self-test", commands)
         helper = next(s for s in jobs["helper"]["steps"]
-                      if "python3 -m unittest discover -s helper/tests" in s.get("run", ""))
+                      if s.get("run", "").strip() == "python3 -m unittest discover -s helper/tests")
         self.assertFalse(helper.get("continue-on-error"))
         self.assertNotIn("if", helper)
         with tempfile.TemporaryDirectory() as directory:
@@ -135,24 +135,32 @@ class Triggers(unittest.TestCase):
                 for value in expected:
                     self.assertIn(b"::add-mask::" + value, result.stdout.splitlines())
 
-    def guarded_scan_script(self):
+    def guarded_scan_script(self, report_paths):
+        def condition(step):
+            return re.sub(r"\s+", "", step.get("if", "")).removeprefix("${{").removesuffix("}}")
+
         steps = load("emulator.yml")["jobs"]["connected"]["steps"]
         uploads = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
         self.assertTrue(uploads)
+        uploaded = set()
         for upload in uploads:
-            guard = re.sub(r"\s+", "", upload.get("if", "")).removeprefix("${{").removesuffix("}}")
-            self.assertEqual(guard, "!cancelled()&&steps.scan.outcome=='success'")
+            self.assertEqual(condition(upload), "!cancelled()&&steps.scan.outcome=='success'")
+            uploaded.update(upload["with"]["path"].splitlines())
+        self.assertEqual(uploaded, set(report_paths), "Exercise every uploaded report path")
         # Exercise the actual step whose outcome authorizes the upload, even on failed runs.
         scans = [s for s in steps if s.get("id") == "scan"]
         self.assertEqual(len(scans), 1)
+        self.assertEqual(condition(scans[0]), "!cancelled()", "Scan even after emulator tests fail")
         self.assertLess(steps.index(scans[0]), steps.index(uploads[0]))
         return scans[0]["run"]
 
     def test_emulator_scan_detects_each_credential_without_printing_it(self):
-        scan = self.guarded_scan_script()
+        reports = ("build/emulator-logs/**", "**/build/reports/androidTests/**",
+                   "**/build/outputs/androidTest-results/**")
+        scan = self.guarded_scan_script(reports)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            body = [base64.b64encode(os.urandom(48)) for _ in range(3)]
+            body = [base64.b64encode(os.urandom(size)) for size in (48, 48, 15)]
             key = b"\n".join([b"-----BEGIN TEST KEY-----", *body, b"-----END TEST KEY-----", b""])
             raw = os.urandom(24).hex().encode()
             basic = base64.b64encode(b"opencode:" + raw)
@@ -160,28 +168,30 @@ class Triggers(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir()
                 path.write_bytes(content)
-            for folder in ("build/emulator-logs", "app/build/reports/androidTests",
-                           "app/build/outputs/androidTest-results"):
+            credentials = (*body, base64.b64encode(key), raw, basic)
+
+            def run_scan(path=os.defpath):
+                result = subprocess.run(["bash", "-c", scan], cwd=root, capture_output=True,
+                                        env=dict(PATH=path, RUNNER_TEMP=directory))
+                for credential in credentials:
+                    self.assertNotIn(credential, result.stdout + result.stderr)
+                self.assertFalse((root / "credential-patterns").exists())
+                return result.returncode
+
+            for pattern in reports:
+                folder = pattern.removesuffix("/**").replace("**/", "app/")
                 report = root / folder / "report.log"
                 report.parent.mkdir(parents=True)
-                for value in (body[1], base64.b64encode(key), raw, basic, b"clean"):
+                for value in (*credentials, b"clean"):
                     with self.subTest(folder=folder, size=len(value)):
                         report.write_bytes(b"\x00log: " + value + b"\n")
-                        result = subprocess.run(["bash", "-c", scan], cwd=root, capture_output=True,
-                                                env=dict(PATH=os.defpath, RUNNER_TEMP=directory))
-                        self.assertEqual(result.returncode == 0, value == b"clean")
-                        if value != b"clean":
-                            self.assertNotIn(value, result.stdout + result.stderr)
-                        self.assertFalse((root / "credential-patterns").exists())
+                        self.assertEqual(run_scan() == 0, value == b"clean")
 
             # A read error is not a clean scan. All three reports are now clean.
             grep = root / "grep"
             grep.write_text("#!/bin/sh\nexit 2\n")
             grep.chmod(0o700)
-            result = subprocess.run(["bash", "-c", scan], cwd=root, capture_output=True,
-                                    env=dict(PATH=directory + os.pathsep + os.defpath, RUNNER_TEMP=directory))
-            self.assertNotEqual(result.returncode, 0)
-            self.assertFalse((root / "credential-patterns").exists())
+            self.assertNotEqual(run_scan(directory + os.pathsep + os.defpath), 0)
 
 
 class Wrapper(unittest.TestCase):
