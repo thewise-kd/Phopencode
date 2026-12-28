@@ -245,6 +245,7 @@ class MainActivityTest {
             repeat(2) { scenario.recreate(); compose.waitForIdle() }
             scenario.onActivity {
                 val nav = assertNotNull(it.navController)
+                assertEquals(2, nav.stack().size)
                 assertTrue(assertNotNull(nav.currentDestination).hasRoute<ConnectRoute.Keys>())
                 assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
                 val initial = it.intent
@@ -315,7 +316,7 @@ class MainActivityTest {
 
     @Test
     @Config(qualifiers = "en")
-    fun `valid notification survives an unmatched intent during a wipe and opens only after the guide`() {
+    fun `notification taps during a wipe and its guide open Pending only once after the guide`() {
         val reset = GlobalContext.get().get<GuideReset>()
         val gate = CompletableDeferred<Unit>()
         val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) { gate.await() }
@@ -325,15 +326,24 @@ class MainActivityTest {
             compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
             compose.onNodeWithText("Delete").performClick()
             compose.waitForIdle()
-            scenario.onActivity {
-                val initial = it.intent
-                val instrumentation = InstrumentationRegistry.getInstrumentation()
-                instrumentation.callActivityOnNewIntent(it, view(DeepLinks.PENDING))
-                instrumentation.callActivityOnNewIntent(it, view("phopencode://unknown"))
-                it.intent = initial
+            fun deliver(uri: String) {
+                scenario.onActivity {
+                    val initial = it.intent
+                    InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(uri))
+                    it.intent = initial
+                }
+                compose.waitForIdle()
             }
+            for (uri in listOf(DeepLinks.PENDING, "phopencode://unknown")) {
+                deliver(uri)
+                scenario.onActivity {
+                    assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<SettingsRoute.Preferences>())
+                }
+            }
+            assertEquals(Uri.parse(DeepLinks.PENDING), reset.deferredLink)
             gate.complete(Unit)
             compose.waitForIdle()
+            deliver(DeepLinks.PENDING)
             scenario.onActivity {
                 val nav = assertNotNull(it.navController)
                 assertTrue(assertNotNull(nav.currentDestination).hasRoute<SettingsRoute.Guide>())

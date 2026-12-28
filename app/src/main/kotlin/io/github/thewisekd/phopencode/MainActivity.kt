@@ -24,6 +24,7 @@ import androidx.navigation.compose.rememberNavController
 import io.github.thewisekd.phopencode.connection.LeaveFailedRestore
 import io.github.thewisekd.phopencode.connection.RestoreConnection
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
+import io.github.thewisekd.phopencode.core.navigation.DeepLinks
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
@@ -132,12 +133,16 @@ class MainActivity : ComponentActivity() {
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.data != null && (navController?.deletingAppData() == true || guideReset.pending.value)) {
-            if (navController?.matchingDeepLink(intent) != null) guideReset.deferredLink = intent.data
+        val nav = navController
+        // Coalesce repeat taps until the existing notification is delivered after recovery.
+        if (intent.data != null && (guideReset.deferredLink != null || guideReset.pending.value || nav?.deletingAppData() == true)) {
+            // Before the recreated host mounts, only accept the known notification URI.
+            val matches = if (nav == null) intent.dataString == DeepLinks.PENDING else nav.matchingDeepLink(intent) != null
+            if (matches) guideReset.deferredLink = intent.data
             return
         }
         setIntent(intent)
-        navController?.openDeepLink(intent)
+        nav?.openDeepLink(intent)
     }
 
     private companion object {
