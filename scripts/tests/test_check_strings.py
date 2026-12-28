@@ -59,6 +59,9 @@ class KeyParity(TempRepoCase):
         self.write(f"{VALUES_TR}/{name}", turkish)
 
     def test_literal_percentages_and_escaped_backslashes(self):
+        self.write_pair(resources(string('chat_form_item', '100% native')),
+                        resources(string('chat_form_item', 'Tamamen yerel')))
+        self.assert_clean()
         self.write_pair(
             resources(string('chat_form_item', '100% complete', ' formatted="false"'),
                       string('chat_form_literal', r'\\u00251$s')),
@@ -82,6 +85,10 @@ class KeyParity(TempRepoCase):
     def test_indexed_arguments_are_checked_even_when_compiler_format_checks_are_off(self):
         def unchecked(text):
             return resources(string('chat_form_item', text, ' formatted="false"'))
+        for translation in ('Sayı: %1$d', 'Sayı: %d'):
+            with self.subTest(translation=translation):
+                self.write_pair(unchecked('Count: %1$d'), unchecked(translation))
+                self.assert_clean()
         self.write_pair(unchecked('%1$s'), unchecked('%1$d'))
         self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
 

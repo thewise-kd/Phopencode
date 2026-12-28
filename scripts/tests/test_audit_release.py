@@ -1197,18 +1197,20 @@ class NetworkRules(AuditCase):
 
     def test_web_data_wipe_is_not_another_link_opener(self):
         wipe = f'app/{KT}/di/AppModules.kt'
-        self.track(wipe, 'import android.webkit.WebView\nfun clear(context: Context) {\n'
+        self.track(wipe, 'import android.webkit.WebView\nprivate fun WipeFailures.clearWebCache(context: Context) { attempt {\n'
                          '    val view = WebView(context)\n    view.clearCache(true)\n'
-                         '    view.loadUrl(serverUrl)\n    view.destroy()\n}\n')
+                         '    view.loadUrl(serverUrl)\n    view.destroy()\n} }\n')
         self.assert_problem(f'{wipe}:5', 'WebView')
 
     def test_webview_binding_is_scoped_and_cannot_be_chained(self):
         audit = load_audit()
         code = ('import android.view.View\nimport android.webkit.WebView\n'
-                'fun other(view: View) = view.id\nfun wipe() {\n'
-                '    val view = WebView(context)\n%s    view.destroy()\n}\n'
+                'fun other(view: View) = view.id\nprivate fun WipeFailures.clearWebCache(context: Context) {\n    attempt {\n'
+                '    val view = WebView(context)\n%s    view.destroy()\n} }\n'
                 'fun later(view: View) = view.id\n')
         self.assertEqual(list(audit.audit_wipe_webview(code % '')), [])
+        escaped = code % '' + 'val holder = object {\n    val view = WebView(context)\n}\nholder.view.loadUrl(url)\n'
+        self.assertTrue(list(audit.audit_wipe_webview(escaped)))
         for chain in ('.apply { loadUrl(serverUrl) }', '?.also { it.loadUrl(serverUrl) }'):
             with self.subTest(chain=chain):
                 self.assertTrue(list(audit.audit_wipe_webview(code % ('    ' + chain + '\n'))))

@@ -2107,8 +2107,10 @@ class CheckRunTests(unittest.TestCase):
 
     def test_combined_mode_cannot_use_the_default_recording_for_an_incomplete_copy(self):
         (self.output / 'manifest.json').write_text('{}')
-        with contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(sys.modules[__name__], 'self_test', return_value=0) as tests, \
+                contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(['--check', '--self-test', '--output', str(self.output)]), 1)
+            tests.assert_not_called()
 
     def test_output_that_is_a_file_fails(self):
         target = self.folder / "plain"

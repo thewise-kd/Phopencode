@@ -49,6 +49,7 @@ FORMAT_SPECIFIER = re.compile(
     r"%(?:(\d+)\$)?([-#+ 0,(<]*\d*(?:\.\d+)?)([tT][HIklMSLNpzZsQBbhAaCYyjmdeRTrDFc]|[bBhHsScCdoxXeEfgGaA%n])"
 )
 RESOURCE_ESCAPE = re.compile(r"\\(?:\\|u([0-9a-fA-F]{4}))")
+INDEXED_FORMAT = re.compile(r'%\d+\$')
 
 # The argument index that holds user-visible text in calls that take it by position.
 POSITIONAL_TEXT = {
@@ -139,21 +140,15 @@ def is_shipped(relative_parts):
 # String resources
 
 
-def format_arguments(text, formatted=True):
+def format_arguments(text):
     """Resolve Java Formatter's independent implicit, explicit and previous argument indices."""
-    # Android interprets Unicode escapes after XML parsing; a doubled slash is literal.
-    text = RESOURCE_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else '\\', text)
-    # formatted="false" permits prose percentages, but getString(id, args) still
-    # formats indexed placeholders. Escaped percent signs are not placeholders.
-    indexed = re.compile(r'%\d+\$')
-    if not formatted and not indexed.search(text.replace('%%', '')):
-        return []
     arguments = []
+    invalid_escape = False
     implicit, previous = 0, '0'
     for explicit, flags, conversion in FORMAT_SPECIFIER.findall(text):
         if conversion in ('%', 'n'):
             if flags and (conversion == 'n' or not re.fullmatch(r'-?[1-9]\d*', flags)):
-                return None
+                invalid_escape = True
             continue
         if '<' not in flags:
             if not explicit:
@@ -162,9 +157,19 @@ def format_arguments(text, formatted=True):
         arguments.append((previous, flags.replace('<', ''), conversion))
     # Plain prose may contain a percent. Once arguments are used every % must parse.
     remaining = FORMAT_SPECIFIER.sub('', text)
-    if (arguments and '%' in remaining) or indexed.search(remaining):
+    if (arguments and (invalid_escape or '%' in remaining)) or INDEXED_FORMAT.search(remaining):
         return None
     return sorted(arguments)
+
+
+def formats_match(english, turkish):
+    # An explicit index in either translation establishes a runtime contract
+    # even with formatted="false". Compare both using the same indexing rules.
+    if not any(enabled or INDEXED_FORMAT.search(text.replace('%%', ''))
+               for text, enabled in (english, turkish)):
+        return True
+    en, tr = format_arguments(english[0]), format_arguments(turkish[0])
+    return en is not None and en == tr
 
 
 def parse_resources(path):
@@ -204,7 +209,9 @@ def parse_resources(path):
         nonlocal depth, current, item
         depth -= 1
         if current and item is not None and depth == (1 if current.element == 'string' else 2):
-            current.formats[item] = format_arguments(''.join(chunks), formatted)
+            # Android interprets Unicode escapes after XML parsing; a doubled slash is literal.
+            decoded = RESOURCE_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else '\\', ''.join(chunks))
+            current.formats[item] = (decoded, formatted)
             chunks.clear()
             item = None
         if depth == 1:
@@ -293,9 +300,9 @@ def check_pair(file_name, english, turkish, english_name, turkish_name, problems
             for key in resource.formats.keys() | counterpart.formats.keys():
                 # Android falls back to 'other' for an absent plural quantity. Arrays
                 # have integer positions only, so a missing item has no arguments.
-                en = counterpart.formats.get(key, counterpart.formats.get('other', []))
-                tr = resource.formats.get(key, resource.formats.get('other', []))
-                if en is None or tr is None or en != tr:
+                en = counterpart.formats.get(key, counterpart.formats.get('other', ('', False)))
+                tr = resource.formats.get(key, resource.formats.get('other', ('', False)))
+                if not formats_match(en, tr):
                     problems.append((turkish_name, resource.line,
                                      f"invalid or mismatched format specifiers for {resource.name}"))
                     break

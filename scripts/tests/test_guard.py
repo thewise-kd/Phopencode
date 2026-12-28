@@ -4,6 +4,7 @@ Each test feeds the guard one tool call, the way the harness does, and checks wh
 allows the call (exit 0) or blocks it (exit 2). Repositories are temporary; nothing is pushed.
 """
 import json
+import os
 import subprocess
 import sys
 
@@ -30,6 +31,7 @@ class GuardCase(GitRepoCase):
         return subprocess.run(
             [sys.executable, str(GUARD)],
             input=json.dumps(event),
+            timeout=10,
             env=clean_env(self.base),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -119,7 +121,8 @@ class GitLocationTest(GuardCase):
 
     def test_descriptor_aliases_and_special_files_are_not_pathspecs(self):
         (self.root / 'input').symlink_to('/dev/stdin')
-        for source in ('/dev/stdin', '/proc/self/fd/0', '/dev/fd/0', '/dev/null', 'input'):
+        os.mkfifo(self.root / 'pipe')
+        for source in ('/dev/stdin', '/proc/self/fd/0', '/dev/fd/0', '/dev/null', 'input', 'pipe'):
             with self.subTest(source=source):
                 self.assert_blocked(f'git -C{self.root} add --pathspec-f={source}', fragment='pathspec')
 

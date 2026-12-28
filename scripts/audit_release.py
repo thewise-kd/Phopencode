@@ -2100,7 +2100,12 @@ def audit_preview_bridge(path, code, neighbours=()):
 
 def audit_wipe_webview(code):
     """The wipe's temporary WebView may only clear its caches and be destroyed."""
-    initializer = re.compile(r"^[ \t]*val view = WebView\(context\)[ \t]*$(?!\s*(?:\??\.|::))", re.M)
+    # Require a local at the start of this exact cleanup block. A property could
+    # escape its declaring scope and be loaded via another receiver.
+    initializer = re.compile(
+        r"^private fun WipeFailures\.clearWebCache\(context: Context\)\s*\{\s*attempt\s*\{\s*"
+        r"val view = WebView\(context\)[ \t]*$(?!\s*(?:\??\.|::))", re.M,
+    )
     allowed = re.compile(r"view\s*\.\s*(?:clearCache\(true\)|clearSslPreferences\(\)|destroy\(\))")
     remaining = re.sub(r"^[ \t]*import android\.webkit\.WebView[ \t]*$", lambda m: blank(m.group()), code, flags=re.M)
     for binding in initializer.finditer(code):

@@ -126,6 +126,10 @@ MIXED_SHELL_ASSIGNMENT = re.compile(SHELL_ASSIGNMENT.pattern, re.I | re.M)
 EXPORTED_ASSIGNMENT = re.compile(r"\bexport[ \t]+" + SHELL_ASSIGNMENT.pattern, re.I | re.M)
 SHELL_SUFFIXES = {'.sh', '.bash', '.zsh', '.ksh'}
 POSITIONAL_PARAMETER = re.compile(r"\$\{[0-9]+\}")
+# Recognize adjacent simple expansions only. Quoting a literal, a default, or
+# a single-quoted variable must not exempt a partially computed shell word.
+_REFERENCE = r'\$(?:[A-Za-z_]+|\{(?:[A-Za-z_]+|[0-9]+)\})'
+REFERENCE_WORD = re.compile(rf'(?:{_REFERENCE}|"(?:{_REFERENCE})+")+(?=[\s;|&)]|$)')
 CONFIG_ASSIGNMENT = re.compile(
     rf"({_KEYWORD})[ \t]*([:=])[ \t]*(?:\\\r?\n[ \t]*)*("
     + _DELIMITED_VALUE + r"""|[^\s"'#]+)""",
@@ -358,14 +362,17 @@ def config_blocks(text, pattern):
         yield header, end
 
 
-def plain_yaml_value(body):
-    """Ignore YAML structure and comments, not the literal contents of block scalars."""
+def plain_yaml_values(body):
+    """Check scalar items independently; nested mapping keys get the usual assignment scan."""
     value = re.sub(r'(?m)(?:^|[ \t]+)#[^\n]*', '', body).strip()
-    if re.match(r'''(?:-\s|["']?[\w.-]+["']?:\s)''', value):
-        return ''  # nested entries are checked individually
-    if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
-        return value[1:-1]
-    return value
+    items = re.split(r'(?m)^[ \t]*-[ \t]+', value) if re.match(r'-\s', value) else [value]
+    for item in items:
+        item = item.strip()
+        if re.match(r'''["']?[\w.-]+["']?:\s''', item):
+            continue
+        if len(item) >= 2 and item[0] in ('"', "'") and item[-1] == item[0]:
+            item = item[1:-1]
+        yield item
 
 
 def shell_word_ended(text, end):
@@ -423,20 +430,27 @@ def find_heuristic_secrets(text, path):
                 continue
             body = text[header.end():end]
             if header['keyword']:
-                if not is_placeholder(body if header['block'] else plain_yaml_value(body)):
+                values = [body] if header['block'] else plain_yaml_values(body)
+                if any(not is_placeholder(value) for value in values):
                     yield header.start(), assignment_message(header['keyword'])
             else:
                 for offset, message in find_assignments(text[cursor:header.end()], path):
                     yield cursor + offset, message
+                start = header.end()
+                if header['inline'] is not None:
+                    wrapper = re.fullmatch(r'''(["'])(.*)\1(?:[ \t]+#[^\n]*)?\s*''', body)
+                    if wrapper:
+                        body = wrapper[2]
+                        start += 1
                 for offset, message in find_assignments(body, path, workflow_run=True):
-                    yield header.end() + offset, message
+                    yield start + offset, message
                 cursor = end
         for offset, message in find_assignments(text[cursor:], path):
             yield cursor + offset, message
     else:
         if Path(path).suffix in ('.ini', '.cfg'):
             for header, end in config_blocks(text, INI_HEADER):
-                body = text[header.end():end]
+                body = re.sub(r'(?m)^[ \t]*[;#][^\n]*\n?', '', text[header.end():end])
                 if not is_placeholder(body):
                     yield header.start(), assignment_message(header['keyword'])
         yield from find_assignments(text, path)
@@ -483,6 +497,8 @@ def find_assignments(text, path, workflow_run=False):
             computed = is_command_substitution(text, match.start(2))
             value = re.sub(r'\\\r?\n', '', match.group(2))
             complete = not shell_script or shell_word_ended(text, match.end())
+            if not complete and REFERENCE_WORD.match(text, match.start(2)):
+                continue
             if shell_script and complete and POSITIONAL_PARAMETER.fullmatch(value):
                 continue
             if not computed and not (complete and is_placeholder(value)):
@@ -493,8 +509,9 @@ def find_assignments(text, path, workflow_run=False):
             # A shell statement in a config file, such as a workflow's `run:` line.
             if workflow_run and match.start(3) in shell_values:
                 continue  # already scanned as a shell assignment
-            shell = may_hold_shell(path) and text[match.start(3) - 1] == "=" and keyword.isupper()
-            if shell and is_command_substitution(text, match.start(3)):
+            shell = may_hold_shell(path) and text[match.start(3) - 1] == "=" and (workflow_run or keyword.isupper())
+            if shell and (is_command_substitution(text, match.start(3))
+                          or (workflow_run and REFERENCE_WORD.match(text, match.start(3)))):
                 continue
             if not is_placeholder(value):
                 yield match.start(), assignment_message(keyword)

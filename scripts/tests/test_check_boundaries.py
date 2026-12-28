@@ -463,8 +463,23 @@ class PasswordAssignments(GitRepoCase):
         self.track('client.ini', f'[auth]\n  {PASSWORD} =\n  host = localhost\n')
         self.assert_clean()
 
+    def test_comment_only_ini_continuations_and_runtime_workflow_options(self):
+        self.track('client.cfg', f'[auth]\n{PASSWORD} =\n  # supplied at runtime\n  ; comment\nhost = localhost\n')
+        self.track('app.yaml', 'clientSecret:\n  - ${VALUE}\n  - "${ALT}"\n')
+        self.track('ci.yml', f"- run: 'db_{PASSWORD}=${{DB_PASSWORD}}'\n"
+                   f'- run: "db_{PASSWORD}=${{DB_PASSWORD}}"\n'
+                   f'- run: |\n    client --{PASSWORD}=$(openssl rand -hex 32)\n    client --{PASSWORD}=${{1}}\n')
+        self.track('start.sh', f'db_{PASSWORD}=${{PASSWORD}}"${{OTP}}"\n')
+        self.assert_clean()
+
     def test_workflow_options_and_indented_scalars_cannot_hide_literals(self):
         for path, content, line in (
+            ('ci.yml', f"- run: 'db_{PASSWORD}={REAL_VALUE}'", 1),
+            ('ci.yml', f'run: |\n  client --{PASSWORD}=${{1}}"{REAL_VALUE}"', 2),
+            ('ci.yml', f'run: |\n  client --{PASSWORD}=$(cat file){REAL_VALUE}', 2),
+            ('data.yml', f'clientSecret:\n  - ${{VALUE}}\n  - {REAL_VALUE}', 1),
+            ('client.ini', f'{PASSWORD} =\n  # comment\n  {REAL_VALUE}', 1),
+            ('start.sh', f'db_{PASSWORD}=${{PASSWORD}}"${{OTP}}"{REAL_VALUE}', 1),
             ('ci.yml', f'run: |\n  client --{PASSWORD}={REAL_VALUE}', 2),
             ('ci.yml', f'run: db_{PASSWORD}={REAL_VALUE}', 1),
             ('data.yml', f'spring.datasource.{PASSWORD}: |\n  {REAL_VALUE}', 1),
