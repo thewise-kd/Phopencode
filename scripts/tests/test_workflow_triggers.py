@@ -87,32 +87,73 @@ class Triggers(unittest.TestCase):
 
     def test_ci_checks_full_history_and_fixtures_and_requires_helper_tests(self):
         jobs = load("ci.yml")["jobs"]
+        for job in (jobs["helper"], jobs["checks"]):
+            self.assertFalse(job.get("continue-on-error"))
+            self.assertNotIn("if", job)
         checks = jobs["checks"]["steps"]
         checkout = next(s for s in checks if s.get("uses", "").startswith("actions/checkout@"))
         self.assertEqual(checkout["with"]["fetch-depth"], 0)
-        commands = [s.get("run") for s in checks if not s.get("continue-on-error")]
+        commands = [s.get("run") for s in checks if not s.get("continue-on-error") and "if" not in s]
         self.assertIn("python3 scripts/audit_release.py", commands)
         self.assertIn("python3 scripts/capture_fixtures.py --check --self-test", commands)
-        helper = "\n".join(s.get("run", "") for s in jobs["helper"]["steps"])
-        self.assertIn("python3 -m unittest discover -s helper/tests", helper)
-        self.assertNotIn("exit 0", helper)
+        helper = next(s for s in jobs["helper"]["steps"]
+                      if "python3 -m unittest discover -s helper/tests" in s.get("run", ""))
+        self.assertFalse(helper.get("continue-on-error"))
+        self.assertNotIn("if", helper)
+        with tempfile.TemporaryDirectory() as directory:
+            # A missing suite and a failing test must both propagate to the job.
+            for present in (False, True):
+                with self.subTest(present=present):
+                    if present:
+                        tests = Path(directory, "helper/tests")
+                        tests.mkdir(parents=True)
+                        (tests / "test_failure.py").write_text('raise AssertionError("fixture")\n')
+                    result = subprocess.run(["bash", "-eo", "pipefail", "-c", helper["run"]], cwd=directory,
+                                            capture_output=True, env=dict(PATH=os.defpath, **helper.get("env", {})))
+                    self.assertNotEqual(result.returncode, 0)
+                    if present:
+                        self.assertIn(b"AssertionError: fixture", result.stderr)
 
-    def test_emulator_masks_credentials_before_use_and_only_uploads_after_a_clean_scan(self):
+    def test_emulator_masks_credentials_before_use(self):
         steps = load("emulator.yml")["jobs"]["connected"]["steps"]
         scripts = "\n".join(s.get("run", "") for s in steps)
-        self.assertIn('::add-mask::$(base64 -w 0 "$dir/user_ed25519")', scripts.split("$arg.sshKey")[0])
-        self.assertIn("::add-mask::$basic", scripts.split("setsid sh")[0])
         self.assertNotIn('cat "$oc/serve.log"', scripts)
-        upload = next(s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@"))
-        self.assertIn("steps.scan.outcome == 'success'", upload["if"])
-        self.assertTrue(any(s.get("id") == "scan" for s in steps[:steps.index(upload)]))
+        # Run only the mask commands and their assignments, never the servers.
+        with tempfile.TemporaryDirectory() as directory:
+            key = os.urandom(64)
+            raw = os.urandom(24).hex().encode()
+            Path(directory, "user_ed25519").write_bytes(key)
+            Path(directory, "password").write_bytes(raw + b"\n")
+            basic = base64.b64encode(b"opencode:" + raw)
+            for use, expected in (("$arg.sshKey", [base64.b64encode(key)]), ("setsid sh", [raw, basic])):
+                prefix, marker, _ = scripts.partition(use)
+                self.assertTrue(marker)
+                commands = "\n".join(line for line in prefix.splitlines()
+                                     if "::add-mask::" in line or line.startswith("basic="))
+                result = subprocess.run(["bash", "-eu", "-c", commands], check=True, capture_output=True,
+                                        env=dict(PATH=os.defpath, dir=directory, oc=directory))
+                for value in expected:
+                    self.assertIn(b"::add-mask::" + value, result.stdout.splitlines())
+
+    def guarded_scan_script(self):
+        steps = load("emulator.yml")["jobs"]["connected"]["steps"]
+        uploads = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertTrue(uploads)
+        for upload in uploads:
+            guard = re.sub(r"\s+", "", upload.get("if", "")).removeprefix("${{").removesuffix("}}")
+            self.assertEqual(guard, "!cancelled()&&steps.scan.outcome=='success'")
+        # Exercise the actual step whose outcome authorizes the upload, even on failed runs.
+        scans = [s for s in steps if s.get("id") == "scan"]
+        self.assertEqual(len(scans), 1)
+        self.assertLess(steps.index(scans[0]), steps.index(uploads[0]))
+        return scans[0]["run"]
 
     def test_emulator_scan_detects_each_credential_without_printing_it(self):
-        steps = load("emulator.yml")["jobs"]["connected"]["steps"]
-        scan = next(s["run"] for s in steps if "credential" in s.get("name", ""))
+        scan = self.guarded_scan_script()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            key = base64.b64encode(os.urandom(32)) + b"\n"
+            body = [base64.b64encode(os.urandom(48)) for _ in range(3)]
+            key = b"\n".join([b"-----BEGIN TEST KEY-----", *body, b"-----END TEST KEY-----", b""])
             raw = os.urandom(24).hex().encode()
             basic = base64.b64encode(b"opencode:" + raw)
             for name, content in (("test-sshd/user_ed25519", key), ("opencode/password", raw + b"\n")):
@@ -123,7 +164,7 @@ class Triggers(unittest.TestCase):
                            "app/build/outputs/androidTest-results"):
                 report = root / folder / "report.log"
                 report.parent.mkdir(parents=True)
-                for value in (key.strip(), base64.b64encode(key), raw, basic, b"clean"):
+                for value in (body[1], base64.b64encode(key), raw, basic, b"clean"):
                     with self.subTest(folder=folder, size=len(value)):
                         report.write_bytes(b"\x00log: " + value + b"\n")
                         result = subprocess.run(["bash", "-c", scan], cwd=root, capture_output=True,
@@ -132,6 +173,15 @@ class Triggers(unittest.TestCase):
                         if value != b"clean":
                             self.assertNotIn(value, result.stdout + result.stderr)
                         self.assertFalse((root / "credential-patterns").exists())
+
+            # A read error is not a clean scan. All three reports are now clean.
+            grep = root / "grep"
+            grep.write_text("#!/bin/sh\nexit 2\n")
+            grep.chmod(0o700)
+            result = subprocess.run(["bash", "-c", scan], cwd=root, capture_output=True,
+                                    env=dict(PATH=directory + os.pathsep + os.defpath, RUNNER_TEMP=directory))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / "credential-patterns").exists())
 
 
 class Wrapper(unittest.TestCase):

@@ -324,13 +324,15 @@ class Signing(unittest.TestCase):
         for check in ("check_boundaries", "check_strings", "audit_release"):
             index = self.index_of(rf"(?m)^python3 scripts/{check}\.py$")
             self.assertLess(index, sign)
-            self.assertNotIn("continue-on-error", self.steps[index])
+            self.assertNotIn("if", self.steps[index], check)
+            self.assertFalse(self.steps[index].get("continue-on-error"), check)
 
     def test_only_one_exact_expected_certificate_is_accepted(self):
         verify = self.steps[self.index_of(APKSIGNER + "verify")]
         self.assertEqual(verify["env"]["RELEASE_CERT_SHA256"], "${{ vars.RELEASE_CERT_SHA256 }}")
         digest = hashlib.sha256(b"test certificate").hexdigest()
         signer = f"Signer #1 certificate SHA-256 digest: {digest}"
+        other = hashlib.sha256(b"different certificate").hexdigest()
         with tempfile.TemporaryDirectory() as directory:
             for name, body in (("zipalign", "exit 0"), ("apksigner", 'echo "$CERTS"; exit "$STATUS"')):
                 tool = Path(directory, name)
@@ -345,13 +347,15 @@ class Signing(unittest.TestCase):
                 (digest, signer + "0", 0, False),
                 (digest, signer.replace("certificate", "public key"), 0, False),
                 (digest, signer + "\n" + signer.replace("#1", "#2"), 0, False),
+                (digest, signer + f"\nSigner #2 certificate SHA-256 digest: {other}", 0, False),
                 (digest, "Signer #1 certificate DN: CN=Android Debug\n" + signer, 0, False),
             ):
                 with self.subTest(pin=pin, output=output, status=status):
+                    count = 2 if "Signer #2" in output else 1
                     result = subprocess.run(
                         ["bash", "-c", run_of(verify)], capture_output=True, text=True,
                         env=dict(PATH=os.defpath, TOOLS=directory, OUT=directory, APK_NAME="test.apk",
-                                 RELEASE_CERT_SHA256=pin, CERTS="Number of signers: 1\n" + output,
+                                 RELEASE_CERT_SHA256=pin, CERTS=f"Number of signers: {count}\n{output}",
                                  STATUS=str(status)),
                     )
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
@@ -381,17 +385,40 @@ class Release(unittest.TestCase):
             self.assertIn("--verify-tag", self.script)
 
     def test_publish_names_only_the_two_expected_assets_and_never_clobbers(self):
-        self.assertNotIn("--clobber", self.script)
-        self.assertNotIn("*.apk", self.script)
-        self.assertIn('"release-out/Phopencode-$TAG.apk"', self.script)
-        self.assertIn('"release-out/Phopencode-$TAG.apk.sha256"', self.script)
+        for tag in ("v1.2.3", "v1.2.3-rc.1"):
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                gh = root / "gh"
+                gh.write_text('#!/bin/sh\nprintf \'%s\\0\' "$@" >> "$RUNNER_TEMP/args"\n')
+                gh.chmod(0o700)
+                apk = f"release-out/Phopencode-{tag}.apk"
+                (root / "release-out").mkdir()
+                for name in (apk, apk + ".sha256", "release-out/extra.apk", "diagnostics.txt"):
+                    (root / name).touch()
+                subprocess.run(["bash", "-c", self.script], check=True, cwd=root, capture_output=True,
+                               env=dict(PATH=directory + os.pathsep + os.defpath, RUNNER_TEMP=directory, TAG=tag))
+                args = (root / "args").read_text().split("\0")[:-1]
+                self.assertEqual(args[:3], ["release", "create", tag])
+                self.assertIn("--verify-tag", args)
+                self.assertEqual("--prerelease" in args, "-" in tag)
+                self.assertFalse(any(arg.startswith("--clobber") for arg in args))
+                # --title takes a value; the other release flags are switches.
+                options = iter(args[3:])
+                assets = []
+                for arg in options:
+                    if arg == "--title":
+                        next(options)
+                    elif not arg.startswith("-"):
+                        assets.append(arg)
+                self.assertCountEqual(assets, [apk, apk + ".sha256"])
 
     def test_publish_checks_exact_build_output_before_the_token_step(self):
         build = self.workflow["jobs"]["build"]
         steps = steps_of(self.workflow["jobs"][self.job_id])
         verify = next(s for s in steps if 'sha256sum -c "Phopencode-$TAG.apk.sha256"' in run_of(s))
         self.assertLess(steps.index(verify), steps.index(self.step))
-        self.assertNotIn("continue-on-error", verify)
+        self.assertNotIn("if", verify)
+        self.assertFalse(verify.get("continue-on-error"))
         self.assertFalse(secret_env_names(verify))
         self.assertEqual(verify["env"]["EXPECTED_SHA256"], "${{ needs.build.outputs.apk_sha256 }}")
         self.assertEqual(build["outputs"]["apk_sha256"], "${{ steps.checksum.outputs.sha256 }}")
@@ -426,10 +453,12 @@ class Release(unittest.TestCase):
             other.write_bytes(apk.read_bytes())
             check()
             sidecar.write_bytes(original)
-            apk.unlink()
-            apk.symlink_to(other)
-            check()
-            apk.unlink()
+            for file in (sidecar, apk):
+                with self.subTest(link=file.name):
+                    external = file.rename(out.parent / file.name)
+                    file.symlink_to(external)
+                    check()
+                    external.replace(file)
             apk.write_bytes(b"replacement")
             check()
             sidecar.write_text(f"{hashlib.sha256(apk.read_bytes()).hexdigest()}  {apk.name}\n")
