@@ -276,6 +276,7 @@ internal class FakeSftpHarness : SftpHarness {
 
 internal class FakeSecretStoreHarness : SecretStoreHarness {
     override val store = FakeSecretStore()
+    override val hasIndependentMasterKey = false
 
     override suspend fun givenUnreadable(ref: SecretRef) = store.seedUnreadable(ref)
 
