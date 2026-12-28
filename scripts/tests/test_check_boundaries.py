@@ -482,8 +482,9 @@ class PasswordAssignments(GitRepoCase):
         self.assert_clean()
 
     def test_prose_does_not_set_shell_quote_state_for_documentation_examples(self):
-        self.track('guide.md', "Here's how:\n```sh\n"
-                   f'export DB_{PASSWORD.upper()}=$(seed)\nexport db_{PASSWORD}=$(seed)\n```\n')
+        for path in ('guide.md', 'README'):
+            self.track(path, "Here's how:\n```sh\n"
+                       f'export DB_{PASSWORD.upper()}=$(seed)\nexport db_{PASSWORD}=$(seed)\n```\n')
         self.assert_clean()
 
     def test_multiline_source_templates_keep_literal_command_text(self):
@@ -517,11 +518,12 @@ class PasswordAssignments(GitRepoCase):
 
     def test_shell_escaped_spaces_in_placeholder_words(self):
         self.track('start.sh', f'db_{PASSWORD}=my\\ {PASSWORD}\ndb_{PASSWORD}="my {PASSWORD}"\n'
-                   f'db_{PASSWORD}=my\\ {PASSWORD}{REAL_VALUE}\ndb_{PASSWORD}=\\$VALUE\n')
+                   f'db_{PASSWORD}=my\\ {PASSWORD}{REAL_VALUE}\ndb_{PASSWORD}=\\$VALUE\n'
+                   f'db_{PASSWORD}=abc\\ \ndb_{PASSWORD}=$1\\ \n')
         result = self.check()
         for line in (1, 2):
             self.assertNotIn(f'start.sh:{line}:', result.stdout)
-        for line in (3, 4):
+        for line in (3, 4, 5, 6):
             self.assert_problem(f'start.sh:{line}', 'hard-coded', result)
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
@@ -632,6 +634,39 @@ class PasswordAssignments(GitRepoCase):
             for line in (2, 3):
                 self.assertNotIn(f'{path}:{line}:', result.stdout)
             for line in (4, 5, 6):
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_env_literals_keep_embedded_hash_and_collection_punctuation(self):
+        entries = (f'db_{PASSWORD}=abc#{REAL_VALUE}\n'
+                   f'DB_{PASSWORD.upper()}="$VALUE",{REAL_VALUE}\n'
+                   f'db_{PASSWORD}="$VALUE"]{REAL_VALUE}\n'
+                   f'db_{PASSWORD}="$VALUE"}}{REAL_VALUE}\n'
+                   f'db_{PASSWORD}=$VALUE # from environment\n')
+        self.track('.env', '#!/bin/sh\n' + entries)
+        self.track('deploy.env', '# config\n' + entries)
+        result = self.check()
+        for path in ('.env', 'deploy.env'):
+            for line in range(2, 6):
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+            self.assertNotIn(f'{path}:6:', result.stdout)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_quoted_deployment_commands_end_at_the_yaml_scalar_quote(self):
+        ref = '${{ secrets.DB_PASSWORD }}'
+        self.track('deploy.yml', f'args: "--user=ci --{PASSWORD}={ref}"\n'
+                   f'args: \'client --{PASSWORD}="{ref}"\'\n'
+                   f'args: "--user=ci --{PASSWORD}={ref}{REAL_VALUE}"\n'
+                   f'args: \'client --{PASSWORD}="{ref}"{REAL_VALUE}\'\n')
+        self.track('ci.yml', 'run: client "--api-key=$(seed)"\n'
+                   'run: client "--api-key=$(seed)">out\n'
+                   f'run: client "--api-key=$(seed)"{REAL_VALUE}\n'
+                   f'run: client "--api-key=$(seed)>{REAL_VALUE}"\n')
+        result = self.check()
+        for path in ('deploy.yml', 'ci.yml'):
+            for line in (1, 2):
+                self.assertNotIn(f'{path}:{line}:', result.stdout)
+            for line in (3, 4):
                 self.assert_problem(f'{path}:{line}', 'hard-coded', result)
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
