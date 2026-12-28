@@ -483,8 +483,78 @@ class PasswordAssignments(GitRepoCase):
 
     def test_redirection_ends_a_shell_reference_word(self):
         self.track('start.sh', f'client --{PASSWORD}="${{DB_PASSWORD}}">result.txt\n'
-                   f'db_{PASSWORD}="${{PREFIX}}"${{OTP}}<input.txt\n')
+                   f'db_{PASSWORD}="${{PREFIX}}"${{OTP}}<input.txt\n'
+                   f'db_{PASSWORD}=${{DB_PASSWORD}}>result.txt\n'
+                   f'db_{PASSWORD}=$VALUE>>result.txt\n'
+                   f'export "DB_{PASSWORD.upper()}=${{PREFIX}}">result.txt\n'
+                   f'export "DB_{PASSWORD.upper()}=$(seed)"<input.txt\n')
+        self.track('ci.yml', f'run: |\n  db_{PASSWORD}=${{1}}<input.txt\n'
+                   f'  client --{PASSWORD}=$(seed)>result.txt\n'
+                   f'  db_{PASSWORD}="$(seed)">result.txt\n')
         self.assert_clean()
+
+    def test_an_embedded_script_can_have_a_reference_on_its_own_line(self):
+        self.track('ci.yml', "run: |\n  sh -c 'set -e\n"
+                   f"    db_{PASSWORD}=$VALUE\n    exec client'\n")
+        self.assert_clean()
+
+    def test_crlf_ends_shell_words_but_a_lone_carriage_return_does_not(self):
+        script = (f'  db_{PASSWORD}="${{DB_PASSWORD}}"\r\n'
+                  f'  db_{PASSWORD}="${{PREFIX}}"${{OTP}}\r\n'
+                  f'  db_{PASSWORD}=$(seed)\r\n'
+                  f'  db_{PASSWORD}=${{1}}\r\n'
+                  f'  db_{PASSWORD}="$VALUE"\r{REAL_VALUE}\r\n'
+                  f'  db_{PASSWORD}=${{PREFIX}}\r{REAL_VALUE}\r\n'
+                  f'  db_{PASSWORD}=$(seed)\r{REAL_VALUE}\r\n')
+        self.track('ci.yml', ('run: |\r\n' + script).encode())
+        self.track('start.sh', script.encode())
+        result = self.check()
+        self.assertEqual([line.split(': ', 1)[0] for line in result.stdout.splitlines()],
+                         ['ci.yml:6', 'ci.yml:7', 'ci.yml:8', 'start.sh:5', 'start.sh:6', 'start.sh:7'])
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_redirection_inside_a_quoted_shell_word_is_literal(self):
+        self.track('start.sh', f'export "DB_{PASSWORD.upper()}=${{PREFIX}}>{REAL_VALUE}"\n'
+                   f'export "db_{PASSWORD}=$(seed)<{REAL_VALUE}"\n'
+                   f"export 'db_{PASSWORD}=$(seed)>{REAL_VALUE}'\n"
+                   f'db_{PASSWORD}=${{PREFIX}}\\>{REAL_VALUE}\n'
+                   f'db_{PASSWORD}=${{PREFIX}}>(cat){REAL_VALUE}\n'
+                   f'db_{PASSWORD}=${{PREFIX}}>out&&db_{PASSWORD}={REAL_VALUE}\n'
+                   f'client "--{PASSWORD}=$VALUE >{REAL_VALUE}"\n'
+                   f'export "DB_{PASSWORD.upper()}=$VALUE"{REAL_VALUE}>out\n')
+        self.track('ci.yml', f'run: |\n  client "--{PASSWORD}=${{PREFIX}}>{REAL_VALUE}"\n'
+                   f'  client "--{PASSWORD}=$(seed)>{REAL_VALUE}"\n')
+        self.track('guide.md', f'export "DB_{PASSWORD.upper()}=$(seed)>{REAL_VALUE}"\n')
+        result = self.check()
+        self.assert_problem('guide.md:1', 'hard-coded', result)
+        for path, lines in (('start.sh', range(1, 9)), ('ci.yml', (2, 3))):
+            for line in lines:
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_yaml_environment_entries_do_not_get_shell_exemptions(self):
+        key = f'DB_{PASSWORD.upper()}'
+        self.track('ci.yaml', f'run: {key}=$(seed)>result.txt\nenvironment:\n'
+                   f'  - {key}=$(seed)>{REAL_VALUE}\n'
+                   f'  - {key}=${{PREFIX}}<{REAL_VALUE}\n'
+                   f'  - {key}=$(seed)\n'
+                   f'  - {key}="$(seed)"\n'
+                   f'  - {key}="$VALUE">{REAL_VALUE}\n'
+                   f'  - {key}=${{PREFIX}} >{REAL_VALUE}\n'
+                   f'  - {key}="$VALUE" <{REAL_VALUE}\n')
+        result = self.check()
+        self.assertNotIn('ci.yaml:1:', result.stdout)
+        for line in range(3, 10):
+            self.assert_problem(f'ci.yaml:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_config_shebang_does_not_hide_multiline_or_redirected_literals(self):
+        self.track('.env', f'#!/bin/sh\ndb_{PASSWORD}="\n{REAL_VALUE}"\n')
+        self.track('data.yml', f'#!/bin/sh\n- DB_{PASSWORD.upper()}=$(seed)>{REAL_VALUE}\n')
+        result = self.check()
+        self.assert_problem('.env:2', 'hard-coded', result)
+        self.assert_problem('data.yml:2', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
     def test_workflow_options_and_indented_scalars_cannot_hide_literals(self):
         for path, content, line in (

@@ -114,27 +114,36 @@ SHELL_WORD_END = " \t\n;|&()<>"
 # An unquoted value that can hold spaces. It must end there, or `<a>b` would pass
 # as `<a>`; the ordinary value pattern then reads the whole of it.
 _DELIMITED_VALUE = r"""(?:\$?\{\{[^\n]*?\}\}|\$\{[^{}\n]*\}|<[^<>\n]*>)(?=[\s"';#]|$)"""
-SHELL_ASSIGNMENT = re.compile(
-    r"(?<![\w-])[A-Z0-9_]*"
+_SHELL_KEY = (
+    r"[A-Z0-9_]*"
     r"(PASSWORD|PASSWD|PASSPHRASE|SECRET|API_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|PRIVATE_?KEY|NTFY_?TOPIC)"
     # Leading continuations belong to the separator, not an unquoted prefix
     # that can be matched by backtracking before a fully quoted value.
-    r"=(?:\\\r?\n)*(?!\\\r?\n)(" + _DELIMITED_VALUE + r"""|(?:\\\r?\n|[^\s"';])+)""",
-    re.M,
+    r"=(?:\\\r?\n)*(?!\\\r?\n)"
 )
-MIXED_SHELL_ASSIGNMENT = re.compile(SHELL_ASSIGNMENT.pattern, re.I | re.M)
+SHELL_ASSIGNMENT = re.compile(
+    r"(?<![\w-])" + _SHELL_KEY + rf"""({_DELIMITED_VALUE}|(?:\\\r?\n|[^\s"';])+)""", re.M,
+)
+# In scripts a redirect target may be followed immediately by another assignment
+# after && or |. Don't consume that assignment as part of the first value.
+MIXED_SHELL_ASSIGNMENT = re.compile(
+    r"(?<![\w-])(?:--)?" + _SHELL_KEY + rf"""({_DELIMITED_VALUE}|(?:\\\r?\n|[^\s"';|&])+)""", re.I | re.M,
+)
 EXPORTED_ASSIGNMENT = re.compile(r"\bexport[ \t]+" + SHELL_ASSIGNMENT.pattern, re.I | re.M)
 SHELL_SUFFIXES = {'.sh', '.bash', '.zsh', '.ksh'}
 POSITIONAL_PARAMETER = re.compile(r"\$\{[0-9]+\}")
 # Recognize adjacent simple expansions only. Quoting a literal, a default, or
 # a single-quoted variable must not exempt a partially computed shell word.
 _REFERENCE = r'\$(?:[A-Za-z_]+|\{(?:[A-Za-z_]+|[0-9]+)\})'
-REFERENCE_WORD = re.compile(rf'(?:{_REFERENCE}|"(?:{_REFERENCE})+")+(?=[{re.escape(SHELL_WORD_END)}]|$)')
+BARE_REFERENCES = re.compile(rf'(?:{_REFERENCE})+')
+REFERENCE_WORD = re.compile(rf'(?:{_REFERENCE}|"(?:{_REFERENCE})+")+')
 CONFIG_ASSIGNMENT = re.compile(
     rf"({_KEYWORD})[ \t]*([:=])[ \t]*(?:\\\r?\n[ \t]*)*("
     + _DELIMITED_VALUE + r"""|[^\s"'#]+)""",
     re.I | re.M,
 )
+# In a config scalar even a space before a redirect does not make it shell.
+CONFIG_REDIRECT = re.compile(r'[ \t]*[<>]')
 YAML_HEADER = re.compile(
     rf'''^(?P<indent> *(?:- +)?)["']?(?:[\w.-]*(?P<keyword>{_KEYWORD})|run)["']?:[ \t]*'''
     r'(?:(?P<block>[|>][-+0-9]*)?[ \t]*(?:#[^\n]*)?\r?\n|(?P<inline>(?=\S)))', re.I | re.M,
@@ -311,6 +320,18 @@ def find_android_imports(text, nested_comments):
         yield code.count("\n", 0, match.start()) + 1, re.sub(r"\s", "", match.group(1))
 
 
+def shell_word_ended(text, end, closing_quote=""):
+    if closing_quote:
+        if not text.startswith(closing_quote, end):
+            return False
+        end += 1
+    # Only CRLF is a line ending. Keep the original offsets for diagnostics.
+    if end == len(text) or text.startswith("\r\n", end):
+        return True
+    # Process substitution is part of the word, not a redirect.
+    return text[end] in SHELL_WORD_END and not text.startswith(("<(", ">("), end)
+
+
 def is_command_substitution(text, start, closing_quote=""):
     """Tells whether the shell value at `start` is one `$(...)` and nothing else.
 
@@ -319,19 +340,45 @@ def is_command_substitution(text, start, closing_quote=""):
     """
     if not text.startswith("$(", start):
         return False
-    end = text.find("\n", start)
-    end = len(text) if end < 0 else end
     depth = 0
-    for index in range(start + 1, end):
+    for index in range(start + 1, len(text)):
+        if text[index] == "\n":
+            break
         depth += (text[index] == "(") - (text[index] == ")")
         if depth == 0:
-            after = index + 1
-            if closing_quote:
-                if text[after:after + 1] != closing_quote:
-                    return False
-                after += 1
-            return after >= end or text[after] in SHELL_WORD_END
+            return shell_word_ended(text, index + 1, closing_quote)
     return False
+
+
+def is_runtime_word(text, start, outer_quote):
+    if outer_quote == "'":
+        return False
+    references = BARE_REFERENCES if outer_quote else REFERENCE_WORD
+    match = references.match(text, start)
+    if match:
+        return shell_word_ended(text, match.end(), outer_quote)
+    return is_command_substitution(text, start, outer_quote)
+
+
+def assignment_matches(pattern, text, track_quotes):
+    """Track quotes up to each key in one forward pass, including across lines."""
+    cursor = 0
+    quote = ""
+    for match in pattern.finditer(text):
+        while track_quotes and cursor < match.start():
+            char = text[cursor]
+            if char == "\\" and quote != "'":
+                cursor += 1
+            elif char == quote:
+                quote = ""
+            elif not quote and char in "\"'":
+                quote = char
+            elif not quote and char == "#" and (not cursor or text[cursor - 1] in SHELL_WORD_END):
+                # A comment's apostrophe must not change the next command's context.
+                newline = text.find("\n", cursor)
+                cursor = len(text) if newline < 0 else newline
+            cursor += 1
+        yield match, quote
 
 
 def is_config_file(path):
@@ -373,10 +420,6 @@ def plain_yaml_values(body):
         if len(item) >= 2 and item[0] in ('"', "'") and item[-1] == item[0]:
             item = item[1:-1]
         yield item
-
-
-def shell_word_ended(text, end):
-    return end == len(text) or text[end] in SHELL_WORD_END
 
 
 def has_key_body(window):
@@ -469,9 +512,14 @@ def find_heuristic_secrets(text, path):
 
 
 def find_assignments(text, path, workflow_run=False):
-    shell_script = workflow_run or Path(path).suffix in SHELL_SUFFIXES or re.match(r'#![^\n]*\b(?:ba|da|z|k)?sh\b', text)
-    quoted = SHELL_QUOTED_ASSIGNMENT if shell_script else QUOTED_ASSIGNMENT
-    for match in quoted.finditer(text):
+    config = is_config_file(path)
+    plain_config = config and not workflow_run
+    # A shebang warrants scanning multiline quotes even in a config file,
+    # but only a workflow run body gets the shell exemptions there.
+    script_syntax = workflow_run or Path(path).suffix in SHELL_SUFFIXES or re.match(r'#![^\n]*\b(?:ba|da|z|k)?sh\b', text)
+    shell_script = script_syntax and not plain_config
+    quoted = SHELL_QUOTED_ASSIGNMENT if script_syntax else QUOTED_ASSIGNMENT
+    for match, outer_quote in assignment_matches(quoted, text, shell_script):
         keyword = match.group(1)
         double_quoted = match.group(2) is not None
         value = match.group(2) if double_quoted else match.group(3)
@@ -491,14 +539,16 @@ def find_assignments(text, path, workflow_run=False):
         shell_equals = re.fullmatch(r'=(?:\\\r?\n)*', text[match.end(1):opening])
         if shell_script and shell_equals:
             # Shell punctuation such as '/' is part of the word, unlike prose.
-            word_ended = shell_word_ended(text, end)
-            if not word_ended and REFERENCE_WORD.match(text, opening):
+            word_ended = not outer_quote and shell_word_ended(text, end)
+            if not outer_quote and not word_ended and is_runtime_word(text, opening, outer_quote):
                 continue
         else:
             word_ended = QUOTED_WORD_END.match(text, end) is not None
+            if plain_config and CONFIG_REDIRECT.match(text, end):
+                word_ended = False
         computed = (
-            double_quoted
-            and may_hold_shell(path) and (shell_script or keyword.isupper())
+            double_quoted and not outer_quote
+            and (shell_script or (not config and keyword.isupper()))
             and shell_equals
             and (is_command_substitution(text, match.start(2), '"')
                  or (shell_script and POSITIONAL_PARAMETER.fullmatch(value) and shell_word_ended(text, end)))
@@ -506,31 +556,33 @@ def find_assignments(text, path, workflow_run=False):
         if not computed and not (word_ended and is_placeholder(value)):
             yield match.start(), assignment_message(keyword)
     # Lowercase keyword arguments in source code are often expressions, not shell values.
-    assignments = (MIXED_SHELL_ASSIGNMENT,) if shell_script else (SHELL_ASSIGNMENT, EXPORTED_ASSIGNMENT)
+    assignments = (MIXED_SHELL_ASSIGNMENT,) if script_syntax else (SHELL_ASSIGNMENT, EXPORTED_ASSIGNMENT)
     shell_values = set()
     for pattern in assignments:
-        for match in pattern.finditer(text):
+        for match, outer_quote in assignment_matches(pattern, text, not plain_config):
             shell_values.add(match.start(2))
-            computed = is_command_substitution(text, match.start(2))
-            value = re.sub(r'\\\r?\n', '', match.group(2))
-            complete = not shell_script or shell_word_ended(text, match.end())
-            if not complete and REFERENCE_WORD.match(text, match.start(2)):
+            if shell_script and is_runtime_word(text, match.start(2), outer_quote):
                 continue
+            if not config and not shell_script and not outer_quote and is_command_substitution(text, match.start(2)):
+                continue
+            value = re.sub(r'\\\r?\n', '', match.group(2))
+            # An embedded script (sh -c '...') may put a placeholder on its
+            # own line. Punctuation inside the outer quotes never ends it.
+            complete = (not shell_script or text.startswith(('\n', '\r\n'), match.end())
+                        or (not outer_quote and shell_word_ended(text, match.end())))
             if shell_script and complete and POSITIONAL_PARAMETER.fullmatch(value):
                 continue
-            if not computed and not (complete and is_placeholder(value)):
+            if not (complete and is_placeholder(value)):
                 yield match.start(), assignment_message(match.group(1))
-    if is_config_file(path):
-        for match in CONFIG_ASSIGNMENT.finditer(text):
+    if config:
+        for match, outer_quote in assignment_matches(CONFIG_ASSIGNMENT, text, workflow_run):
             keyword, _separator, value = match.groups()
             # A shell statement in a config file, such as a workflow's `run:` line.
             if workflow_run and match.start(3) in shell_values:
                 continue  # already scanned as a shell assignment
-            shell = may_hold_shell(path) and text[match.start(3) - 1] == "=" and (workflow_run or keyword.isupper())
-            if shell and (is_command_substitution(text, match.start(3))
-                          or (workflow_run and REFERENCE_WORD.match(text, match.start(3)))):
+            if workflow_run and text[match.start(3) - 1] == "=" and is_runtime_word(text, match.start(3), outer_quote):
                 continue
-            if not is_placeholder(value):
+            if not is_placeholder(value) or (plain_config and CONFIG_REDIRECT.match(text, match.end())):
                 yield match.start(), assignment_message(keyword)
 
 
