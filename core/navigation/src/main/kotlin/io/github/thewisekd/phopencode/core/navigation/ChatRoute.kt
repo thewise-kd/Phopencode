@@ -7,8 +7,9 @@ import kotlinx.serialization.Serializable
  * cards and sheets inside [Chat], so they have no route.
  */
 sealed interface ChatRoute : Route {
+    /** A new session can start with [skillId] attached to its first prompt. */
     @Serializable
-    data class Chat(val sessionId: String) : ChatRoute
+    data class Chat(val sessionId: String, val skillId: String? = null) : ChatRoute
 
     /** The subagents of a session. */
     @Serializable

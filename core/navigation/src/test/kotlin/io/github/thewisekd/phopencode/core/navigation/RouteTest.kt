@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
@@ -178,5 +179,16 @@ class RouteTest {
 
         assertEquals(0, serializerOf(route.javaClass).descriptor.elementsCount)
         assertRoundTrip(route)
+    }
+
+    @Test
+    fun `a chat route carries an optional skillId that defaults to null`() {
+        val plain = ChatRoute.Chat(sessionId = "ses_1")
+        val withSkill = ChatRoute.Chat(sessionId = "ses_1", skillId = "review")
+
+        assertNull(plain.skillId)
+        assertEquals("review", withSkill.skillId)
+        assertRoundTrip(plain)
+        assertRoundTrip(withSkill)
     }
 }

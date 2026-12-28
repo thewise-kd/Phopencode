@@ -928,4 +928,53 @@ class ChatGraphTest {
 
         assertEquals(listOf(page), opened.toList())
     }
+
+    @Test
+    fun `a chat opened with a skill passes the skill route to every presenter`() {
+        setNavHost()
+        val chat = ChatRoute.Chat(SESSION, skillId = "review")
+
+        open(chat)
+
+        compose.onNodeWithTag("placeholder:$chat").assertIsDisplayed()
+        assertEquals(listOf(chat as ChatRoute), sessions.map { it.first })
+        assertTrue(built.any { it.type == "composer" && it.route == chat })
+        assertTrue(built.all { it.route == chat })
+    }
+
+    @Test
+    fun `returning to a parent chat opened with a skill goes back to it`() {
+        setNavHost()
+        val chat = ChatRoute.Chat(SESSION, skillId = "review")
+        open(chat)
+        open(ChatRoute.Subagents(SESSION))
+        val child = ChatRoute.ChildSession("ses_2")
+        open(child)
+
+        send(SubagentEvent.OpenParent(SessionId(SESSION), root = true), from = child)
+
+        assertEquals(listOf(ConnectRoute.ServerList, chat), backStack())
+    }
+
+    @Test
+    fun `a form's web step refuses hostless and whitespace-padded urls`() {
+        setNavHost()
+        val chat = ChatRoute.Chat(SESSION)
+        open(chat)
+
+        listOf(
+            "https:///no-host",
+            "https://",
+            "http:no-host",
+            "http://:8080/sign-in",
+            "https://bad_host.example/sign-in",
+            " https://example.com/sign-in",
+            "https://example.com/sign-in ",
+        ).forEach { url ->
+            forms.getValue(chat).eventChannel.trySend(FormEvent.OpenUrl(url))
+        }
+        compose.waitForIdle()
+
+        assertEquals(emptyList(), opened.toList())
+    }
 }

@@ -23,6 +23,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
+import io.github.thewisekd.phopencode.feature.chat.logic.form.webUrlHost
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.FieldAnswer
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.FieldProblem
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.FormAction
@@ -248,6 +249,61 @@ class FormBehaviorTest {
 
         part(FormTags.open("login")).assertIsEnabled()
         compose.onNodeWithText("intranet.local", substring = true).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `an external step with leading or trailing whitespace cannot be opened`() {
+        val harness = compose.setForm(form(external(url = " https://auth.example.com/login")))
+
+        absent(FormTags.open("login"))
+        compose.onNodeWithText("This link cannot be opened: only web addresses are allowed.")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        harness.state.value = form(external(url = "https://auth.example.com/login "))
+        compose.waitForIdle()
+        absent(FormTags.open("login"))
+        compose.onNodeWithText("This link cannot be opened: only web addresses are allowed.")
+            .performScrollTo()
+            .assertIsDisplayed()
+        assertTrue(harness.intents.isEmpty())
+    }
+
+    @Test
+    fun `an external step without a valid host cannot be opened`() {
+        val harness = compose.setForm(form(external(url = "http:no-host")))
+
+        for (url in listOf("http:no-host", "https:///path", "https://", "http://:8080/login", "https://bad_host.example/login")) {
+            harness.state.value = form(external(url = url))
+            compose.waitForIdle()
+            absent(FormTags.open("login"))
+            compose.onNodeWithText("This link cannot be opened: only web addresses are allowed.")
+                .performScrollTo()
+                .assertIsDisplayed()
+        }
+        assertTrue(harness.intents.isEmpty())
+    }
+
+    @Test
+    fun `webPage agrees with webUrlHost on valid and invalid external urls`() {
+        val cases = listOf(
+            EXTERNAL_URL,
+            "http://intranet.local/sso",
+            "HTTPS://AUTH.EXAMPLE.COM:8443/path",
+            " https://auth.example.com/login",
+            "https://auth.example.com/login ",
+            "http:no-host",
+            "https:///path",
+            "https://",
+            "http://:8080/login",
+            "https://bad_host.example/login",
+            "javascript:alert(1)",
+            "file:///etc/hosts",
+            "",
+        )
+        cases.forEach { url ->
+            assertEquals(webUrlHost(url), webPage(url)?.host, url)
+        }
     }
 
     // Unknown fields

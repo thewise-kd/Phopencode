@@ -15,6 +15,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.navigation.CatalogRoute
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
@@ -25,6 +26,10 @@ import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.core.navigation.Route
 import io.github.thewisekd.phopencode.core.navigation.SessionsRoute
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
+import io.github.thewisekd.phopencode.feature.sessions.logic.contract.SessionCreateEvent
+import io.github.thewisekd.phopencode.feature.sessions.logic.contract.SessionCreateIntent
+import io.github.thewisekd.phopencode.feature.sessions.logic.contract.SessionCreatePresenter
+import io.github.thewisekd.phopencode.feature.sessions.logic.contract.SessionCreateState
 import io.github.thewisekd.phopencode.feature.sessions.logic.contract.SessionListEvent
 import io.github.thewisekd.phopencode.feature.sessions.logic.contract.SessionListIntent
 import io.github.thewisekd.phopencode.feature.sessions.logic.contract.SessionListPresenter
@@ -71,12 +76,19 @@ class SessionsGraphTest {
 
     private val manageEvents = Channel<SessionManageEvent>(Channel.BUFFERED)
     private val listEvents = Channel<SessionListEvent>(Channel.BUFFERED)
+    private val createEvents = Channel<SessionCreateEvent>(Channel.BUFFERED)
     private lateinit var navController: NavHostController
 
     private val listPresenter = object : SessionListPresenter {
         override val state: StateFlow<SessionListState> = MutableStateFlow(SessionListState())
         override val events: Flow<SessionListEvent> = listEvents.receiveAsFlow()
         override fun onIntent(intent: SessionListIntent) = Unit
+    }
+
+    private val createPresenter = object : SessionCreatePresenter {
+        override val state: StateFlow<SessionCreateState> = MutableStateFlow(SessionCreateState())
+        override val events: Flow<SessionCreateEvent> = createEvents.receiveAsFlow()
+        override fun onIntent(intent: SessionCreateIntent) = Unit
     }
 
     private val managePresenter = object : SessionManagePresenter {
@@ -91,6 +103,7 @@ class SessionsGraphTest {
             modules(
                 module {
                     factory<SessionListPresenter> { listPresenter }
+                    factory<SessionCreatePresenter> { createPresenter }
                     factory<SessionManagePresenter> { managePresenter }
                 },
             )
@@ -394,5 +407,47 @@ class SessionsGraphTest {
             listOf(ConnectRoute.ServerList, ChatRoute.Chat(OTHER), SessionsRoute.SessionList(directory = FOLDER)),
             backStack(),
         )
+    }
+
+    @Test
+    fun `creating a session with a skill replaces the creation screen with the chat carrying that skill`() {
+        setNavHost()
+        open(SessionsRoute.Create(directory = FOLDER, skillId = "review"))
+
+        createEvents.trySend(SessionCreateEvent.OpenChat(SessionId(OTHER), skillId = "review"))
+        compose.waitForIdle()
+
+        assertEquals(
+            listOf(ConnectRoute.ServerList, ChatRoute.Chat(OTHER, skillId = "review")),
+            backStack(),
+        )
+    }
+
+    @Test
+    fun `creating a session without a skill replaces the creation screen with a plain chat`() {
+        setNavHost()
+        open(SessionsRoute.Create(directory = FOLDER))
+
+        createEvents.trySend(SessionCreateEvent.OpenChat(SessionId(OTHER)))
+        compose.waitForIdle()
+
+        assertEquals(
+            listOf(ConnectRoute.ServerList, ChatRoute.Chat(OTHER)),
+            backStack(),
+        )
+    }
+
+    @Test
+    fun `deleting a session opened with a skill leaves its chat behind`() {
+        setNavHost()
+        open(
+            SessionsRoute.SessionList(directory = FOLDER),
+            ChatRoute.Chat(DELETED, skillId = "review"),
+            SessionsRoute.Manage(DELETED),
+        )
+
+        delete(FOLDER)
+
+        assertEquals(listOf(ConnectRoute.ServerList, SessionsRoute.SessionList(directory = FOLDER)), backStack())
     }
 }

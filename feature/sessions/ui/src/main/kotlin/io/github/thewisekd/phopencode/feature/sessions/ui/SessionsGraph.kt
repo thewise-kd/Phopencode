@@ -85,7 +85,7 @@ fun NavGraphBuilder.sessionsGraph(navController: NavController) {
         CollectEvents(presenter) { event ->
             when (event) {
                 // Back from the chat goes to where creation started, not to the filled-in form.
-                is SessionCreateEvent.OpenChat -> navController.navigate(ChatRoute.Chat(event.id.value)) {
+                is SessionCreateEvent.OpenChat -> navController.navigate(ChatRoute.Chat(event.id.value, skillId = event.skillId)) {
                     popUpTo<SessionsRoute.Create> { inclusive = true }
                 }
                 SessionCreateEvent.Close -> navController.popBackStack()

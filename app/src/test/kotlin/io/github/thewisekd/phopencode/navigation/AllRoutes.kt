@@ -35,6 +35,7 @@ val allRoutes: List<Route> = listOf(
     SessionsRoute.Create(directory = "/srv/app", skillId = "skill-1"),
     SessionsRoute.Manage(sessionId = "ses_1"),
     ChatRoute.Chat(sessionId = "ses_1"),
+    ChatRoute.Chat(sessionId = "ses_1", skillId = "skill-1"),
     ChatRoute.Subagents(sessionId = "ses_1"),
     ChatRoute.ChildSession(sessionId = "ses_2"),
     ChatRoute.TurnDiff(sessionId = "ses_1", messageId = "msg_1"),

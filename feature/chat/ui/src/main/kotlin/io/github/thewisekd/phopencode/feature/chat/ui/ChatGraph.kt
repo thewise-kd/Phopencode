@@ -15,7 +15,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
+import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraphBuilder
+import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
@@ -36,6 +38,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.TimelinePresen
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ToolPresenter
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.UsageEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.UsagePresenter
+import io.github.thewisekd.phopencode.feature.chat.logic.form.webUrlHost
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.ActionsEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.ActionsPresenter
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.BuiltInRun
@@ -282,7 +285,7 @@ private fun NavController.onSubagentEvent(event: SubagentEvent, current: ChatRou
         is SubagentEvent.OpenChild -> navigate(ChatRoute.ChildSession(event.sessionId.value))
         is SubagentEvent.OpenParent -> {
             val id = event.sessionId.value
-            val parent: ChatRoute = if (event.root) ChatRoute.Chat(id) else ChatRoute.ChildSession(id)
+            val parent: ChatRoute = if (event.root) existingChat(id) ?: ChatRoute.Chat(id) else ChatRoute.ChildSession(id)
             if (!popBackStack(parent, inclusive = false)) {
                 navigate(parent) { popUpTo(current) { inclusive = true } }
             }
@@ -290,6 +293,14 @@ private fun NavController.onSubagentEvent(event: SubagentEvent, current: ChatRou
         SubagentEvent.Close -> if (current is ChatRoute.Subagents) popBackStack()
     }
 }
+
+/** A chat's identity is its session, even when its route also carries a first-prompt skill. */
+private fun NavController.existingChat(id: String): ChatRoute.Chat? =
+    navigatorProvider.getNavigator(ComposeNavigator::class.java).backStack.value
+        .asReversed().asSequence()
+        .filter { it.destination.hasRoute<ChatRoute.Chat>() }
+        .map { it.toRoute<ChatRoute.Chat>() }
+        .firstOrNull { it.sessionId == id }
 
 /**
  * Opens a form's web step outside the app. Only `http` and `https` are opened, whatever the
@@ -300,7 +311,7 @@ private fun CollectFormEvents(forms: FormPresenter) {
     val uriHandler = LocalUriHandler.current
     CollectEvents(forms) { event ->
         when (event) {
-            is FormEvent.OpenUrl -> if (event.url.isWebUrl()) {
+            is FormEvent.OpenUrl -> if (webUrlHost(event.url) != null) {
                 try {
                     uriHandler.openUri(event.url)
                 } catch (_: ActivityNotFoundException) {
@@ -311,11 +322,6 @@ private fun CollectFormEvents(forms: FormPresenter) {
             }
         }
     }
-}
-
-private fun String.isWebUrl(): Boolean {
-    val scheme = substringBefore(':', missingDelimiterValue = "").lowercase()
-    return (scheme == "https" || scheme == "http") && startsWith("$scheme://", ignoreCase = true)
 }
 
 /**

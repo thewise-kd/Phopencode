@@ -100,7 +100,7 @@ sealed interface SessionCreateIntent {
 
 sealed interface SessionCreateEvent {
     /** The session was created; the chat replaces the creation screen. */
-    data class OpenChat(val id: SessionId) : SessionCreateEvent
+    data class OpenChat(val id: SessionId, val skillId: String? = null) : SessionCreateEvent
 
     data object Close : SessionCreateEvent
 }

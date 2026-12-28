@@ -73,8 +73,8 @@ val chatModule: Module = module {
     factory<ToolPresenter> { (_: ChatRoute, scope: CoroutineScope, session: ChatSession) ->
         DefaultToolPresenter(session = session, scope = scope)
     }
-    factory<ComposerPresenter> { (_: ChatRoute, scope: CoroutineScope, session: ChatSession) ->
-        DefaultComposerPresenter(session = session, scope = scope)
+    factory<ComposerPresenter> { (route: ChatRoute, scope: CoroutineScope, session: ChatSession) ->
+        DefaultComposerPresenter(session = session, scope = scope, initialSkillId = (route as? ChatRoute.Chat)?.skillId)
     }
     factory<FormPresenter> { (route: ChatRoute, scope: CoroutineScope, session: ChatSession) ->
         DefaultFormPresenter(route = route, scope = scope, session = session)
