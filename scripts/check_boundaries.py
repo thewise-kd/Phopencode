@@ -110,7 +110,7 @@ SHELL_QUOTED_ASSIGNMENT = re.compile(_ASSIGNMENT + r"""(?:"([^"]*)"|'([^']*)')""
 QUOTED_WORD_END = re.compile(
     r"""[\s;|&),\]}>/`]|(?:\\[nrt])?["'](?:[\s,)\]}]|$)|\.(?:\s|$)|\.\w+\(|$""", re.M
 )
-SHELL_WORD_END = " \t\r;|&)"
+SHELL_WORD_END = " \t\n;|&()<>"
 # An unquoted value that can hold spaces. It must end there, or `<a>b` would pass
 # as `<a>`; the ordinary value pattern then reads the whole of it.
 _DELIMITED_VALUE = r"""(?:\$?\{\{[^\n]*?\}\}|\$\{[^{}\n]*\}|<[^<>\n]*>)(?=[\s"';#]|$)"""
@@ -129,7 +129,7 @@ POSITIONAL_PARAMETER = re.compile(r"\$\{[0-9]+\}")
 # Recognize adjacent simple expansions only. Quoting a literal, a default, or
 # a single-quoted variable must not exempt a partially computed shell word.
 _REFERENCE = r'\$(?:[A-Za-z_]+|\{(?:[A-Za-z_]+|[0-9]+)\})'
-REFERENCE_WORD = re.compile(rf'(?:{_REFERENCE}|"(?:{_REFERENCE})+")+(?=[\s;|&)]|$)')
+REFERENCE_WORD = re.compile(rf'(?:{_REFERENCE}|"(?:{_REFERENCE})+")+(?=[{re.escape(SHELL_WORD_END)}]|$)')
 CONFIG_ASSIGNMENT = re.compile(
     rf"({_KEYWORD})[ \t]*([:=])[ \t]*(?:\\\r?\n[ \t]*)*("
     + _DELIMITED_VALUE + r"""|[^\s"'#]+)""",
@@ -376,7 +376,7 @@ def plain_yaml_values(body):
 
 
 def shell_word_ended(text, end):
-    return end == len(text) or text[end] in SHELL_WORD_END + '\n'
+    return end == len(text) or text[end] in SHELL_WORD_END
 
 
 def has_key_body(window):

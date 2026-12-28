@@ -481,8 +481,15 @@ class PasswordAssignments(GitRepoCase):
                    f'- run: "db_{PASSWORD}=\\"${{PREFIX}}\\"${{OTP}} deploy"\n')
         self.assert_clean()
 
+    def test_redirection_ends_a_shell_reference_word(self):
+        self.track('start.sh', f'client --{PASSWORD}="${{DB_PASSWORD}}">result.txt\n'
+                   f'db_{PASSWORD}="${{PREFIX}}"${{OTP}}<input.txt\n')
+        self.assert_clean()
+
     def test_workflow_options_and_indented_scalars_cannot_hide_literals(self):
         for path, content, line in (
+            ('start.sh', f'db_{PASSWORD}="${{PREFIX}}"${{OTP}}\u00a0{REAL_VALUE}', 1),
+            ('ci.yml', f'run: "db_{PASSWORD}=\\"${{PREFIX}}\\"${{OTP}}{REAL_VALUE} deploy"', 1),
             ('ci.yml', f'''run: 'echo '' # heading''; db_{PASSWORD}=${{PREFIX}}"{REAL_VALUE}" deploy' ''', 1),
             ('ci.yml', f'''run: "echo \\" # heading\\"; db_{PASSWORD}=${{PREFIX}}'{REAL_VALUE}' deploy"''', 1),
             ('ci.yml', f'run: "db_{PASSWORD}=\\"${{PREFIX}}\\"/{REAL_VALUE} deploy"', 1),

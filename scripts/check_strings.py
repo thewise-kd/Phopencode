@@ -147,10 +147,15 @@ def format_arguments(text):
     implicit, previous = 0, '0'
     for match in FORMAT_SPECIFIER.finditer(text):
         explicit, flags, conversion = match.groups()
-        # Only a percentage attached to a number suggests prose, including
-        # a parenthesized status. A space flag can precede a unit, as in % dms.
-        if (not explicit and flags in (' ', ' (') and match.start() and text[match.start() - 1].isdigit()
-                and text[match.end():match.end() + 1].isalpha()):
+        # The space sign flag requires a signed numeric conversion. Otherwise
+        # "% of total" is prose unless the string establishes a format contract.
+        if ' ' in flags and conversion not in ('d', 'e', 'E', 'f', 'g', 'G', 'a', 'A'):
+            if explicit:
+                return None
+            invalid_escape = True
+            continue
+        if (not explicit and flags == ' (' and match.start() and text[match.start() - 1].isdigit()
+                and re.match(r'\w+\)', text[match.end():])):
             invalid_escape = True
             continue
         if conversion in ('%', 'n'):

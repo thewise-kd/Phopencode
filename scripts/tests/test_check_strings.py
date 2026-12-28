@@ -78,8 +78,14 @@ class KeyParity(TempRepoCase):
             ('Count: %d', 'Sayı: %d', True),
             ('Count: %d', 'Sayı', False),
             ('100% (complete)', '%100 (tamamlandı)', True),
+            ('100 % complete', '%100 tamamlandı', True),
+            ('% of total', 'Toplam yüzdesi', True),
+            ('% saved', 'Tasarruf', True),
+            ('2025% (dUSD', '2025', False),
+            ('2025% (dUSD', '2025% (d USD', True),
             ('Latency: % dms', 'Gecikme: % d ms', True),
             ('Latency: % dms', 'Gecikme', False),
+            ('Latency', 'Gecikme: % dms', False),
             ('%-3%%1$d', 'Hazır', False),
             ('%-3%%1$d', '%1$d', True),
             ('%%1$d', 'Hazır', True),
@@ -118,6 +124,8 @@ class KeyParity(TempRepoCase):
         self.write_pair(unchecked('Ready'), unchecked('%-3%%1$d'))
         self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
         self.write_pair(unchecked('Count: %1$d'), unchecked('Sayı'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(unchecked('Count: %1$d'), unchecked('Sayı: %2$d'))
         self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
 
     def test_format_parity_checks_index_conversion_and_count(self):
