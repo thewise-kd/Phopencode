@@ -41,6 +41,7 @@ import io.github.thewisekd.phopencode.navigation.GuideReset
 import io.github.thewisekd.phopencode.navigation.OpenGuideOnFirstLaunch
 import io.github.thewisekd.phopencode.navigation.matchingDeepLink
 import io.github.thewisekd.phopencode.navigation.openDeepLink
+import io.github.thewisekd.phopencode.navigation.showsRecoveryGuide
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
@@ -139,8 +140,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val nav = navController
-        // Coalesce repeat taps until the existing notification is delivered after recovery.
-        if (intent.data != null && (notification.uri != null || guideReset.pending.value || nav?.deletingAppData() == true)) {
+        // The host that took the recovery guide may not have received a tap yet.
+        val recovering = guideReset.pending.value || nav?.deletingAppData() == true || nav?.showsRecoveryGuide() == true
+        if (intent.data != null && (notification.uri != null || recovering)) {
             // Before the recreated host mounts, only accept the known notification URI.
             val matches = if (nav == null) intent.dataString == DeepLinks.PENDING else nav.matchingDeepLink(intent) != null
             if (matches) notification.uri = intent.data

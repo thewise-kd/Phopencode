@@ -34,6 +34,7 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 
 /**
@@ -88,6 +89,12 @@ class GuideReset {
     internal val pending = MutableStateFlow(false)
 }
 
+private const val RECOVERY_GUIDE = "postWipeGuide"
+
+/** The marker survives recreation and leaves with this guide entry, unlike the global reset request. */
+internal fun NavController.showsRecoveryGuide(): Boolean =
+    currentBackStackEntry?.savedStateHandle?.get<Boolean>(RECOVERY_GUIDE) == true
+
 /** Keeps the latest tap through recreation, only for the activity that received it. */
 internal class DeferredNotification : ViewModel() {
     var uri: Uri? = null
@@ -101,7 +108,9 @@ internal fun DeliverDeferredNotification(
     notification: DeferredNotification,
 ) {
     LaunchedEffect(navController, reset, notification) {
-        navController.currentBackStackEntryFlow.collect {
+        // A different host can take the reset while this one is already on Servers. Either event
+        // wakes delivery; check the live stack because the winner may just have installed its guide.
+        combine(navController.currentBackStackEntryFlow, reset.pending) { _, _ -> Unit }.collect {
             val uri = notification.uri ?: return@collect
             if (reset.pending.value || !navController.showsServerListAlone()) return@collect
             notification.uri = null
@@ -146,9 +155,14 @@ fun OpenGuideOnFirstLaunch(navController: NavHostController, settings: SettingsR
             // DataDeleted takes Preferences off the stack. Opening earlier would lose the guide
             // in the same pop, or cover the error screen on an incomplete deletion.
             navController.currentBackStackEntryFlow.first { navController.showsServerListAlone() }
-            if (requests.compareAndSet(true, false)) {
-                navController.navigate(SettingsRoute.Guide) { launchSingleTop = true }
-            }
+            // All hosts claim on Main without suspending between the live check and release.
+            // Wake waiting deliveries only once the winning host has its recovery guide in place.
+            if (!requests.value) return@collect
+            navController.navigate(SettingsRoute.Guide) { launchSingleTop = true }
+            val guide = navController.currentBackStackEntry ?: return@collect
+            if (!guide.destination.hasRoute<SettingsRoute.Guide>()) return@collect
+            guide.savedStateHandle[RECOVERY_GUIDE] = true
+            requests.value = false
         }
     }
 }

@@ -1,6 +1,8 @@
 package io.github.thewisekd.phopencode.navigation
 
+import android.net.Uri
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -11,6 +13,7 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import io.github.thewisekd.phopencode.StopKoinRule
 import io.github.thewisekd.phopencode.ThemeSettingsFake
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
+import io.github.thewisekd.phopencode.core.navigation.DeepLinks
 import io.github.thewisekd.phopencode.core.navigation.NotifyRoute
 import io.github.thewisekd.phopencode.core.navigation.Route
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
@@ -88,6 +91,32 @@ class AppNavHostTest {
         }
         if (restoration != null) restoration.setContent(content) else compose.setContent(content)
         compose.waitForIdle()
+    }
+
+    @Test
+    fun `a waiting server list delivers its tap when another host takes the guide`() {
+        val reset = GuideReset().apply { pending.value = true }
+        val notification = DeferredNotification().apply { uri = Uri.parse(DeepLinks.PENDING) }
+        val settings = ThemeSettingsFake(AppSettings(guideSeen = true))
+        val startOther = mutableStateOf(false)
+        lateinit var other: NavHostController
+        compose.setContent {
+            PhopencodeTheme {
+                navController = rememberNavController()
+                AppNavHost(navController = navController)
+                // Let the other host claim recovery after this one's delivery check, before its guide check.
+                DeliverDeferredNotification(navController, reset, notification)
+                if (startOther.value) {
+                    other = rememberNavController()
+                    AppNavHost(navController = other)
+                    OpenGuideOnFirstLaunch(other, settings, reset)
+                }
+            }
+        }
+        assertEquals(listOf("ServerList"), stack())
+        compose.runOnIdle { startOther.value = true }
+        compose.runOnIdle { assertTrue(assertNotNull(other.currentDestination).hasRoute<SettingsRoute.Guide>()) }
+        assertEquals(listOf("ServerList", "Pending"), stack())
     }
 
     @Test

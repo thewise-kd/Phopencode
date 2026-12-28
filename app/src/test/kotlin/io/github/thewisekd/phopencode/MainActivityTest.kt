@@ -333,7 +333,27 @@ class MainActivityTest {
     }
 
     @Test
-    fun `a fresh launcher can handle the pending guide but not another activity's queued tap`() {
+    fun `a tap opens immediately over the ordinary first launch guide`() {
+        storeGuide(seen = false)
+        launch { scenario ->
+            deliver(scenario, DeepLinks.PENDING)
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<SettingsRoute.Guide>())
+            }
+        }
+    }
+
+    @Test
+    fun `a fresh launcher can handle the pending guide but not another activity's queued tap`() =
+        checkGuideHandoff(tapOnGuide = false)
+
+    @Test
+    fun `the launcher taking the recovery guide defers its own first tap until dismissal`() =
+        checkGuideHandoff(tapOnGuide = true)
+
+    private fun checkGuideHandoff(tapOnGuide: Boolean) {
         storeGuide(seen = true)
         val reset = GlobalContext.get().get<GuideReset>()
         val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -345,8 +365,9 @@ class MainActivityTest {
             deliver(owner, DeepLinks.PENDING)
             assertTrue(reset.pending.value)
             launch { other ->
+                if (tapOnGuide) deliver(other, DeepLinks.PENDING)
                 dismissGuide(other)
-                assertServersAlone(other)
+                if (tapOnGuide) popPendingToServers(other) else assertServersAlone(other)
             }
             owner.onActivity { assertNotNull(it.navController).popBackStack() }
             compose.waitForIdle()
