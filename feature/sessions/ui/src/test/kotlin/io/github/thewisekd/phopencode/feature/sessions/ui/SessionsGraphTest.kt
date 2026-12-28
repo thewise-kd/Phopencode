@@ -77,6 +77,7 @@ class SessionsGraphTest {
     private val manageEvents = Channel<SessionManageEvent>(Channel.BUFFERED)
     private val listEvents = Channel<SessionListEvent>(Channel.BUFFERED)
     private val createEvents = Channel<SessionCreateEvent>(Channel.BUFFERED)
+    private lateinit var createRoute: SessionsRoute.Create
     private lateinit var navController: NavHostController
 
     private val listPresenter = object : SessionListPresenter {
@@ -103,7 +104,10 @@ class SessionsGraphTest {
             modules(
                 module {
                     factory<SessionListPresenter> { listPresenter }
-                    factory<SessionCreatePresenter> { createPresenter }
+                    factory<SessionCreatePresenter> { (route: SessionsRoute.Create) ->
+                        createRoute = route
+                        createPresenter
+                    }
                     factory<SessionManagePresenter> { managePresenter }
                 },
             )
@@ -414,7 +418,8 @@ class SessionsGraphTest {
         setNavHost()
         open(SessionsRoute.Create(directory = FOLDER, skillId = "review"))
 
-        createEvents.trySend(SessionCreateEvent.OpenChat(SessionId(OTHER), skillId = "review"))
+        assertEquals(SessionsRoute.Create(directory = FOLDER, skillId = "review"), createRoute)
+        createEvents.trySend(SessionCreateEvent.OpenChat(SessionId(OTHER), skillId = createRoute.skillId))
         compose.waitForIdle()
 
         assertEquals(
@@ -428,7 +433,7 @@ class SessionsGraphTest {
         setNavHost()
         open(SessionsRoute.Create(directory = FOLDER))
 
-        createEvents.trySend(SessionCreateEvent.OpenChat(SessionId(OTHER)))
+        createEvents.trySend(SessionCreateEvent.OpenChat(SessionId(OTHER), skillId = createRoute.skillId))
         compose.waitForIdle()
 
         assertEquals(
@@ -441,7 +446,6 @@ class SessionsGraphTest {
     fun `deleting a session opened with a skill leaves its chat behind`() {
         setNavHost()
         open(
-            SessionsRoute.SessionList(directory = FOLDER),
             ChatRoute.Chat(DELETED, skillId = "review"),
             SessionsRoute.Manage(DELETED),
         )

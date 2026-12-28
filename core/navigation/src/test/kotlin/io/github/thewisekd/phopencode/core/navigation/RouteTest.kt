@@ -182,6 +182,14 @@ class RouteTest {
     }
 
     @Test
+    fun `the restore-only chat preserves the pre-skill destination name and argument list`() {
+        val old = LegacyChat.serializer().descriptor
+        assertEquals("io.github.thewisekd.phopencode.core.navigation.ChatRoute.Chat", old.serialName)
+        assertEquals(listOf("sessionId"), (0 until old.elementsCount).map(old::getElementName))
+        assertEquals(LegacyChat("ses_1"), Json.decodeFromString(LegacyChat.serializer(), """{"sessionId":"ses_1"}"""))
+    }
+
+    @Test
     fun `a chat route carries an optional skillId that defaults to null`() {
         val plain = ChatRoute.Chat(sessionId = "ses_1")
         val withSkill = ChatRoute.Chat(sessionId = "ses_1", skillId = "review")

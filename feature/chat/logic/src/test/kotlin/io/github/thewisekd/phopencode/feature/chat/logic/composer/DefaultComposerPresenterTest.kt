@@ -100,11 +100,12 @@ class DefaultComposerPresenterTest {
     private fun TestScope.setup(
         status: SessionStatus = SessionStatus.Idle,
         initialSkillId: String? = null,
+        onInitialSkillConsumed: () -> Unit = {},
     ): Pair<FakeChatSession, DefaultComposerPresenter> {
         val chat = FakeChatSession(sessionId)
         chat.client.sessions.seed(Session(id = sessionId, title = "Chat"))
         chat.live(status)
-        val presenter = DefaultComposerPresenter(session = chat, scope = backgroundScope, initialSkillId = initialSkillId)
+        val presenter = DefaultComposerPresenter(chat, backgroundScope, initialSkillId, onInitialSkillConsumed)
         runCurrent()
         return chat to presenter
     }
@@ -741,7 +742,8 @@ class DefaultComposerPresenterTest {
 
     @Test
     fun `a failed first send keeps the initial skill for retry`() = runTest {
-        val (chat, presenter) = setup(initialSkillId = "review")
+        var consumed = 0
+        val (chat, presenter) = setup(initialSkillId = "review") { consumed++ }
         presenter.onIntent(ComposerIntent.DraftChanged(text))
         chat.client.control.failNext(ApiError.Network)
 
@@ -750,12 +752,61 @@ class DefaultComposerPresenterTest {
 
         assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
         assertEquals(ComposerError(ComposerAction.Send, ChatFailure.Unreachable), presenter.state.value.error)
+        assertEquals(0, consumed)
+        assertTrue(chat.prompts().isEmpty())
 
         presenter.onIntent(ComposerIntent.Send)
         runCurrent()
 
-        assertEquals(listOf("review"), chat.sent.last().skills)
+        assertEquals(List(2) { Prompt(text, skills = listOf("review")) }, chat.sent)
+        assertEquals(InboxContent.User(text, skills = listOf("review")), chat.prompts().single().content)
+        assertEquals(1, consumed)
         assertEquals(emptyList(), presenter.state.value.attachments)
+    }
+
+    @Test
+    fun `history arriving after an empty snapshot supersedes only the automatic skill`() = runTest {
+        var consumed = 0
+        val (chat, presenter) = setup(initialSkillId = "review") { consumed++ }
+        val other = PromptAttachment.Skill("explain")
+        presenter.onIntent(ComposerIntent.Attach(other))
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        chat.live(status = SessionStatus.Running)
+        runCurrent()
+        assertEquals(0, consumed)
+        assertEquals(listOf<PromptAttachment>(skill, other), presenter.state.value.attachments)
+
+        chat.live(messages = listOf(Message.User(id = MessageId("m1"), sessionId = sessionId, text = "remote")))
+        runCurrent()
+        assertEquals(1, consumed)
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        assertEquals(listOf(Prompt(text, skills = listOf("explain"))), chat.sent)
+        assertEquals(1, consumed)
+    }
+
+    @Test
+    fun `late inbox removes the untouched skill but a manual reattachment survives further updates`() = runTest {
+        val (chat, presenter) = setup(initialSkillId = "review")
+        val item = InboxItem(MessageId("m1"), sessionId, content = InboxContent.User("remote"), delivery = null)
+        chat.live(inbox = listOf(item))
+        runCurrent()
+        assertFalse(presenter.state.value.canSend)
+        presenter.onIntent(ComposerIntent.Attach(skill))
+        chat.live(SessionStatus.Running, inbox = listOf(item))
+        runCurrent()
+        assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
+    }
+
+    @Test
+    fun `a skill reattached after success is no longer pending when its own inbox update arrives`() = runTest {
+        val (chat, presenter) = setup(initialSkillId = "review")
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        presenter.onIntent(ComposerIntent.Attach(skill))
+        chat.live(inbox = chat.prompts())
+        runCurrent()
+        assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
     }
 
     @Test

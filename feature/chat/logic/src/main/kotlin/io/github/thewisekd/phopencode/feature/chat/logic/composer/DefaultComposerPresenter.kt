@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 
@@ -54,15 +55,15 @@ import kotlinx.coroutines.yield
  *   the server the chat is bound to.
  * @param scope The screen's scope; the work started here stops with it.
  * @param initialSkillId The skill chosen when creating the session, for the first prompt only.
+ * @param onInitialSkillConsumed Records that a restored chat must no longer seed the skill.
  */
 class DefaultComposerPresenter(
     private val session: ChatSession,
     private val scope: CoroutineScope,
     initialSkillId: String? = null,
+    private val onInitialSkillConsumed: () -> Unit = {},
 ) : ComposerPresenter {
-    // A restored route still carries the skill. Only the first loaded snapshot can invalidate it;
-    // after that, or after a manual detach, attachments belong to the user.
-    @Volatile
+    // Empty snapshots leave this pending: the first prompt might still come from another client.
     private var pendingSkill = initialSkillId?.takeIf { it.isNotBlank() }?.let { PromptAttachment.Skill(it) }
 
     private val mutableState = MutableStateFlow(ComposerState(attachments = listOfNotNull(pendingSkill)))
@@ -90,11 +91,8 @@ class DefaultComposerPresenter(
                     it.copy(attachments = it.attachments + intent.attachment)
                 }
             }
-            is ComposerIntent.Detach -> {
-                if (intent.attachment == pendingSkill) pendingSkill = null
-                mutableState.update {
-                    if (it.sending) it else it.copy(attachments = it.attachments - intent.attachment)
-                }
+            is ComposerIntent.Detach -> updateAttachments {
+                if (it.sending) it else it.copy(attachments = it.attachments - intent.attachment)
             }
             is ComposerIntent.DeliveryChanged -> mutableState.update { it.copy(delivery = intent.delivery) }
             ComposerIntent.Send -> send({ it.canSend }) { it.draft.trim() to it.attachments }
@@ -108,16 +106,33 @@ class DefaultComposerPresenter(
 
     private fun follow(chat: ChatSessionState) {
         val loaded = chat.session
-        val hasHistory = loaded != null && (loaded.messages.isNotEmpty() || loaded.inbox.isNotEmpty())
-        mutableState.update {
-            val stale = pendingSkill?.takeIf { hasHistory }
+        updateAttachments(chat) {
             it.copy(
-                attachments = if (stale == null) it.attachments else it.attachments - stale,
                 enabled = chat.availability == ChatAvailability.Live && loaded != null,
                 running = loaded?.status.let { status -> status == SessionStatus.Running || status is SessionStatus.Retrying },
             )
         }
-        if (loaded != null) pendingSkill = null
+    }
+
+    /** Retire the automatic attachment exactly once, never a later manual attachment of the same skill. */
+    @Synchronized
+    private fun updateAttachments(chat: ChatSessionState = session.state.value, change: (ComposerState) -> ComposerState) {
+        val skill = pendingSkill
+        val loaded = chat.session
+        val hasHistory = loaded != null && (loaded.messages.isNotEmpty() || loaded.inbox.isNotEmpty())
+        val next = mutableState.updateAndGet {
+            val changed = change(it)
+            // Keep an in-flight prompt intact. Completion rechecks history, even on failure.
+            if (skill != null && hasHistory && !changed.sending) {
+                changed.copy(attachments = changed.attachments - skill)
+            } else {
+                changed
+            }
+        }
+        if (skill != null && skill !in next.attachments) {
+            pendingSkill = null
+            onInitialSkillConsumed()
+        }
     }
 
     /**
@@ -139,7 +154,7 @@ class DefaultComposerPresenter(
         )
         scope.launch {
             val failure = attempt { client -> client.messages.prompt(session.sessionId, prompt) }
-            mutableState.update {
+            updateAttachments {
                 if (failure == null) {
                     it.copy(draft = "", attachments = emptyList(), sending = false)
                 } else {

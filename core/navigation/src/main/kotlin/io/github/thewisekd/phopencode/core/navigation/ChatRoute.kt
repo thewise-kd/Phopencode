@@ -1,6 +1,15 @@
 package io.github.thewisekd.phopencode.core.navigation
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+
+/**
+ * Restore only. Navigation identifies a saved destination by the serializer name and argument names.
+ * Keep the original shape outside [Route] so new navigation always uses [ChatRoute.Chat].
+ */
+@Serializable
+@SerialName("io.github.thewisekd.phopencode.core.navigation.ChatRoute.Chat")
+data class LegacyChat(val sessionId: String)
 
 /**
  * Forms, permissions, the command palette, the agent and model picker and the action menu are
@@ -9,6 +18,7 @@ import kotlinx.serialization.Serializable
 sealed interface ChatRoute : Route {
     /** A new session can start with [skillId] attached to its first prompt. */
     @Serializable
+    @SerialName("io.github.thewisekd.phopencode.core.navigation.ChatRoute.ChatV2")
     data class Chat(val sessionId: String, val skillId: String? = null) : ChatRoute
 
     /** The subagents of a session. */

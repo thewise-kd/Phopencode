@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
+import androidx.lifecycle.SavedStateHandle
 import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.feature.chat.logic.actions.DefaultActionsPresenter
@@ -34,6 +35,8 @@ import kotlinx.coroutines.CoroutineScope
 import org.koin.core.module.Module
 import org.koin.dsl.module
 
+private const val SKILL_CONSUMED = "chat.initialSkillConsumed"
+
 /**
  * The chat feature's definitions, which the app loads at startup. The connection manager comes
  * from the app's core modules.
@@ -46,9 +49,8 @@ import org.koin.dsl.module
  * - [ChatSession] takes `(route, scope)`: one per destination, bound to the active connection's
  *   server.
  * - Each presenter takes `(route, scope, session)`: the third is that destination's [ChatSession],
- *   so that all the parts of one chat share one event stream and one resync. The interaction
- *   presenters of P7 are built with exactly these three, so their logic tasks never change this
- *   file.
+ *   so that all the parts of one chat share one event stream and one resync. The composer also
+ *   takes the entry's [SavedStateHandle] to remember when its starting skill is no longer pending.
  */
 val chatModule: Module = module {
     factory<ChatSession> { (route: ChatRoute, scope: CoroutineScope) ->
@@ -73,8 +75,13 @@ val chatModule: Module = module {
     factory<ToolPresenter> { (_: ChatRoute, scope: CoroutineScope, session: ChatSession) ->
         DefaultToolPresenter(session = session, scope = scope)
     }
-    factory<ComposerPresenter> { (route: ChatRoute, scope: CoroutineScope, session: ChatSession) ->
-        DefaultComposerPresenter(session = session, scope = scope, initialSkillId = (route as? ChatRoute.Chat)?.skillId)
+    factory<ComposerPresenter> { (route: ChatRoute, scope: CoroutineScope, session: ChatSession, saved: SavedStateHandle) ->
+        DefaultComposerPresenter(
+            session = session,
+            scope = scope,
+            initialSkillId = (route as? ChatRoute.Chat)?.skillId?.takeUnless { saved.get<Boolean>(SKILL_CONSUMED) == true },
+            onInitialSkillConsumed = { saved[SKILL_CONSUMED] = true },
+        )
     }
     factory<FormPresenter> { (route: ChatRoute, scope: CoroutineScope, session: ChatSession) ->
         DefaultFormPresenter(route = route, scope = scope, session = session)

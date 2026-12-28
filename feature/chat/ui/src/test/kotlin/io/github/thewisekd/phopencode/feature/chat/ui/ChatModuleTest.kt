@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
+import androidx.lifecycle.SavedStateHandle
 import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionManager
@@ -10,6 +11,7 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshConnector
 import io.github.thewisekd.phopencode.core.storage_api.KnownHostsStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatSession
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerPresenter
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PromptAttachment
@@ -75,10 +77,30 @@ class ChatModuleTest {
         val route = ChatRoute.Chat(sessionId = "ses_1", skillId = "review")
 
         val session = koin.get<ChatSession> { parametersOf(route, screenScope) }
-        val composer = koin.get<ComposerPresenter> { parametersOf(route, screenScope, session) }
+        val composer = koin.get<ComposerPresenter> { parametersOf(route, screenScope, session, SavedStateHandle()) }
 
         assertEquals(SessionId("ses_1"), session.sessionId)
         assertEquals(ComposerState(attachments = listOf(PromptAttachment.Skill("review"))), composer.state.value)
+    }
+
+    @Test
+    fun `a detached skill stays dismissed only for the restored entry, even with no history`() {
+        val koin = koin()
+        val route = ChatRoute.Chat("ses_1", skillId = "review")
+        fun recreate(saved: SavedStateHandle): ComposerPresenter {
+            val session = koin.get<ChatSession> { parametersOf(route, screenScope) }
+            return koin.get { parametersOf(route, screenScope, session, saved) }
+        }
+
+        val entry = SavedStateHandle()
+        val skill = PromptAttachment.Skill("review")
+        val first = recreate(entry)
+        assertEquals(listOf<PromptAttachment>(skill), first.state.value.attachments)
+        first.onIntent(ComposerIntent.Detach(skill))
+
+        val restored = SavedStateHandle(entry.keys().associateWith { entry.get<Any?>(it) })
+        assertEquals(ComposerState(), recreate(restored).state.value)
+        assertEquals(listOf<PromptAttachment>(skill), recreate(SavedStateHandle()).state.value.attachments)
     }
 
     @Test
@@ -86,7 +108,7 @@ class ChatModuleTest {
         val koin = koin()
         for (route in listOf(ChatRoute.Chat(sessionId = "ses_1"), ChatRoute.Chat(sessionId = "ses_1", skillId = "   "))) {
             val session = koin.get<ChatSession> { parametersOf(route, screenScope) }
-            val composer = koin.get<ComposerPresenter> { parametersOf(route, screenScope, session) }
+            val composer = koin.get<ComposerPresenter> { parametersOf(route, screenScope, session, SavedStateHandle()) }
 
             assertEquals(ComposerState(), composer.state.value)
         }
