@@ -145,7 +145,13 @@ def format_arguments(text):
     arguments = []
     invalid_escape = False
     implicit, previous = 0, '0'
-    for explicit, flags, conversion in FORMAT_SPECIFIER.findall(text):
+    for match in FORMAT_SPECIFIER.finditer(text):
+        explicit, flags, conversion = match.groups()
+        # A space followed by a word in prose ("100% complete") isn't an
+        # implicit conversion. A genuine space flag such as "% d" still counts.
+        if not explicit and flags == ' ' and text[match.end():match.end() + 1].isalpha():
+            invalid_escape = True
+            continue
         if conversion in ('%', 'n'):
             if flags and (conversion == 'n' or not re.fullmatch(r'-?[1-9]\d*', flags)):
                 if explicit:
@@ -158,7 +164,7 @@ def format_arguments(text):
             previous = explicit or str(implicit)
         arguments.append((previous, flags.replace('<', ''), conversion))
     # Plain prose may contain a percent. Once arguments are used every % must parse.
-    remaining = FORMAT_SPECIFIER.sub('', text)
+    remaining = FORMAT_SPECIFIER.sub(' ', text)
     if (arguments and (invalid_escape or '%' in remaining)) or INDEXED_FORMAT.search(remaining):
         return None
     return sorted(arguments)
@@ -167,9 +173,12 @@ def format_arguments(text):
 def formats_match(english, turkish):
     # An explicit index in either translation establishes a runtime contract
     # even with formatted="false". Compare both using the same indexing rules.
-    indexed = any(INDEXED_FORMAT.search(text.replace('%%', '')) for text, _ in (english, turkish))
-    en = format_arguments(english[0]) if indexed or english[1] else []
-    tr = format_arguments(turkish[0]) if indexed or turkish[1] else []
+    if not english[1] and not turkish[1]:
+        # Consume complete tokens: the percent in %-3% may precede another %.
+        if not any(any(m[1] for m in FORMAT_SPECIFIER.finditer(text))
+                   or INDEXED_FORMAT.search(FORMAT_SPECIFIER.sub(' ', text)) for text, _ in (english, turkish)):
+            return True
+    en, tr = format_arguments(english[0]), format_arguments(turkish[0])
     return en is not None and en == tr
 
 

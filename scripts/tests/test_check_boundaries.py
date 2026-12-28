@@ -472,8 +472,14 @@ class PasswordAssignments(GitRepoCase):
         self.track('start.sh', f'db_{PASSWORD}=${{PASSWORD}}"${{OTP}}"\n')
         self.assert_clean()
 
+    def test_quoted_run_comment_cannot_borrow_a_value_from_the_next_key(self):
+        self.track('ci.yml', f"- run: 'echo ok' # no {PASSWORD}:\n  name: \"Check deployment\"\n")
+        self.assert_clean()
+
     def test_workflow_options_and_indented_scalars_cannot_hide_literals(self):
         for path, content, line in (
+            ('ci.yml', f'''run: 'echo '' # heading''; db_{PASSWORD}=${{PREFIX}}"{REAL_VALUE}" deploy' ''', 1),
+            ('ci.yml', f'''run: "echo \\" # heading\\"; db_{PASSWORD}=${{PREFIX}}\\"{REAL_VALUE}\\" deploy"''', 1),
             ('ci.yml', f"steps:\n  - run: 'echo ok' # db_{PASSWORD}={REAL_VALUE}", 2),
             ('data.yml', f'clientSecret:\n  - "prod: {REAL_VALUE}"', 1),
             ('data.yml', f"clientSecret:\n  - 'prod: {REAL_VALUE}'", 1),

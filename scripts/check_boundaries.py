@@ -438,11 +438,18 @@ def find_heuristic_secrets(text, path):
                     yield cursor + offset, message
                 start = header.end()
                 if header['inline'] is not None:
-                    wrapper = re.fullmatch(r'''(["'])(.*?)\1(?:[ \t]+#[^\n]*)?\s*''', body)
+                    wrapper = re.fullmatch(r'''('(?:''|[^'])*'|"(?:\\.|[^"\\])*")([ \t]+#[^\n]*)?\s*''', body)
                     if wrapper:
-                        # Leave any trailing comment for the ordinary config scan.
-                        end = start + wrapper.end(2) + 1
-                        body = wrapper[2]
+                        # Keep the comment separate so a trailing key cannot borrow
+                        # a value from the next field. Neither slice crosses a line.
+                        if wrapper[2]:
+                            for offset, message in find_assignments(wrapper[2], path):
+                                yield start + wrapper.start(2) + offset, message
+                        body = wrapper[1][1:-1]
+                        if wrapper[1].startswith("'"):
+                            body = body.replace("''", "'")
+                        else:
+                            body = re.sub(r'\\(["\\])', r'\1', body)
                         start += 1
                 for offset, message in find_assignments(body, path, workflow_run=True):
                     yield start + offset, message

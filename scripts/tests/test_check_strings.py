@@ -73,6 +73,21 @@ class KeyParity(TempRepoCase):
         )
         self.assert_clean()
 
+    def test_mixed_format_attributes_keep_real_arguments_and_percent_escapes(self):
+        for en, tr, matches in (
+            ('Count: %d', 'Sayı: %d', True),
+            ('Count: %d', 'Sayı', False),
+            ('%-3%%1$d', 'Hazır', False),
+            ('%%1$d', 'Hazır', True),
+        ):
+            with self.subTest(en=en, tr=tr):
+                self.write_pair(resources(string('chat_form_item', en, ' formatted="false"')),
+                                resources(string('chat_form_item', tr)))
+                if matches:
+                    self.assert_clean()
+                else:
+                    self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
     def test_missing_quantity_uses_other_format(self):
         def plural(items):
             return resources(f'<plurals name="chat_form_items">{items}</plurals>')
@@ -93,6 +108,8 @@ class KeyParity(TempRepoCase):
                 self.write_pair(unchecked('Count: %1$d'), unchecked(translation))
                 self.assert_clean()
         self.write_pair(unchecked('%1$s'), unchecked('%1$d'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(unchecked('Ready'), unchecked('%-3%%1$d'))
         self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
 
     def test_format_parity_checks_index_conversion_and_count(self):
