@@ -117,6 +117,12 @@ class GitLocationTest(GuardCase):
         self.write('paths', 'notifyd.json\n')
         self.assert_blocked('git add --pathspec-from-file paths', fragment='notifyd.json')
 
+    def test_descriptor_aliases_and_special_files_are_not_pathspecs(self):
+        (self.root / 'input').symlink_to('/dev/stdin')
+        for source in ('/dev/stdin', '/proc/self/fd/0', '/dev/fd/0', '/dev/null', 'input'):
+            with self.subTest(source=source):
+                self.assert_blocked(f'git -C{self.root} add --pathspec-f={source}', fragment='pathspec')
+
     def test_sensitive_json_is_blocked_for_writes_and_git(self):
         for name in ('notifyd.json', 'google-services.json'):
             path = 'nested/' + name

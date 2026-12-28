@@ -1202,6 +1202,17 @@ class NetworkRules(AuditCase):
                          '    view.loadUrl(serverUrl)\n    view.destroy()\n}\n')
         self.assert_problem(f'{wipe}:5', 'WebView')
 
+    def test_webview_binding_is_scoped_and_cannot_be_chained(self):
+        audit = load_audit()
+        code = ('import android.view.View\nimport android.webkit.WebView\n'
+                'fun other(view: View) = view.id\nfun wipe() {\n'
+                '    val view = WebView(context)\n%s    view.destroy()\n}\n'
+                'fun later(view: View) = view.id\n')
+        self.assertEqual(list(audit.audit_wipe_webview(code % '')), [])
+        for chain in ('.apply { loadUrl(serverUrl) }', '?.also { it.loadUrl(serverUrl) }'):
+            with self.subTest(chain=chain):
+                self.assertTrue(list(audit.audit_wipe_webview(code % ('    ' + chain + '\n'))))
+
     def test_cleartext_by_default_is_reported(self):
         self.track(
             "app/src/main/res/xml/network_security_config.xml",

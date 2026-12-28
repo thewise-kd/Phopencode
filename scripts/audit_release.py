@@ -2100,12 +2100,20 @@ def audit_preview_bridge(path, code, neighbours=()):
 
 def audit_wipe_webview(code):
     """The wipe's temporary WebView may only clear its caches and be destroyed."""
-    reviewed = re.compile(
-        r"^[ \t]*(?:import android\.webkit\.WebView|val view = WebView\(context\))[ \t]*$"
-        r"|\bview\s*\.\s*(?:clearCache\(true\)|clearSslPreferences\(\)|destroy\(\))", re.M
-    )
-    remaining = reviewed.sub(lambda m: blank(m.group()), code)
-    for match in re.finditer(r"\b(?:WebView|view)\b", remaining):
+    initializer = re.compile(r"^[ \t]*val view = WebView\(context\)[ \t]*$(?!\s*(?:\??\.|::))", re.M)
+    allowed = re.compile(r"view\s*\.\s*(?:clearCache\(true\)|clearSslPreferences\(\)|destroy\(\))")
+    remaining = re.sub(r"^[ \t]*import android\.webkit\.WebView[ \t]*$", lambda m: blank(m.group()), code, flags=re.M)
+    for binding in initializer.finditer(code):
+        # Only the local binding is constrained; other providers may use ordinary Android views.
+        depth = 0
+        for token in re.finditer(r"[{}]|\bview\b", code[binding.end():]):
+            depth += (token.group() == '{') - (token.group() == '}')
+            if depth < 0:
+                break
+            start = binding.end() + token.start()
+            if token.group() == 'view' and not allowed.match(code, start):
+                yield f"{WEB_DATA_WIPE}:{line_of(code, start)}: WebView use outside reviewed cache cleanup"
+    for match in re.finditer(r"\bWebView\b", initializer.sub(lambda m: blank(m.group()), remaining)):
         yield f"{WEB_DATA_WIPE}:{line_of(code, match.start())}: WebView use outside reviewed cache cleanup"
 
 

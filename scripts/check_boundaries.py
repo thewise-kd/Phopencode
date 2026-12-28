@@ -117,7 +117,9 @@ _DELIMITED_VALUE = r"""(?:\$?\{\{[^\n]*?\}\}|\$\{[^{}\n]*\}|<[^<>\n]*>)(?=[\s"';
 SHELL_ASSIGNMENT = re.compile(
     r"(?<![\w-])[A-Z0-9_]*"
     r"(PASSWORD|PASSWD|PASSPHRASE|SECRET|API_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|PRIVATE_?KEY|NTFY_?TOPIC)"
-    r"=(?:\\\r?\n)*(" + _DELIMITED_VALUE + r"""|(?:\\\r?\n|[^\s"';])+)""",
+    # Leading continuations belong to the separator, not an unquoted prefix
+    # that can be matched by backtracking before a fully quoted value.
+    r"=(?:\\\r?\n)*(?!\\\r?\n)(" + _DELIMITED_VALUE + r"""|(?:\\\r?\n|[^\s"';])+)""",
     re.M,
 )
 MIXED_SHELL_ASSIGNMENT = re.compile(SHELL_ASSIGNMENT.pattern, re.I | re.M)
@@ -130,9 +132,10 @@ CONFIG_ASSIGNMENT = re.compile(
     re.I | re.M,
 )
 YAML_HEADER = re.compile(
-    rf'''^(?P<indent> *(?:- +)?)["']?(?:[\w-]*(?P<keyword>{_KEYWORD})|run)["']?:[ \t]*'''
-    r'(?:[|>][-+0-9]*)?[ \t]*(?:#[^\n]*)?\r?\n', re.I | re.M,
+    rf'''^(?P<indent> *(?:- +)?)["']?(?:[\w.-]*(?P<keyword>{_KEYWORD})|run)["']?:[ \t]*'''
+    r'(?:(?P<block>[|>][-+0-9]*)?[ \t]*(?:#[^\n]*)?\r?\n|(?P<inline>(?=\S)))', re.I | re.M,
 )
+INI_HEADER = re.compile(rf'^(?P<indent>[ \t]*)[\w.-]*(?P<keyword>{_KEYWORD})[ \t]*[:=][ \t]*\r?\n', re.I | re.M)
 YAML_SUFFIXES = {".yml", ".yaml"}
 CONFIG_SUFFIXES = YAML_SUFFIXES | {".properties", ".env", ".ini", ".conf", ".cfg", ".toml"}
 
@@ -336,18 +339,37 @@ def may_hold_shell(path):
     return Path(path).suffix in YAML_SUFFIXES or not is_config_file(path)
 
 
-def yaml_blocks(text):
-    """Yield the indented text of credential scalars and workflow run blocks."""
-    for header in YAML_HEADER.finditer(text):
+def config_blocks(text, pattern):
+    """Yield credential continuations and workflow scripts, ending at the next peer key."""
+    for header in pattern.finditer(text):
         end = header.end()
-        indent = ' ' * (len(header['indent']) + 1)
+        if pattern is YAML_HEADER and header['inline'] is not None:
+            if not header['keyword']:
+                newline = text.find('\n', end)
+                yield header, len(text) if newline < 0 else newline + 1
+            continue
         while end < len(text):
             next_line = text.find('\n', end)
             next_line = len(text) if next_line < 0 else next_line + 1
-            if not text.startswith(indent, end) and text[end:next_line].strip():
+            line = text[end:next_line]
+            if line.strip() and len(line) - len(line.lstrip()) <= len(header['indent']):
                 break
             end = next_line
         yield header, end
+
+
+def plain_yaml_value(body):
+    """Ignore YAML structure and comments, not the literal contents of block scalars."""
+    value = re.sub(r'(?m)(?:^|[ \t]+)#[^\n]*', '', body).strip()
+    if re.match(r'''(?:-\s|["']?[\w.-]+["']?:\s)''', value):
+        return ''  # nested entries are checked individually
+    if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
+def shell_word_ended(text, end):
+    return end == len(text) or text[end] in SHELL_WORD_END + '\n'
 
 
 def has_key_body(window):
@@ -396,12 +418,12 @@ def find_heuristic_secrets(text, path):
     if Path(path).suffix in YAML_SUFFIXES:
         # Scan shell blocks as scripts rather than as config, retaining physical offsets.
         cursor = 0
-        for header, end in yaml_blocks(text):
+        for header, end in config_blocks(text, YAML_HEADER):
             if header.start() < cursor:
                 continue
             body = text[header.end():end]
             if header['keyword']:
-                if not is_placeholder(body):
+                if not is_placeholder(body if header['block'] else plain_yaml_value(body)):
                     yield header.start(), assignment_message(header['keyword'])
             else:
                 for offset, message in find_assignments(text[cursor:header.end()], path):
@@ -412,6 +434,11 @@ def find_heuristic_secrets(text, path):
         for offset, message in find_assignments(text[cursor:], path):
             yield cursor + offset, message
     else:
+        if Path(path).suffix in ('.ini', '.cfg'):
+            for header, end in config_blocks(text, INI_HEADER):
+                body = text[header.end():end]
+                if not is_placeholder(body):
+                    yield header.start(), assignment_message(header['keyword'])
         yield from find_assignments(text, path)
     for match in IP_ADDRESS.finditer(text):
         if is_server_address(match.group(1)):
@@ -443,26 +470,28 @@ def find_assignments(text, path, workflow_run=False):
             and may_hold_shell(path) and (shell_script or keyword.isupper())
             and re.fullmatch(r'=(?:\\\r?\n)*"', text[match.end(1):match.start(2)])
             and (is_command_substitution(text, match.start(2), '"')
-                 or (shell_script and POSITIONAL_PARAMETER.fullmatch(value) and word_ended))
+                 or (shell_script and POSITIONAL_PARAMETER.fullmatch(value) and shell_word_ended(text, end)))
         )
         if not computed and not (word_ended and is_placeholder(value)):
             yield match.start(), assignment_message(keyword)
     # Lowercase keyword arguments in source code are often expressions, not shell values.
     assignments = (MIXED_SHELL_ASSIGNMENT,) if shell_script else (SHELL_ASSIGNMENT, EXPORTED_ASSIGNMENT)
+    shell_values = set()
     for pattern in assignments:
         for match in pattern.finditer(text):
+            shell_values.add(match.start(2))
             computed = is_command_substitution(text, match.start(2))
             value = re.sub(r'\\\r?\n', '', match.group(2))
-            if (shell_script and POSITIONAL_PARAMETER.fullmatch(value)
-                    and (match.end() == len(text) or text[match.end()] in SHELL_WORD_END + '\n')):
+            complete = not shell_script or shell_word_ended(text, match.end())
+            if shell_script and complete and POSITIONAL_PARAMETER.fullmatch(value):
                 continue
-            if not computed and not is_placeholder(value):
+            if not computed and not (complete and is_placeholder(value)):
                 yield match.start(), assignment_message(match.group(1))
     if is_config_file(path):
         for match in CONFIG_ASSIGNMENT.finditer(text):
             keyword, _separator, value = match.groups()
             # A shell statement in a config file, such as a workflow's `run:` line.
-            if workflow_run and text[match.start(3) - 1] == "=":
+            if workflow_run and match.start(3) in shell_values:
                 continue  # already scanned as a shell assignment
             shell = may_hold_shell(path) and text[match.start(3) - 1] == "=" and keyword.isupper()
             if shell and is_command_substitution(text, match.start(3)):

@@ -372,8 +372,10 @@ def check_add(directory, arguments):
         if name.startswith("--") and "--pathspec-from-file".startswith(name):
             if not equals and index + 1 < len(arguments):
                 value = arguments[index + 1]
-            if value == "-":
-                deny("cannot check a git add pathspec read from stdin; use a regular file.")
+            source = os.path.join(directory, value)
+            if (value == "-" or os.path.islink(source) or not os.path.isfile(source)
+                    or os.path.realpath(source).startswith(("/proc/", "/dev/"))):
+                deny("cannot check this git add pathspec; use a regular file.")
         # Git accepts abbreviated long options. The probe must never update the index.
         if option.startswith("--no-") and "--no-dry-run".startswith(option):
             deny("cannot cancel `git add --dry-run` during the staging check.")

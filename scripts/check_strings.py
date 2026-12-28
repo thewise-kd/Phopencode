@@ -139,14 +139,21 @@ def is_shipped(relative_parts):
 # String resources
 
 
-def format_arguments(text):
+def format_arguments(text, formatted=True):
     """Resolve Java Formatter's independent implicit, explicit and previous argument indices."""
     # Android interprets Unicode escapes after XML parsing; a doubled slash is literal.
     text = RESOURCE_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else '\\', text)
+    # formatted="false" permits prose percentages, but getString(id, args) still
+    # formats indexed placeholders. Escaped percent signs are not placeholders.
+    indexed = re.compile(r'%\d+\$')
+    if not formatted and not indexed.search(text.replace('%%', '')):
+        return []
     arguments = []
     implicit, previous = 0, '0'
     for explicit, flags, conversion in FORMAT_SPECIFIER.findall(text):
         if conversion in ('%', 'n'):
+            if flags and (conversion == 'n' or not re.fullmatch(r'-?[1-9]\d*', flags)):
+                return None
             continue
         if '<' not in flags:
             if not explicit:
@@ -154,7 +161,8 @@ def format_arguments(text):
             previous = explicit or str(implicit)
         arguments.append((previous, flags.replace('<', ''), conversion))
     # Plain prose may contain a percent. Once arguments are used every % must parse.
-    if arguments and '%' in FORMAT_SPECIFIER.sub('', text):
+    remaining = FORMAT_SPECIFIER.sub('', text)
+    if (arguments and '%' in remaining) or indexed.search(remaining):
         return None
     return sorted(arguments)
 
@@ -196,7 +204,7 @@ def parse_resources(path):
         nonlocal depth, current, item
         depth -= 1
         if current and item is not None and depth == (1 if current.element == 'string' else 2):
-            current.formats[item] = format_arguments(''.join(chunks)) if formatted else []
+            current.formats[item] = format_arguments(''.join(chunks), formatted)
             chunks.clear()
             item = None
         if depth == 1:
@@ -513,6 +521,7 @@ class Frame:
         self.at_start = True
         self.template_target = None
         self.in_template = False
+        self.when_body = False
 
     def grouped(self):
         """Returns the frame of a grouping `(`, which passes text to the same target."""
@@ -612,7 +621,14 @@ def text_target(tokens, index, frame):
     """Returns what the string at `index` is passed to, or None if it is not UI text."""
     before = tokens[index - 1].code if index else ""
     after = tokens[index + 1].code if index + 1 < len(tokens) else ""
-    if frame.in_template and before == '=' and index >= 3 and tokens[index - 3].code in ('val', 'var'):
+    # A direct assignment in a conditional block is not its result. Named
+    # arguments of nested calls have their own call frame.
+    if frame.in_template and before == '=':
+        return None
+    if frame.when_body and after == ',':
+        return None
+    if (frame.in_template and after in ('.', '?.') and index + 3 < len(tokens)
+            and tokens[index + 2].code == 'equals' and tokens[index + 3].code == '('):
         return None
     if before in ("==", "!=", "in") or after in ("==", "!=", "in", "->"):
         return None
@@ -643,17 +659,18 @@ def text_target(tokens, index, frame):
 
 
 def conditional_block(tokens, index):
-    """Is this brace a result block of an if/when, rather than a trailing lambda?"""
+    """Return the keyword of an if/when block, or None for a trailing lambda."""
     if tokens[index - 1].code in ('else', 'when', '->'):
-        return True
+        return tokens[index - 1].code
     if tokens[index - 1].code != ')':
-        return False
+        return None
     depth = 0
     for i in range(index - 1, 0, -1):
         depth += (tokens[i].code == ')') - (tokens[i].code == '(')
         if not depth:
-            return tokens[i - 1].code in ('if', 'when')
-    return False
+            owner = tokens[i - 1].code
+            return owner if owner in ('if', 'when') else None
+    return None
 
 
 def open_frame(tokens, index, enclosing):
@@ -665,8 +682,12 @@ def open_frame(tokens, index, enclosing):
         if enclosing.bracket == '{':
             frame.argument = enclosing.template_target
         return frame
-    if bracket == '{' and enclosing.in_template and conditional_block(tokens, index):
-        return enclosing.grouped()
+    if bracket == '{' and enclosing.in_template:
+        kind = conditional_block(tokens, index)
+        if kind:
+            frame = enclosing.grouped()
+            frame.when_body = kind == 'when'
+            return frame
     if (
         bracket == "("
         and enclosing.bracket == "("
@@ -739,7 +760,7 @@ def find_hard_coded_text(source):
         elif token.code in (")", "]", "}", "}$"):
             if len(stack) > 1:
                 stack.pop()
-        elif token.code == "," and frame.bracket == "(":
+        elif token.code == "," and frame.bracket == "(" and not frame.when_body:
             frame.index += 1
             frame.argument = None
             frame.at_start = True

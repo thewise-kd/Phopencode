@@ -1405,8 +1405,8 @@ def record_into(base, work_root, binary, output, selected):
         print("refusing a symbolic link in the fixture output path")
         return 1
     if output.exists():
-        _, problems = _tree_files(output)
-        if problems:
+        files, problems = _tree_files(output)
+        if problems or any(path.stat().st_nlink != 1 for path in files):
             print("refusing to replace an unsafe fixture tree")
             return 1
     output.mkdir(parents=True, exist_ok=True)
@@ -1971,6 +1971,31 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(manifest.read_text(), 'original')
         self.assertFalse((target / 'spec').exists())
 
+    def test_linked_spec_directory_is_refused_before_writing(self):
+        self.fake_run()
+        output = Path(self.args.output)
+        output.mkdir()
+        target = self.work.parent / 'external'
+        target.mkdir()
+        spec = target / 'openapi.json'
+        spec.write_text('original')
+        (output / 'spec').symlink_to(target)
+        self.assertEqual(record(self.args), 1)
+        self.assertEqual(spec.read_text(), 'original')
+
+    def test_hard_linked_outputs_do_not_overwrite_another_recording(self):
+        self.fake_run()
+        output = Path(self.args.output)
+        (output / 'spec').mkdir(parents=True)
+        for path in ('spec/openapi.json', 'manifest.json'):
+            with self.subTest(path=path):
+                original = self.work.parent / Path(path).name
+                original.write_text('original')
+                os.link(original, output / path)
+                self.assertEqual(record(self.args), 1)
+                self.assertEqual(original.read_text(), 'original')
+                (output / path).unlink()
+
     def test_failure_at_each_stage(self):
         stages = {"wait_ready": mock.MagicMock(side_effect=RuntimeError("boot")),
                   "run_flows": mock.MagicMock(side_effect=RuntimeError("flows")),
@@ -2068,7 +2093,8 @@ class CheckRunTests(unittest.TestCase):
 
     def test_combined_mode_requires_a_recording_and_successful_self_tests(self):
         args = ['--check', '--self-test', '--output', str(self.output)]
-        with mock.patch.object(sys.modules[__name__], 'self_test', return_value=0) as tests, \
+        with mock.patch.object(sys.modules[__name__], 'DEFAULT_OUTPUT', self.output), \
+                mock.patch.object(sys.modules[__name__], 'self_test', return_value=0) as tests, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(args), 1)  # Missing manifest
             (self.output / 'manifest.json').write_text('{}')
@@ -2078,6 +2104,11 @@ class CheckRunTests(unittest.TestCase):
             tests.return_value = 0
             shutil.rmtree(self.output / 'text')
             self.assertEqual(main(args), 1)
+
+    def test_combined_mode_cannot_use_the_default_recording_for_an_incomplete_copy(self):
+        (self.output / 'manifest.json').write_text('{}')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['--check', '--self-test', '--output', str(self.output)]), 1)
 
     def test_output_that_is_a_file_fails(self):
         target = self.folder / "plain"
@@ -2200,6 +2231,10 @@ def main(argv=None):
     parser.add_argument("--work-dir", default=None, help="parent of the temporary run folder")
     parser.add_argument("--binary", default=None, help="opencode binary")
     args = parser.parse_args(argv)
+    # FixtureTests exercise the repository recording, even from another cwd.
+    if args.check and args.self_test and Path(args.output).absolute() != DEFAULT_OUTPUT:
+        print("combined checks require the default recording; use --check alone for custom --output")
+        return 1
     if args.check:
         result = run_check(args.output)
         if result or not args.self_test:

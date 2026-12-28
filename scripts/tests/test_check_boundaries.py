@@ -455,11 +455,38 @@ class PasswordAssignments(GitRepoCase):
         self.track('app.yml', f'{PASSWORD}:\nhost: localhost\n')
         self.assert_clean()
 
+    def test_nested_yaml_and_indented_references_are_not_credentials(self):
+        self.track('app.yml', 'secret:\n  id: ${SECRET_ID}\n'
+                   'clientSecret:\n  - ${VALUE}\n'
+                   f'{PASSWORD}:\n  "${{DB_PASSWORD}}"\n'
+                   'apiKey:\n  ${API_KEY} # runtime\n')
+        self.track('client.ini', f'[auth]\n  {PASSWORD} =\n  host = localhost\n')
+        self.assert_clean()
+
+    def test_workflow_options_and_indented_scalars_cannot_hide_literals(self):
+        for path, content, line in (
+            ('ci.yml', f'run: |\n  client --{PASSWORD}={REAL_VALUE}', 2),
+            ('ci.yml', f'run: db_{PASSWORD}={REAL_VALUE}', 1),
+            ('data.yml', f'spring.datasource.{PASSWORD}: |\n  {REAL_VALUE}', 1),
+            ('data.yml', f'secret:\n  {PASSWORD}: {REAL_VALUE}', 2),
+            ('client.ini', f'[auth]\n{PASSWORD} =\n  {REAL_VALUE}', 2),
+            ('start.sh', f'db_{PASSWORD}="${{1}}"/{REAL_VALUE}', 1),
+            ('start.sh', f'db_{PASSWORD}=abc\\\n"{REAL_VALUE}"', 1),
+        ):
+            with self.subTest(path=path, line=line):
+                self.track(path, content + '\n')
+                result = self.check()
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+                self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+                self.track(path, '')
+
     def test_shell_runtime_values_are_not_literals(self):
         for value in ('\\\n"$(openssl rand -hex 32)"', '${1}', '"${12}"'):
             self.track('start.sh', f'db_{PASSWORD}={value}\n')
             self.assert_clean()
         self.track('ci.yml', f'run: |\n  export db_{PASSWORD}=${{1}}\n')
+        self.assert_clean()
+        self.track('ci.yml', f'- run: db_{PASSWORD}=${{1}}\n')
         self.assert_clean()
 
     def test_run_block_does_not_hide_neighboring_config_or_joined_words(self):
