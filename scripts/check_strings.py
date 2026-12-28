@@ -148,6 +148,8 @@ def format_arguments(text):
     for explicit, flags, conversion in FORMAT_SPECIFIER.findall(text):
         if conversion in ('%', 'n'):
             if flags and (conversion == 'n' or not re.fullmatch(r'-?[1-9]\d*', flags)):
+                if explicit:
+                    return None
                 invalid_escape = True
             continue
         if '<' not in flags:
@@ -165,10 +167,9 @@ def format_arguments(text):
 def formats_match(english, turkish):
     # An explicit index in either translation establishes a runtime contract
     # even with formatted="false". Compare both using the same indexing rules.
-    if not any(enabled or INDEXED_FORMAT.search(text.replace('%%', ''))
-               for text, enabled in (english, turkish)):
-        return True
-    en, tr = format_arguments(english[0]), format_arguments(turkish[0])
+    indexed = any(INDEXED_FORMAT.search(text.replace('%%', '')) for text, _ in (english, turkish))
+    en = format_arguments(english[0]) if indexed or english[1] else []
+    tr = format_arguments(turkish[0]) if indexed or turkish[1] else []
     return en is not None and en == tr
 
 

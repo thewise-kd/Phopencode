@@ -474,6 +474,9 @@ class PasswordAssignments(GitRepoCase):
 
     def test_workflow_options_and_indented_scalars_cannot_hide_literals(self):
         for path, content, line in (
+            ('ci.yml', f"steps:\n  - run: 'echo ok' # db_{PASSWORD}={REAL_VALUE}", 2),
+            ('data.yml', f'clientSecret:\n  - "prod: {REAL_VALUE}"', 1),
+            ('data.yml', f"clientSecret:\n  - 'prod: {REAL_VALUE}'", 1),
             ('ci.yml', f"- run: 'db_{PASSWORD}={REAL_VALUE}'", 1),
             ('ci.yml', f'run: |\n  client --{PASSWORD}=${{1}}"{REAL_VALUE}"', 2),
             ('ci.yml', f'run: |\n  client --{PASSWORD}=$(cat file){REAL_VALUE}', 2),

@@ -59,6 +59,9 @@ class KeyParity(TempRepoCase):
         self.write(f"{VALUES_TR}/{name}", turkish)
 
     def test_literal_percentages_and_escaped_backslashes(self):
+        self.write_pair(resources(string('chat_form_item', '100% complete', ' formatted="false"')),
+                        resources(string('chat_form_item', 'Tamamlandı')))
+        self.assert_clean()
         self.write_pair(resources(string('chat_form_item', '100% native')),
                         resources(string('chat_form_item', 'Tamamen yerel')))
         self.assert_clean()
@@ -96,7 +99,8 @@ class KeyParity(TempRepoCase):
         for en, tr in (('%1$s', ''), ('', '%d'), ('%1$s', '%2$s'), ('%d', '%s'),
                        ('%d %s', '%s %d'), ('%1$s %1$s', '%1$s'), ('%1$tY', '%1$tm'),
                        ('%1$d%%', '%1$d%'), (r'\u00251$s', r'\u00251$d'),
-                       ('Ready', 'Hazır %1$q'), ('%1$d%%', '%1$d%0%'), ('%1$d%n', '%1$d%2n')):
+                       ('Ready', 'Hazır %1$q'), ('Ready', 'Hazır %1$2n'), ('Ready', 'Hazır %1$0%'),
+                       ('%1$d%%', '%1$d%0%'), ('%1$d%n', '%1$d%2n')):
             with self.subTest(en=en, tr=tr):
                 self.write_pair(resources(string('chat_form_item', en)), resources(string('chat_form_item', tr)))
                 self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')

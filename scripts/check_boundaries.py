@@ -368,7 +368,7 @@ def plain_yaml_values(body):
     items = re.split(r'(?m)^[ \t]*-[ \t]+', value) if re.match(r'-\s', value) else [value]
     for item in items:
         item = item.strip()
-        if re.match(r'''["']?[\w.-]+["']?:\s''', item):
+        if re.match(r'''(["']?)[\w.-]+\1:\s''', item):
             continue
         if len(item) >= 2 and item[0] in ('"', "'") and item[-1] == item[0]:
             item = item[1:-1]
@@ -438,8 +438,10 @@ def find_heuristic_secrets(text, path):
                     yield cursor + offset, message
                 start = header.end()
                 if header['inline'] is not None:
-                    wrapper = re.fullmatch(r'''(["'])(.*)\1(?:[ \t]+#[^\n]*)?\s*''', body)
+                    wrapper = re.fullmatch(r'''(["'])(.*?)\1(?:[ \t]+#[^\n]*)?\s*''', body)
                     if wrapper:
+                        # Leave any trailing comment for the ordinary config scan.
+                        end = start + wrapper.end(2) + 1
                         body = wrapper[2]
                         start += 1
                 for offset, message in find_assignments(body, path, workflow_run=True):
