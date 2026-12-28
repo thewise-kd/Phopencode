@@ -115,19 +115,21 @@ internal class TinkSecretStore(
 
         // Inspect each directory itself, never the target of a substituted link. This store's
         // writes and temporary files are protected by the same mutex as this whole operation.
-        fun directory(path: Path): Boolean = try {
-            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).isDirectory
+        fun attributes(path: Path): BasicFileAttributes? = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         } catch (_: NoSuchFileException) {
-            false
+            null
         }
 
         attempt { masterKey.delete() }
         attempt {
             val base = root.toPath()
-            if (!directory(base)) {
+            val rootAttributes = attributes(base) ?: return@attempt
+            if (rootAttributes.isSymbolicLink) {
                 Files.deleteIfExists(base)
                 return@attempt
             }
+            if (!rootAttributes.isDirectory) throw IOException("Secret store root is not a directory")
             attempt { Files.deleteIfExists(keysetFile.toPath()) }
             attempt {
                 Files.newDirectoryStream(base, "$KEYSET_FILE*$TEMP_SUFFIX").use { orphans ->
@@ -136,7 +138,7 @@ internal class TinkSecretStore(
             }
             val entries = entriesDir.toPath()
             attempt {
-                if (directory(entries)) Files.newDirectoryStream(entries).use { children ->
+                if (attributes(entries)?.isDirectory == true) Files.newDirectoryStream(entries).use { children ->
                     for (path in children) attempt { Files.deleteIfExists(path) }
                 }
             }
