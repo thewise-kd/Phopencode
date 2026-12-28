@@ -1195,6 +1195,13 @@ class NetworkRules(AuditCase):
             for line in (1, 2):
                 self.assert_problem(f'helper/notifyd/{module}.py:{line}', 'network module', result)
 
+    def test_web_data_wipe_is_not_another_link_opener(self):
+        wipe = f'app/{KT}/di/AppModules.kt'
+        self.track(wipe, 'import android.webkit.WebView\nfun clear(context: Context) {\n'
+                         '    val view = WebView(context)\n    view.clearCache(true)\n'
+                         '    view.loadUrl(serverUrl)\n    view.destroy()\n}\n')
+        self.assert_problem(f'{wipe}:5', 'WebView')
+
     def test_cleartext_by_default_is_reported(self):
         self.track(
             "app/src/main/res/xml/network_security_config.xml",

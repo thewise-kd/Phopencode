@@ -364,9 +364,16 @@ def run_git(directory, *arguments):
 
 def check_add(directory, arguments):
     """Blocks secrets and returns the paths this git add would stage."""
-    for option in arguments:
+    for index, option in enumerate(arguments):
         if option == "--":
             break
+        # The hook sees the tool event on stdin, not the pathspec stream Git will read.
+        name, equals, value = option.partition("=")
+        if name.startswith("--") and "--pathspec-from-file".startswith(name):
+            if not equals and index + 1 < len(arguments):
+                value = arguments[index + 1]
+            if value == "-":
+                deny("cannot check a git add pathspec read from stdin; use a regular file.")
         # Git accepts abbreviated long options. The probe must never update the index.
         if option.startswith("--no-") and "--no-dry-run".startswith(option):
             deny("cannot cancel `git add --dry-run` during the staging check.")

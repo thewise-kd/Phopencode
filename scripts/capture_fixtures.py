@@ -1400,6 +1400,15 @@ def record_into(base, work_root, binary, output, selected):
         secrets=[server.password], run_start_ms=started, run_end_ms=int(time.time() * 1000),
         username=identity["username"], hostname=identity["hostname"],
         ports=[server.port, server.backend_port])
+    # Reject links before mkdir, write_text or write_flow's directory replacement.
+    if any(path.is_symlink() for path in (*reversed(output.parents), output)):
+        print("refusing a symbolic link in the fixture output path")
+        return 1
+    if output.exists():
+        _, problems = _tree_files(output)
+        if problems:
+            print("refusing to replace an unsafe fixture tree")
+            return 1
     output.mkdir(parents=True, exist_ok=True)
     (output / "spec").mkdir(exist_ok=True)
     (output / "spec/openapi.json").write_text(masker.mask_static(spec), encoding="utf-8")
@@ -1951,6 +1960,17 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(record(self.args), 0)
         self.assert_empty()
 
+    def test_linked_output_is_refused_before_replacing_any_files(self):
+        self.fake_run()
+        target = self.work.parent / 'target'
+        target.mkdir()
+        manifest = target / 'manifest.json'
+        manifest.write_text('original')
+        Path(self.args.output).symlink_to(target)
+        self.assertEqual(record(self.args), 1)
+        self.assertEqual(manifest.read_text(), 'original')
+        self.assertFalse((target / 'spec').exists())
+
     def test_failure_at_each_stage(self):
         stages = {"wait_ready": mock.MagicMock(side_effect=RuntimeError("boot")),
                   "run_flows": mock.MagicMock(side_effect=RuntimeError("flows")),
@@ -2045,6 +2065,19 @@ class CheckRunTests(unittest.TestCase):
         shutil.rmtree(self.output / "text")
         (self.output / ".gitkeep").write_text("")
         self.assert_fails("no recorded flows")
+
+    def test_combined_mode_requires_a_recording_and_successful_self_tests(self):
+        args = ['--check', '--self-test', '--output', str(self.output)]
+        with mock.patch.object(sys.modules[__name__], 'self_test', return_value=0) as tests, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 1)  # Missing manifest
+            (self.output / 'manifest.json').write_text('{}')
+            self.assertEqual(main(args), 0)
+            tests.return_value = 1
+            self.assertEqual(main(args), 1)
+            tests.return_value = 0
+            shutil.rmtree(self.output / 'text')
+            self.assertEqual(main(args), 1)
 
     def test_output_that_is_a_file_fails(self):
         target = self.folder / "plain"
@@ -2167,10 +2200,15 @@ def main(argv=None):
     parser.add_argument("--work-dir", default=None, help="parent of the temporary run folder")
     parser.add_argument("--binary", default=None, help="opencode binary")
     args = parser.parse_args(argv)
+    if args.check:
+        result = run_check(args.output)
+        if result or not args.self_test:
+            return result
+        if not (Path(args.output) / "manifest.json").is_file():
+            print("missing fixture manifest.json")
+            return 1
     if args.self_test:
         return self_test()
-    if args.check:
-        return run_check(args.output)
     if NETNS_MARKER not in os.environ:
         in_empty_netns(argv)
     try:

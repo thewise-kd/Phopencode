@@ -117,16 +117,21 @@ _DELIMITED_VALUE = r"""(?:\$?\{\{[^\n]*?\}\}|\$\{[^{}\n]*\}|<[^<>\n]*>)(?=[\s"';
 SHELL_ASSIGNMENT = re.compile(
     r"(?<![\w-])[A-Z0-9_]*"
     r"(PASSWORD|PASSWD|PASSPHRASE|SECRET|API_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|PRIVATE_?KEY|NTFY_?TOPIC)"
-    r"=(?:\\\r?\n)*(" + _DELIMITED_VALUE + r"""|[^\s"';]+)""",
+    r"=(?:\\\r?\n)*(" + _DELIMITED_VALUE + r"""|(?:\\\r?\n|[^\s"';])+)""",
     re.M,
 )
 MIXED_SHELL_ASSIGNMENT = re.compile(SHELL_ASSIGNMENT.pattern, re.I | re.M)
 EXPORTED_ASSIGNMENT = re.compile(r"\bexport[ \t]+" + SHELL_ASSIGNMENT.pattern, re.I | re.M)
 SHELL_SUFFIXES = {'.sh', '.bash', '.zsh', '.ksh'}
+POSITIONAL_PARAMETER = re.compile(r"\$\{[0-9]+\}")
 CONFIG_ASSIGNMENT = re.compile(
-    rf"({_KEYWORD})\s*([:=]){_VALUE_SPACE}(?:[|>][-+]?[ \t]*\r?\n[ \t]+)?("
+    rf"({_KEYWORD})[ \t]*([:=])[ \t]*(?:\\\r?\n[ \t]*)*("
     + _DELIMITED_VALUE + r"""|[^\s"'#]+)""",
     re.I | re.M,
+)
+YAML_HEADER = re.compile(
+    rf'''^(?P<indent> *(?:- +)?)["']?(?:[\w-]*(?P<keyword>{_KEYWORD})|run)["']?:[ \t]*'''
+    r'(?:[|>][-+0-9]*)?[ \t]*(?:#[^\n]*)?\r?\n', re.I | re.M,
 )
 YAML_SUFFIXES = {".yml", ".yaml"}
 CONFIG_SUFFIXES = YAML_SUFFIXES | {".properties", ".env", ".ini", ".conf", ".cfg", ".toml"}
@@ -331,13 +336,18 @@ def may_hold_shell(path):
     return Path(path).suffix in YAML_SUFFIXES or not is_config_file(path)
 
 
-def is_shell_statement(keyword, text, value_start, path):
-    """Tells whether `keyword` is assigned the way a shell does, with no spaces."""
-    return (
-        may_hold_shell(path)
-        and text[value_start - 2 : value_start] == '="'
-        and (keyword.isupper() or Path(path).suffix in SHELL_SUFFIXES)
-    )
+def yaml_blocks(text):
+    """Yield the indented text of credential scalars and workflow run blocks."""
+    for header in YAML_HEADER.finditer(text):
+        end = header.end()
+        indent = ' ' * (len(header['indent']) + 1)
+        while end < len(text):
+            next_line = text.find('\n', end)
+            next_line = len(text) if next_line < 0 else next_line + 1
+            if not text.startswith(indent, end) and text[end:next_line].strip():
+                break
+            end = next_line
+        yield header, end
 
 
 def has_key_body(window):
@@ -383,7 +393,33 @@ def find_heuristic_secrets(text, path):
     for match in NTFY_LINK.finditer(text):
         if not is_placeholder(match.group(1)):
             yield match.start(), f"ntfy subscription link with a real topic: {PLACEHOLDER_ADVICE}"
-    shell_script = Path(path).suffix in SHELL_SUFFIXES or re.match(r'#![^\n]*\b(?:ba|da|z|k)?sh\b', text)
+    if Path(path).suffix in YAML_SUFFIXES:
+        # Scan shell blocks as scripts rather than as config, retaining physical offsets.
+        cursor = 0
+        for header, end in yaml_blocks(text):
+            if header.start() < cursor:
+                continue
+            body = text[header.end():end]
+            if header['keyword']:
+                if not is_placeholder(body):
+                    yield header.start(), assignment_message(header['keyword'])
+            else:
+                for offset, message in find_assignments(text[cursor:header.end()], path):
+                    yield cursor + offset, message
+                for offset, message in find_assignments(body, path, workflow_run=True):
+                    yield header.end() + offset, message
+                cursor = end
+        for offset, message in find_assignments(text[cursor:], path):
+            yield cursor + offset, message
+    else:
+        yield from find_assignments(text, path)
+    for match in IP_ADDRESS.finditer(text):
+        if is_server_address(match.group(1)):
+            yield match.start(1), "literal server address: use a reserved documentation address"
+
+
+def find_assignments(text, path, workflow_run=False):
+    shell_script = workflow_run or Path(path).suffix in SHELL_SUFFIXES or re.match(r'#![^\n]*\b(?:ba|da|z|k)?sh\b', text)
     quoted = SHELL_QUOTED_ASSIGNMENT if shell_script else QUOTED_ASSIGNMENT
     for match in quoted.finditer(text):
         keyword = match.group(1)
@@ -401,12 +437,14 @@ def find_heuristic_secrets(text, path):
             if close != -1:
                 value = text[end + 1:close]
                 end = close + 3
+        word_ended = QUOTED_WORD_END.match(text, end) is not None
         computed = (
             double_quoted
-            and is_shell_statement(keyword, text, match.start(2), path)
-            and is_command_substitution(text, match.start(2), '"')
+            and may_hold_shell(path) and (shell_script or keyword.isupper())
+            and re.fullmatch(r'=(?:\\\r?\n)*"', text[match.end(1):match.start(2)])
+            and (is_command_substitution(text, match.start(2), '"')
+                 or (shell_script and POSITIONAL_PARAMETER.fullmatch(value) and word_ended))
         )
-        word_ended = QUOTED_WORD_END.match(text, end) is not None
         if not computed and not (word_ended and is_placeholder(value)):
             yield match.start(), assignment_message(keyword)
     # Lowercase keyword arguments in source code are often expressions, not shell values.
@@ -414,22 +452,23 @@ def find_heuristic_secrets(text, path):
     for pattern in assignments:
         for match in pattern.finditer(text):
             computed = is_command_substitution(text, match.start(2))
-            if not computed and not is_placeholder(match.group(2)):
+            value = re.sub(r'\\\r?\n', '', match.group(2))
+            if (shell_script and POSITIONAL_PARAMETER.fullmatch(value)
+                    and (match.end() == len(text) or text[match.end()] in SHELL_WORD_END + '\n')):
+                continue
+            if not computed and not is_placeholder(value):
                 yield match.start(), assignment_message(match.group(1))
     if is_config_file(path):
         for match in CONFIG_ASSIGNMENT.finditer(text):
             keyword, _separator, value = match.groups()
             # A shell statement in a config file, such as a workflow's `run:` line.
-            shell = (
-                may_hold_shell(path) and text[match.start(3) - 1] == "=" and keyword.isupper()
-            )
+            if workflow_run and text[match.start(3) - 1] == "=":
+                continue  # already scanned as a shell assignment
+            shell = may_hold_shell(path) and text[match.start(3) - 1] == "=" and keyword.isupper()
             if shell and is_command_substitution(text, match.start(3)):
                 continue
             if not is_placeholder(value):
                 yield match.start(), assignment_message(keyword)
-    for match in IP_ADDRESS.finditer(text):
-        if is_server_address(match.group(1)):
-            yield match.start(1), "literal server address: use a reserved documentation address"
 
 
 def scan_secrets(path, data):

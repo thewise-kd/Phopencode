@@ -46,8 +46,9 @@ COMPOSE_PACKAGES = (
 )
 ALLOW_COMMENT = re.compile(r"strings-ok:\s*\S")
 FORMAT_SPECIFIER = re.compile(
-    r"%(?:(\d+)\$)?([-#+ 0,(<]*\d*(?:\.\d+)?)([tT][a-zA-Z]|[a-zA-Z%])"
+    r"%(?:(\d+)\$)?([-#+ 0,(<]*\d*(?:\.\d+)?)([tT][HIklMSLNpzZsQBbhAaCYyjmdeRTrDFc]|[bBhHsScCdoxXeEfgGaA%n])"
 )
+RESOURCE_ESCAPE = re.compile(r"\\(?:\\|u([0-9a-fA-F]{4}))")
 
 # The argument index that holds user-visible text in calls that take it by position.
 POSITIONAL_TEXT = {
@@ -140,6 +141,8 @@ def is_shipped(relative_parts):
 
 def format_arguments(text):
     """Resolve Java Formatter's independent implicit, explicit and previous argument indices."""
+    # Android interprets Unicode escapes after XML parsing; a doubled slash is literal.
+    text = RESOURCE_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else '\\', text)
     arguments = []
     implicit, previous = 0, '0'
     for explicit, flags, conversion in FORMAT_SPECIFIER.findall(text):
@@ -150,6 +153,9 @@ def format_arguments(text):
                 implicit += 1
             previous = explicit or str(implicit)
         arguments.append((previous, flags.replace('<', ''), conversion))
+    # Plain prose may contain a percent. Once arguments are used every % must parse.
+    if arguments and '%' in FORMAT_SPECIFIER.sub('', text):
+        return None
     return sorted(arguments)
 
 
@@ -162,16 +168,18 @@ def parse_resources(path):
     depth = 0
     is_resources = False
     current = None
+    formatted = False
     item = None
     chunks = []
     parser = xml.parsers.expat.ParserCreate()
 
     def start(name, attributes):
-        nonlocal depth, is_resources, current, item
+        nonlocal depth, is_resources, current, item, formatted
         if depth == 0:
             is_resources = name == "resources"
         elif depth == 1 and is_resources and name in STRING_ELEMENTS and "name" in attributes:
             translatable = attributes.get("translatable", "true") != "false"
+            formatted = attributes.get("formatted", "true") != "false"
             current = Resource(name, attributes["name"], parser.CurrentLineNumber, translatable, {})
             found.append(current)
             if name == 'string':
@@ -188,7 +196,7 @@ def parse_resources(path):
         nonlocal depth, current, item
         depth -= 1
         if current and item is not None and depth == (1 if current.element == 'string' else 2):
-            current.formats[item] = format_arguments(''.join(chunks))
+            current.formats[item] = format_arguments(''.join(chunks)) if formatted else []
             chunks.clear()
             item = None
         if depth == 1:
@@ -273,9 +281,16 @@ def check_pair(file_name, english, turkish, english_name, turkish_name, problems
             problems.append(
                 (turkish_name, resource.line, f'key {resource.name} is translatable="false" in {ENGLISH}/')
             )
-        elif any(resource.formats.get(key, []) != counterpart.formats.get(key, [])
-                 for key in resource.formats.keys() | counterpart.formats.keys()):
-            problems.append((turkish_name, resource.line, f"format specifiers differ from {ENGLISH}/ for {resource.name}"))
+        else:
+            for key in resource.formats.keys() | counterpart.formats.keys():
+                # Android falls back to 'other' for an absent plural quantity. Arrays
+                # have integer positions only, so a missing item has no arguments.
+                en = counterpart.formats.get(key, counterpart.formats.get('other', []))
+                tr = resource.formats.get(key, resource.formats.get('other', []))
+                if en is None or tr is None or en != tr:
+                    problems.append((turkish_name, resource.line,
+                                     f"invalid or mismatched format specifiers for {resource.name}"))
+                    break
 
 
 def check_res_directory(res, root, problems):
@@ -497,6 +512,7 @@ class Frame:
         self.argument = None
         self.at_start = True
         self.template_target = None
+        self.in_template = False
 
     def grouped(self):
         """Returns the frame of a grouping `(`, which passes text to the same target."""
@@ -504,6 +520,7 @@ class Frame:
         frame.index = self.index
         frame.argument = self.argument
         frame.at_start = False
+        frame.in_template = self.in_template
         return frame
 
 
@@ -595,7 +612,11 @@ def text_target(tokens, index, frame):
     """Returns what the string at `index` is passed to, or None if it is not UI text."""
     before = tokens[index - 1].code if index else ""
     after = tokens[index + 1].code if index + 1 < len(tokens) else ""
-    if before in ("==", "!=") or after in ("==", "!="):
+    if frame.in_template and before == '=' and index >= 3 and tokens[index - 3].code in ('val', 'var'):
+        return None
+    if before in ("==", "!=", "in") or after in ("==", "!=", "in", "->"):
+        return None
+    if after == '!' and index + 2 < len(tokens) and tokens[index + 2].code == 'in':
         return None
     if frame.bracket == "{":
         if (
@@ -621,14 +642,31 @@ def text_target(tokens, index, frame):
     return None
 
 
+def conditional_block(tokens, index):
+    """Is this brace a result block of an if/when, rather than a trailing lambda?"""
+    if tokens[index - 1].code in ('else', 'when', '->'):
+        return True
+    if tokens[index - 1].code != ')':
+        return False
+    depth = 0
+    for i in range(index - 1, 0, -1):
+        depth += (tokens[i].code == ')') - (tokens[i].code == '(')
+        if not depth:
+            return tokens[i - 1].code in ('if', 'when')
+    return False
+
+
 def open_frame(tokens, index, enclosing):
     bracket = tokens[index].code
     previous = tokens[index - 1] if index else None
     if bracket == '${':
         frame = enclosing.grouped()
+        frame.in_template = True
         if enclosing.bracket == '{':
             frame.argument = enclosing.template_target
         return frame
+    if bracket == '{' and enclosing.in_template and conditional_block(tokens, index):
+        return enclosing.grouped()
     if (
         bracket == "("
         and enclosing.bracket == "("

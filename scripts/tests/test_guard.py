@@ -107,6 +107,16 @@ class GitLocationTest(GuardCase):
         self.assert_blocked('git add --no-dry-run new.txt', fragment='dry-run')
         self.git('diff', '--cached', '--exit-code')
 
+    def test_only_file_backed_pathspecs_can_be_verified(self):
+        self.write('notifyd.json', '{}')
+        for flag in ('--pathspec-from-file=-', '--pathspec-from-file -', '--pathspec-from=-', '--pathspec-f -'):
+            with self.subTest(flag=flag):
+                self.assert_blocked(f'echo notifyd.json | git add {flag}', fragment='pathspec')
+        self.write('paths', 'README.md\n')
+        self.assert_allowed('git add --pathspec-from-file=paths')
+        self.write('paths', 'notifyd.json\n')
+        self.assert_blocked('git add --pathspec-from-file paths', fragment='notifyd.json')
+
     def test_sensitive_json_is_blocked_for_writes_and_git(self):
         for name in ('notifyd.json', 'google-services.json'):
             path = 'nested/' + name

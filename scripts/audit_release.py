@@ -2098,6 +2098,17 @@ def audit_preview_bridge(path, code, neighbours=()):
     return problems
 
 
+def audit_wipe_webview(code):
+    """The wipe's temporary WebView may only clear its caches and be destroyed."""
+    reviewed = re.compile(
+        r"^[ \t]*(?:import android\.webkit\.WebView|val view = WebView\(context\))[ \t]*$"
+        r"|\bview\s*\.\s*(?:clearCache\(true\)|clearSslPreferences\(\)|destroy\(\))", re.M
+    )
+    remaining = reviewed.sub(lambda m: blank(m.group()), code)
+    for match in re.finditer(r"\b(?:WebView|view)\b", remaining):
+        yield f"{WEB_DATA_WIPE}:{line_of(code, match.start())}: WebView use outside reviewed cache cleanup"
+
+
 def audit_app_network(root, files, test_support):
     problems = []
     for path in files:
@@ -2106,6 +2117,8 @@ def audit_app_network(root, files, test_support):
         suffix = PurePosixPath(path).suffix
         if suffix in (".kt", ".java"):
             code = source_view(root, path, keep_strings=False)
+            if path == WEB_DATA_WIPE:
+                problems.extend(audit_wipe_webview(code))
             if not listed(path, NETWORK_CODE):
                 for match in NETWORK_API.finditer(code):
                     problems.append(

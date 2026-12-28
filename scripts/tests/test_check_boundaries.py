@@ -450,15 +450,39 @@ class NtfyTopics(GitRepoCase):
 class PasswordAssignments(GitRepoCase):
     script = "check_boundaries.py"
 
+    def test_empty_values_do_not_consume_the_next_key(self):
+        self.track('.env.example', f'DB_{PASSWORD.upper()}=\nDB_HOST=localhost\n')
+        self.track('app.yml', f'{PASSWORD}:\nhost: localhost\n')
+        self.assert_clean()
+
+    def test_shell_runtime_values_are_not_literals(self):
+        for value in ('\\\n"$(openssl rand -hex 32)"', '${1}', '"${12}"'):
+            self.track('start.sh', f'db_{PASSWORD}={value}\n')
+            self.assert_clean()
+        self.track('ci.yml', f'run: |\n  export db_{PASSWORD}=${{1}}\n')
+        self.assert_clean()
+
+    def test_run_block_does_not_hide_neighboring_config_or_joined_words(self):
+        self.track('ci.yml', f'- run: |\n    db_{PASSWORD}=${{1}}"{REAL_VALUE}"\n'
+                             f'  env:\n    db_{PASSWORD}: {REAL_VALUE}\n')
+        result = self.check()
+        for number in (2, 4):
+            self.assert_problem(f'ci.yml:{number}', 'hard-coded', result)
+
     def test_lowercase_shell_and_multiline_assignments_are_redacted(self):
         for path, assignment in (
             ('start.sh', f'export db_{PASSWORD}={REAL_VALUE}'),
             ('guide.md', f'export db_{PASSWORD}={REAL_VALUE}'),
             ('start.sh', f'{PASSWORD}=\\\n{REAL_VALUE}'),
+            ('start.sh', f'db_{PASSWORD}=ab\\\n{REAL_VALUE}'),
+            ('start.sh', f'db_{PASSWORD}=${{1}}{REAL_VALUE}'),
+            ('start.sh', f'db_{PASSWORD}=${{1:-{REAL_VALUE}}}'),
             ('start.sh', f'{PASSWORD}="\n{REAL_VALUE}\n"'),
             ('ci.yml', f'run: client_api_key={REAL_VALUE}'),
             ('settings.yml', f'{PASSWORD}:\n  {REAL_VALUE}'),
             ('settings.yml', f'{PASSWORD}: |-\n  {REAL_VALUE}'),
+            ('settings.yml', f'{PASSWORD}: >-\n  my private {REAL_VALUE}'),
+            ('settings.yml', f'{PASSWORD}: |\n  my\n  {REAL_VALUE}'),
             ('Main.kt', f'val {PASSWORD}: String =\n    "{REAL_VALUE}"'),
             ('Main.kt', f'val {PASSWORD} = """\n{REAL_VALUE}\n"""'),
             ('data.json', f'"{PASSWORD}":\n  "{REAL_VALUE}"'),
@@ -469,6 +493,12 @@ class PasswordAssignments(GitRepoCase):
                 self.assert_problem(f'{path}:2', 'hard-coded', result)
                 self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
                 self.track(path, '')
+
+    def test_multiline_quoted_workflow_secret_is_reported_on_the_assignment(self):
+        self.track('ci.yaml', f'- run: |\n    export db_{PASSWORD}="\n    {REAL_VALUE}"\n')
+        result = self.check()
+        self.assert_problem('ci.yaml:2', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
     def test_quoted_assignments_are_reported_without_echoing_the_value(self):
         for line in (

@@ -58,9 +58,29 @@ class KeyParity(TempRepoCase):
         self.write(f"{VALUES}/{name}", english)
         self.write(f"{VALUES_TR}/{name}", turkish)
 
+    def test_literal_percentages_and_escaped_backslashes(self):
+        self.write_pair(
+            resources(string('chat_form_item', '100% complete', ' formatted="false"'),
+                      string('chat_form_literal', r'\\u00251$s')),
+            resources(string('chat_form_item', '%100 tamamlandı', ' formatted="false"'),
+                      string('chat_form_literal', r'\\u00251$d')),
+        )
+        self.assert_clean()
+
+    def test_missing_quantity_uses_other_format(self):
+        def plural(items):
+            return resources(f'<plurals name="chat_form_items">{items}</plurals>')
+        other = '<item quantity="other">%1$d</item>'
+        en = plural('<item quantity="one">%1$d</item>' + other)
+        self.write_pair(en, plural(other))
+        self.assert_clean()
+        self.write_pair(en, plural(other.replace('$d', '$s')))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
     def test_format_parity_checks_index_conversion_and_count(self):
         for en, tr in (('%1$s', ''), ('', '%d'), ('%1$s', '%2$s'), ('%d', '%s'),
-                       ('%d %s', '%s %d'), ('%1$s %1$s', '%1$s'), ('%1$tY', '%1$tm')):
+                       ('%d %s', '%s %d'), ('%1$s %1$s', '%1$s'), ('%1$tY', '%1$tm'),
+                       ('%1$d%%', '%1$d%'), (r'\u00251$s', r'\u00251$d')):
             with self.subTest(en=en, tr=tr):
                 self.write_pair(resources(string('chat_form_item', en)), resources(string('chat_form_item', tr)))
                 self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
@@ -350,6 +370,8 @@ class HardCodedText(TempRepoCase):
         "escaped turkish text": 'Text("G\\u00f6nder")',
         "template with words": 'Text("Hello $name")',
         "template fallback": 'Text("${name ?: "Unnamed"}")',
+        "template if blocks": 'Text("${if (ready) { "Send" } else { "Wait" }}")',
+        "template when block": 'Text("${when (n) { 0 -> { "Send" }; else -> name }}")',
         "nested template": 'Text("""${"${ /* } */ "Send" }"}""")',
         "inside template call": 'val x = "${Text("Send")}"',
         "template in semantics": 'Box(Modifier.semantics { contentDescription = "${"Back"}" })',
@@ -389,6 +411,11 @@ class HardCodedText(TempRepoCase):
         "only a template": 'Text("$name")',
         "template argument": 'Text("${name.removePrefix("chat/")}")',
         "template comparison": 'Text("${if (name == "chat") a else b}")',
+        "membership": 'Text("${"admin" in roles}")',
+        "negative membership": 'Text("${"admin" !in roles}")',
+        "when selector": 'Text("${when (n) { "x" -> name; else -> name.removePrefix("chat/") }}")',
+        "nested calls in branch": 'Text("${if (ready) { get("key") } else { name }}")',
+        "branch local": 'Text("${if (ready) { val tag = "item"; name } else { name }}")',
         "templates and punctuation": 'Text("${name.length} / $name")',
         "escapes": 'Text("\\n")',
         "format string": 'Text("%d".format(name.length))',
