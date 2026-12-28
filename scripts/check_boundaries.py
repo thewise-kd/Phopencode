@@ -132,6 +132,7 @@ MIXED_SHELL_ASSIGNMENT = re.compile(
 )
 EXPORTED_ASSIGNMENT = re.compile(r"\bexport[ \t]+" + SHELL_ASSIGNMENT.pattern, re.I | re.M)
 SHELL_SUFFIXES = {'.sh', '.bash', '.zsh', '.ksh'}
+PROSE_SUFFIXES = {'.md', '.markdown', '.rst', '.txt'}
 POSITIONAL_PARAMETER = re.compile(r"\$\{[0-9]+\}")
 # Recognize adjacent simple expansions only. Quoting a literal, a default, or
 # a single-quoted variable must not exempt a partially computed shell word.
@@ -139,12 +140,13 @@ _REFERENCE = r'\$(?:[A-Za-z_]+|[0-9]|\{(?:[A-Za-z_]+|[0-9]+)\})'
 BARE_REFERENCES = re.compile(rf'(?:{_REFERENCE})+')
 REFERENCE_WORD = re.compile(rf'(?:{_REFERENCE}|"(?:{_REFERENCE})+")+')
 CONFIG_ASSIGNMENT = re.compile(
-    rf"({_KEYWORD})[ \t]*([:=])[ \t]*(?:\\\r?\n[ \t]*)*("
+    rf'''(?:["'][\w.-]*)?({_KEYWORD})[ \t]*([:=])[ \t]*(?:\\\r?\n[ \t]*)*('''
     + _DELIMITED_VALUE + r"""|[^\s"'#]+)""",
     re.I | re.M,
 )
 # In a config scalar even a space before a redirect does not make it shell.
 CONFIG_REDIRECT = re.compile(r'[ \t]*[<>]')
+CONFIG_WORD_END = re.compile(r'[\s,\]}]|\Z')
 YAML_HEADER = re.compile(
     rf'''^(?P<indent> *(?:- +)?)["']?(?:[\w.-]*(?P<keyword>{_KEYWORD})|run)["']?:[ \t]*'''
     r'(?:(?P<block>[|>][-+0-9]*)?[ \t]*(?:#[^\n]*)?\r?\n|(?P<inline>(?=\S)))', re.I | re.M,
@@ -374,7 +376,7 @@ def is_runtime_word(text, start, outer_quote):
 
 
 def assignment_matches(pattern, text, track_quotes, *, multiline=True):
-    """Track quotes up to each key; only scripts carry quotes across lines."""
+    """Track quotes up to each key, including multiline strings in source files."""
     cursor = 0
     quote = ""
     for match in pattern.finditer(text):
@@ -539,7 +541,7 @@ def find_assignments(text, path, workflow_run=False):
                      or re.match(r'#![^\n]*\b(?:ba|da|z|k)?sh\b', text) is not None)
     shell_script = script_syntax and not plain_config
     quoted = SHELL_QUOTED_ASSIGNMENT if script_syntax else QUOTED_ASSIGNMENT
-    for match, outer_quote in assignment_matches(quoted, text, script_syntax):
+    for match, outer_quote in assignment_matches(quoted, text, shell_script):
         keyword = match.group(1)
         double_quoted = match.group(2) is not None
         value = match.group(2) if double_quoted else match.group(3)
@@ -557,10 +559,12 @@ def find_assignments(text, path, workflow_run=False):
                 end = close + 3
         opening = match.start(2 if double_quoted else 3) - 1
         shell_equals = re.fullmatch(r'=(?:\\\r?\n)*', text[match.end(1):opening])
-        if script_syntax and shell_equals:
+        if plain_config and shell_equals:
+            word_ended = CONFIG_WORD_END.match(text, end) is not None
+        elif shell_script and shell_equals:
             # Shell punctuation such as '/' is part of the word, unlike prose.
             word_ended = complete_shell_value(text, end, outer_quote)
-            if shell_script and not outer_quote and is_runtime_word(text, opening, outer_quote):
+            if not outer_quote and is_runtime_word(text, opening, outer_quote):
                 continue
         else:
             word_ended = QUOTED_WORD_END.match(text, end) is not None
@@ -572,13 +576,14 @@ def find_assignments(text, path, workflow_run=False):
             and shell_equals
             and is_command_substitution(text, match.start(2), '"')
         )
-        if not computed and not (word_ended and is_placeholder(value, shell=script_syntax)):
+        if not computed and not (word_ended and is_placeholder(value, shell=shell_script)):
             yield match.start(), assignment_message(keyword)
     # Lowercase keyword arguments in source code are often expressions, not shell values.
-    assignments = (MIXED_SHELL_ASSIGNMENT,) if script_syntax else (SHELL_ASSIGNMENT, EXPORTED_ASSIGNMENT)
+    assignments = (MIXED_SHELL_ASSIGNMENT,) if shell_script else (SHELL_ASSIGNMENT, EXPORTED_ASSIGNMENT)
+    multiline = shell_script or Path(path).suffix.lower() not in PROSE_SUFFIXES
     shell_values = set()
     for pattern in assignments:
-        for match, outer_quote in assignment_matches(pattern, text, not plain_config, multiline=script_syntax):
+        for match, outer_quote in assignment_matches(pattern, text, not plain_config, multiline=multiline):
             shell_values.add(match.start(2))
             if workflow_run:
                 # Actions resolves its expressions before the shell sees quotes.
@@ -590,20 +595,30 @@ def find_assignments(text, path, workflow_run=False):
             if not config and not shell_script and not outer_quote and is_command_substitution(text, match.start(2)):
                 continue
             value = re.sub(r'\\\r?\n', '', match.group(2))
-            complete = not script_syntax or complete_shell_value(text, match.end(), outer_quote)
+            complete = not shell_script or complete_shell_value(text, match.end(), outer_quote)
             if shell_script and complete and POSITIONAL_PARAMETER.fullmatch(value):
                 continue
-            if not (complete and is_placeholder(value, shell=script_syntax)):
+            if shell_script:
+                # Decode spaces only after reading the entire word. Escaped '$'
+                # must remain distinguishable from an expansion.
+                value = value.replace('\\ ', ' ')
+            if not (complete and is_placeholder(value, shell=shell_script)):
                 yield match.start(), assignment_message(match.group(1))
     if config:
         for match, outer_quote in assignment_matches(CONFIG_ASSIGNMENT, text, workflow_run):
-            keyword, _separator, value = match.groups()
+            keyword, separator, value = match.groups()
             # A shell statement in a config file, such as a workflow's `run:` line.
             if workflow_run and match.start(3) in shell_values:
                 continue  # already scanned as a shell assignment
             if workflow_run and text[match.start(3) - 1] == "=" and is_runtime_word(text, match.start(3), outer_quote):
                 continue
-            if not is_placeholder(value) or (plain_config and CONFIG_REDIRECT.match(text, match.end())):
+            end = match.end()
+            if plain_config and separator == '=' and text.startswith(('"', "'"), end):
+                # A quote may end a whole key=value scalar, not start a suffix.
+                if text[match.start()] != text[end] or not CONFIG_WORD_END.match(text, end + 1):
+                    yield match.start(), assignment_message(keyword)
+                    continue
+            if not is_placeholder(value) or (plain_config and CONFIG_REDIRECT.match(text, end)):
                 yield match.start(), assignment_message(keyword)
 
 

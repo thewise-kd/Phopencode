@@ -486,6 +486,12 @@ class PasswordAssignments(GitRepoCase):
                    f'export DB_{PASSWORD.upper()}=$(seed)\nexport db_{PASSWORD}=$(seed)\n```\n')
         self.assert_clean()
 
+    def test_multiline_source_templates_keep_literal_command_text(self):
+        self.track('settings.py', f"settings = '''[db]\nDB_{PASSWORD.upper()}=$({REAL_VALUE})\n'''\n")
+        result = self.check()
+        self.assert_problem('settings.py:2', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
     def test_whole_quoted_workflow_options_require_a_complete_actions_reference(self):
         ref = '${{ secrets.DB_PASSWORD }}'
         option = f'--{PASSWORD}='
@@ -509,13 +515,23 @@ class PasswordAssignments(GitRepoCase):
             self.assert_problem(f'ci.yml:{line + 1}', 'hard-coded', result)
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
+    def test_shell_escaped_spaces_in_placeholder_words(self):
+        self.track('start.sh', f'db_{PASSWORD}=my\\ {PASSWORD}\ndb_{PASSWORD}="my {PASSWORD}"\n'
+                   f'db_{PASSWORD}=my\\ {PASSWORD}{REAL_VALUE}\ndb_{PASSWORD}=\\$VALUE\n')
+        result = self.check()
+        for line in (1, 2):
+            self.assertNotIn(f'start.sh:{line}:', result.stdout)
+        for line in (3, 4):
+            self.assert_problem(f'start.sh:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
     def test_unbraced_shell_positionals_are_one_digit(self):
         option = f'client --{PASSWORD}='
         self.track('start.sh', f'{option}$1>result.txt\n{option}$9<input.txt\n'
                    f'{option}$12>result.txt\n{option}$1{REAL_VALUE}>result.txt\n'
-                   f'{option}$12\n{option}="$12"\n')
+                   f'{option}$12\n{option}"$12"\n{option}"$1"\n')
         result = self.check()
-        for line in (1, 2):
+        for line in (1, 2, 7):
             self.assertNotIn(f'start.sh:{line}:', result.stdout)
         for line in (3, 4, 5, 6):
             self.assert_problem(f'start.sh:{line}', 'hard-coded', result)
@@ -600,6 +616,23 @@ class PasswordAssignments(GitRepoCase):
         for line in (2, 4, 5, 6, 7):
             self.assert_problem(f'.env:{line}', 'hard-coded', result)
         self.assert_problem('data.yml:2', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_yaml_shebang_does_not_change_scalar_boundaries(self):
+        key = f'DB_{PASSWORD.upper()}'
+        entries = (f'- "{key}=${{DB_PASSWORD}}"\n'
+                   f"- '{key}=${{DB_PASSWORD}}'\n"
+                   f'- {key}="$VALUE"({REAL_VALUE})\n'
+                   f'- {key}=${{PREFIX}}"{REAL_VALUE}"\n'
+                   f'- {key}=${{PREFIX}}" {REAL_VALUE}"\n')
+        self.track('data.yml', '#!/bin/sh\n' + entries)
+        self.track('data.yaml', '# config\n' + entries)
+        result = self.check()
+        for path in ('data.yml', 'data.yaml'):
+            for line in (2, 3):
+                self.assertNotIn(f'{path}:{line}:', result.stdout)
+            for line in (4, 5, 6):
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
     def test_workflow_options_and_indented_scalars_cannot_hide_literals(self):
