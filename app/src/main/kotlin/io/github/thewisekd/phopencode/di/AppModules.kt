@@ -7,6 +7,8 @@ import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewDatabase
+import androidx.webkit.WebStorageCompat
+import androidx.webkit.WebViewFeature
 import io.github.thewisekd.phopencode.connection.RestoreConnection
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.feature.catalog.logic.contract.RegistryCatalog
@@ -63,14 +65,18 @@ val appModules: List<Module> = coreModules + featureModules
 internal class WipingSettingsRepository(
     val storage: SettingsRepository,
     private val guide: GuideReset,
-    private val cleanup: suspend () -> Unit,
+    private val cleanup: suspend (storageCleared: Boolean) -> Unit,
 ) : SettingsRepository by storage {
     private val mutex = Mutex()
 
     override suspend fun deleteAllData() = mutex.withLock {
         val failures = WipeFailures()
-        failures.attempt { storage.deleteAllData() }
-        failures.attempt { cleanup() }
+        var storageCleared = false
+        failures.attempt {
+            storage.deleteAllData()
+            storageCleared = true
+        }
+        failures.attempt { cleanup(storageCleared) }
         failures.report()
         guide.pending.value = true
     }
@@ -101,14 +107,17 @@ private class WipeFailures {
 /** All of these are the instances used by the screens and services, not new stores or queues. */
 internal suspend fun Koin.clearAppData(
     context: Context,
-    clearStorage: () -> Unit = { WebStorage.getInstance().deleteAllData() },
+    storageCleared: Boolean = true,
+    clearStorage: suspend () -> Unit = ::clearWebStorage,
 ) {
     val failures = WipeFailures()
     failures.attempt { (get<SkillCatalog>() as DefaultSkillCatalog).clear() }
     failures.attempt { (get<RegistryCatalog>() as DefaultRegistryCatalog).clear() }
     withContext(Dispatchers.IO) {
         failures.attempt { (get<NotificationAsks>() as FileNotificationAsks).clear() }
-        failures.attempt { get<RestoreConnection>().clearDisconnectRecord() }
+        // A saved activity may still point at a surviving profile. Keep the disconnect guard
+        // until a successful storage wipe proves there is nothing left to reconnect to.
+        if (storageCleared) failures.attempt { get<RestoreConnection>().clearDisconnectRecord() }
     }
     withContext(Dispatchers.Main.immediate) {
         // Picker callbacks and the service also run on main. Do not release a grant while an
@@ -119,8 +128,8 @@ internal suspend fun Koin.clearAppData(
                 ?: throw IOException("Transfer cleanup still pending")
             failures.releaseGrants(context.contentResolver)
         }
-        failures.clearWebData(context, clearStorage)
     }
+    failures.clearWebData(context, clearStorage)
     withContext(Dispatchers.IO) { failures.attempt { failures.clearCache(context.cacheDir.toPath()) } }
     failures.report()
 }
@@ -140,17 +149,44 @@ private fun WipeFailures.releaseGrants(resolver: ContentResolver) {
     }
 }
 
-/** No preview need be open: cookies, WebStorage and the HTTP cache outlive their view. */
-@Suppress("DEPRECATION")
-private suspend fun WipeFailures.clearWebData(context: Context, clearStorage: () -> Unit) {
-    attempt {
-        val cookies = CookieManager.getInstance()
-        val removed = CompletableDeferred<Unit>()
-        cookies.removeAllCookies { removed.complete(Unit) }
-        withTimeoutOrNull(CLEANUP_TIMEOUT_MS) { removed.await() } ?: throw IOException("Cookie removal still pending")
-        cookies.flush()
+internal suspend fun awaitWebDeletion(start: ((Boolean) -> Unit) -> Unit) {
+    val done = CompletableDeferred<Boolean>()
+    start { done.complete(it) }
+    if (withTimeoutOrNull(CLEANUP_TIMEOUT_MS) { done.await() } != true) {
+        throw IOException("Web storage deletion incomplete")
     }
-    attempt(clearStorage)
+}
+
+private suspend fun clearWebStorage() = awaitWebDeletion { completed ->
+    val storage = WebStorage.getInstance()
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
+        WebStorageCompat.deleteBrowsingData(storage) { completed(true) }
+    } else {
+        // Older providers have no completion callback. Check the origins they expose; the
+        // platform cannot attest that every DOM storage file has been flushed to disk.
+        storage.deleteAllData()
+        storage.getOrigins { completed(it != null && it.isEmpty()) }
+    }
+}
+
+/** No preview need be open: cookies, WebStorage and the HTTP cache outlive their view. */
+private suspend fun WipeFailures.clearWebData(context: Context, clearStorage: suspend () -> Unit) {
+    attempt {
+        val cookies = withContext(Dispatchers.Main.immediate) {
+            val manager = CookieManager.getInstance()
+            awaitWebDeletion { completed -> manager.removeAllCookies { completed(true) } }
+            manager
+        }
+        withContext(Dispatchers.IO) { cookies.flush() }
+    }
+    withContext(Dispatchers.Main.immediate) {
+        attempt { clearStorage() }
+        clearWebCache(context)
+    }
+}
+
+@Suppress("DEPRECATION")
+private fun WipeFailures.clearWebCache(context: Context) {
     attempt {
         val view = WebView(context)
         try {

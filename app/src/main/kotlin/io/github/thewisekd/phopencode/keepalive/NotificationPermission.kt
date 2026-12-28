@@ -62,8 +62,9 @@ class FileNotificationAsks(context: Context) : NotificationAsks {
 
     @Synchronized
     internal fun clear() {
-        asked = false
+        asked = null
         Files.deleteIfExists(file.toPath())
+        asked = false
     }
 
     internal companion object {

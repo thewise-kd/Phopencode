@@ -56,7 +56,7 @@ val storageModule: Module = module {
         val koin = getKoin()
         val context = androidContext()
         // Resolve feature singletons only at wipe time, never while building the storage graph.
-        WipingSettingsRepository(get<StorageRepositories>().settings, get()) { koin.clearAppData(context) }
+        WipingSettingsRepository(get<StorageRepositories>().settings, get()) { cleared -> koin.clearAppData(context, cleared) }
     }
     single<SshKeyIndex> { get<StorageRepositories>().keyIndex }
     single<RecentFoldersStore> { get<StorageRepositories>().recentFolders }

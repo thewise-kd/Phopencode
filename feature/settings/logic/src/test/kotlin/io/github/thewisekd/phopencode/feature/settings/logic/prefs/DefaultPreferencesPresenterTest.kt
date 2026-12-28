@@ -467,7 +467,7 @@ class DefaultPreferencesPresenterTest {
 
     @Test
     fun `leaving preferences during a confirmed wipe does not interrupt deletion or locale reset`() = runTest {
-        val settings = FakeSettings()
+        val settings = FakeSettings(AppSettings(language = AppLanguage.ENGLISH))
         val gate = CompletableDeferred<Unit>()
         settings.deleteGate = gate
         val owner = kotlinx.coroutines.CoroutineScope(coroutineContext + kotlinx.coroutines.Job())
@@ -479,7 +479,44 @@ class DefaultPreferencesPresenterTest {
         owner.cancel()
         gate.complete(Unit)
         runCurrent()
+        assertEquals(AppSettings(), settings.stored.value)
         assertEquals(listOf("disconnect", "deleteAllData", "apply(SYSTEM)"), calls)
+    }
+
+    @Test
+    fun `while cleanup runs navigation is blocked and a newer language choice wins across presenters`() = runTest {
+        val settings = FakeSettings(AppSettings(language = AppLanguage.ENGLISH))
+        val (first, events) = loaded(settings)
+        val gate = CompletableDeferred<Unit>()
+        settings.deleteReturnGate = gate
+        first.onIntent(PreferencesIntent.RequestDelete)
+        first.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        first.onIntent(PreferencesIntent.Close)
+        first.onIntent(PreferencesIntent.OpenGuide)
+        first.onIntent(PreferencesIntent.OpenLicenses)
+        val (second, _) = loaded(settings)
+        second.onIntent(PreferencesIntent.SetLanguage(AppLanguage.TURKISH))
+        runCurrent()
+        assertTrue(events.isEmpty())
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(AppLanguage.TURKISH, settings.stored.value.language)
+        assertEquals("apply(TURKISH)", calls.last())
+        assertEquals(listOf<PreferencesEvent>(PreferencesEvent.DataDeleted), events)
+    }
+
+    @Test
+    fun `cleanup failure after settings reset restores system language but still offers retry`() = runTest {
+        val settings = FakeSettings(AppSettings(language = AppLanguage.TURKISH))
+        val (presenter, events) = loaded(settings)
+        settings.deleteReturnGate = CompletableDeferred<Unit>().apply { completeExceptionally(IOException("web")) }
+        presenter.onIntent(PreferencesIntent.RequestDelete)
+        presenter.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        assertEquals("apply(SYSTEM)", calls.last())
+        assertEquals(PreferencesError.DeleteFailed, presenter.state.value.error)
+        assertTrue(events.isEmpty())
     }
 
     @Test

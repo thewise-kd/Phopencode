@@ -21,6 +21,9 @@ import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runTest
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,6 +56,50 @@ class DataWipeTest {
         assertEquals("cleanup", thrown.suppressed.single().message)
         assertEquals(listOf("storage", "cleanup"), order)
         assertFalse(guide.pending.value)
+    }
+
+    @Test
+    fun `app cleanup failure withholds guide reset and storage failure preserves restore guard`() = runBlocking {
+        val koin = GlobalContext.get()
+        val context = koin.get<Context>()
+        val marker = koin.get<DisconnectRecord>()
+        marker.record(true)
+        val asks = koin.get<NotificationAsks>()
+        asks.recordAsked()
+        var storageFailure = true
+        var webFailure = true
+        val storage = object : SettingsRepository by ThemeSettingsFake() {
+            override suspend fun deleteAllData() {
+                if (storageFailure) throw IOException("profiles survived")
+            }
+        }
+        val guide = GuideReset()
+        val settings = WipingSettingsRepository(storage, guide) { storageCleared ->
+            koin.clearAppData(context, storageCleared) { if (webFailure) throw IOException("web") }
+        }
+        assertFailsWith<IOException> { settings.deleteAllData() }
+        assertFalse(asks.askedBefore())
+        assertTrue(FileDisconnectRecord(context.noBackupFilesDir).disconnected())
+        assertFalse(guide.pending.value)
+        storageFailure = false
+        assertFailsWith<IOException> { settings.deleteAllData() }
+        assertFalse(guide.pending.value)
+        webFailure = false
+        settings.deleteAllData()
+        assertTrue(guide.pending.value)
+        assertFalse(FileDisconnectRecord(context.noBackupFilesDir).disconnected())
+    }
+
+    @Test
+    fun `web deletion waits for completion and rejects remaining origins or missing callbacks`() = runTest {
+        lateinit var finish: (Boolean) -> Unit
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { awaitWebDeletion { finish = it } }
+        assertFalse(waiting.isCompleted)
+        finish(true)
+        waiting.await()
+        assertFailsWith<IOException> { awaitWebDeletion { it(false) } }
+        assertFailsWith<IOException> { awaitWebDeletion { } }
+        Unit
     }
 
     @Test
@@ -92,12 +139,15 @@ class DataWipeTest {
         val context = koin.get<Context>()
         val marker = File(context.noBackupFilesDir, FileNotificationAsks.FILE_NAME).apply { mkdirs() }
         val obstacle = File(marker, "child").apply { createNewFile() }
+        val asks = koin.get<NotificationAsks>()
+        assertTrue(asks.askedBefore())
         val cached = File(context.cacheDir, "private").apply { createNewFile() }
         val cookies = CookieManager.getInstance()
         cookies.setCookie("https://example.invalid", "sample=test")
         assertTrue(cookies.hasCookies())
 
         assertFailsWith<IOException> { koin.clearAppData(context) {} }
+        assertTrue(asks.askedBefore())
         assertFalse(cached.exists())
         assertFalse(cookies.hasCookies())
         obstacle.delete()

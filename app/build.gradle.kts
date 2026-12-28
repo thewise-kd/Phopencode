@@ -48,6 +48,7 @@ android {
 }
 
 dependencies {
+    implementation(libs.androidx.webkit)
     implementation(project(":core:navigation"))
     implementation(project(":core:storage"))
     // P4.16: the app wires the SSH connector and the connection manager into Koin.

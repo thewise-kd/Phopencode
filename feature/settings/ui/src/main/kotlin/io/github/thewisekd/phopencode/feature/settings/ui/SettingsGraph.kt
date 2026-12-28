@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.settings.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -21,6 +22,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
+import io.github.thewisekd.phopencode.feature.settings.logic.contract.DataDeletion
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.GuideEvent
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.GuidePresenter
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesEvent
@@ -65,6 +67,8 @@ fun NavGraphBuilder.settingsGraph(navController: NavController) {
             }
         }
         val state by preferences.state.collectAsStateWithLifecycle()
+        // Keep the event collector and retry banner on the stack through a confirmed wipe.
+        BackHandler(enabled = state.deletion == DataDeletion.Deleting) { }
         PreferencesScreen(route, state, preferences::onIntent)
     }
     composable<SettingsRoute.Licenses> { entry ->

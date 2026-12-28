@@ -23,10 +23,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 
 /**
@@ -66,8 +70,8 @@ import kotlinx.coroutines.yield
  *   gone and the event is still sent. Any failure before that sets [PreferencesError.DeleteFailed] and returns to [DataDeletion.Idle], so asking again
  *   finishes the job.
  *
- * Single writer: [SettingsRepository] is written only by this presenter, through its one serial
- * worker. The worker stores and applies one choice fully before the next, so the last choice made
+ * Single writer: each presenter's worker stores and applies one choice fully before the next.
+ * Language writes and deletion also share a process-wide lock across destinations, so the last choice made
  * is the last one written and the last one applied; that is why the written language is applied,
  * not what observing shows at that moment, which may still be an earlier write of this same
  * worker. The state and the applied locale are correct under that assumption. Interleavings with
@@ -149,10 +153,14 @@ class DefaultPreferencesPresenter(
                 }
             }
             PreferencesIntent.DismissError -> synchronized(lock) { mutableState.update { it.copy(error = null) } }
-            PreferencesIntent.OpenLicenses -> eventChannel.trySend(PreferencesEvent.OpenLicenses)
-            PreferencesIntent.OpenGuide -> eventChannel.trySend(PreferencesEvent.OpenGuide)
-            PreferencesIntent.Close -> eventChannel.trySend(PreferencesEvent.Close)
+            PreferencesIntent.OpenLicenses -> navigate(PreferencesEvent.OpenLicenses)
+            PreferencesIntent.OpenGuide -> navigate(PreferencesEvent.OpenGuide)
+            PreferencesIntent.Close -> navigate(PreferencesEvent.Close)
         }
+    }
+
+    private fun navigate(event: PreferencesEvent) = synchronized(lock) {
+        if (state.value.deletion != DataDeletion.Deleting) eventChannel.trySend(event)
     }
 
     private fun enqueue(item: Work) {
@@ -204,7 +212,7 @@ class DefaultPreferencesPresenter(
 
     private suspend fun run(item: Work) {
         when (item) {
-            is Work.Language -> {
+            is Work.Language -> localeWrites.withLock {
                 val stored = save({ settings.setLanguage(item.language) }) { it.copy(language = item.language) }
                 // Exactly what was written: see "Single writer" in the class comment.
                 if (stored && failsWith { locales.apply(item.language) }) {
@@ -214,7 +222,7 @@ class DefaultPreferencesPresenter(
             is Work.Theme -> save({ settings.setTheme(item.theme) }) { it.copy(theme = item.theme) }
             is Work.Limit -> save({ settings.setFileSizeLimit(item.bytes) }) { it.copy(fileSizeLimitBytes = item.bytes) }
             // Once started, a confirmed wipe must finish even if its screen leaves the stack.
-            Work.DeleteAll -> withContext(NonCancellable) { deleteAll() }
+            Work.DeleteAll -> withContext(NonCancellable) { localeWrites.withLock { deleteAll() } }
         }
     }
 
@@ -241,11 +249,22 @@ class DefaultPreferencesPresenter(
     }
 
     private suspend fun deleteAll() {
-        val failed = failsWith {
-            disconnector.disconnect()
-            settings.deleteAllData()
-        }
-        if (failed) {
+        val disconnected = !failsWith { disconnector.disconnect() }
+        if (!disconnected || failsWith { settings.deleteAllData() }) {
+            // A later cleanup failure may follow a successful settings erase. Under localeWrites
+            // no other presenter can have replaced the erased language with a newer choice.
+            if (disconnected && synchronized(lock) { known?.language != AppLanguage.SYSTEM }) {
+                failsWith {
+                    val stored = withTimeoutOrNull(1_000) { settings.observe().first() }
+                    if (stored?.language == AppLanguage.SYSTEM) {
+                        synchronized(lock) {
+                            known = stored
+                            if (observationEnded) mutableState.update { show(it, stored) }
+                        }
+                        locales.apply(AppLanguage.SYSTEM)
+                    }
+                }
+            }
             synchronized(lock) {
                 mutableState.update { it.copy(deletion = DataDeletion.Idle, error = PreferencesError.DeleteFailed) }
             }
@@ -301,6 +320,9 @@ class DefaultPreferencesPresenter(
     private class ParsedMib(val mib: Long?, val problem: FileSizeProblem?)
 
     private companion object {
+        // The platform has one app locale, including while a previous destination is unwinding.
+        val localeWrites = Mutex()
+
         val WHOLE_NUMBER = Regex("[+-]?[0-9]+")
 
         fun mibText(bytes: Long): String = (bytes / PreferencesState.BYTES_PER_MIB).toString()

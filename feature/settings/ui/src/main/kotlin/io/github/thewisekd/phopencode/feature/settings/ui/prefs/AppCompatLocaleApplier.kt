@@ -11,8 +11,8 @@ import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -23,9 +23,11 @@ import androidx.core.os.LocaleListCompat
 import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.LocaleApplier
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
 import org.koin.mp.KoinPlatform
 
 /**
@@ -76,10 +78,20 @@ fun ProvideAppLanguage(settings: SettingsRepository, content: @Composable () -> 
         content()
         return
     }
-    val languages = remember(settings) {
-        settings.observe().map { it.language }.distinctUntilChanged().catch { }
+    val observed by produceState<AppLanguage?>(null, settings) {
+        flow { emitAll(settings.observe()) }
+            .retryWhen { failure, _ ->
+                if (failure !is Exception || failure is CancellationException) return@retryWhen false
+                // Keep a known locale during a transient failure. With no value yet, unblock
+                // startup using the system language while waiting to reconnect to the store.
+                if (value == null) value = AppLanguage.SYSTEM
+                delay(1_000)
+                true
+            }
+            .collect { value = it.language }
+        if (value == null) value = AppLanguage.SYSTEM
     }
-    val language by languages.collectAsState(initial = AppLanguage.SYSTEM)
+    val language = observed ?: return
     val base = LocalContext.current
     val system = LocalConfiguration.current
     val context = remember(base, system, language) {

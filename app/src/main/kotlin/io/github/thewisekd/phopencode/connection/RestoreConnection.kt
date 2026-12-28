@@ -337,9 +337,9 @@ class FileDisconnectRecord(directory: File) : DisconnectRecord {
 
     /** Unlike a routine connection update, a wipe always retries the unlink and reports failure. */
     override fun clear() = synchronized(lock) {
-        known = false
+        known = null
         Files.deleteIfExists(file.toPath())
-        Unit
+        known = false
     }
 
     internal companion object {

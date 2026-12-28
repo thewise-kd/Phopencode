@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            val navController = rememberNavController().also { this.navController = it }
+            val navController = rememberNavController()
             val darkTheme = rememberDarkTheme(settings)
             DisposableEffect(darkTheme) {
                 enableEdgeToEdge(
@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity() {
             }
             AskForKeepAliveNotifications(keepAliveConnection, notificationAsks)
             ProvideAppLanguage(settings) {
+                this.navController = navController
                 PhopencodeTheme(darkTheme = darkTheme) {
                     AppNavHost(
                         modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),

@@ -31,6 +31,10 @@ import io.github.thewisekd.phopencode.navigation.placeholderTag
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.loadKoinModules
@@ -197,6 +201,57 @@ class MainActivityTest {
             compose.onNodeWithText("Sunucular").assertIsDisplayed()
             runBlocking { settings.setLanguage(AppLanguage.SYSTEM) }
             compose.onNodeWithText("Servers").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    @Config(sdk = [26], qualifiers = "en")
+    fun `pending locale hides the wrong language and a failed observer retries`() {
+        val stored = ThemeSettingsFake(AppSettings(guideSeen = true, language = AppLanguage.TURKISH))
+        val ready = CompletableDeferred<Unit>()
+        var fail = true
+        val flaky = object : SettingsRepository by stored {
+            override fun observe(): Flow<AppSettings> = flow {
+                ready.await()
+                if (fail) {
+                    emit(AppSettings(guideSeen = true, language = AppLanguage.TURKISH))
+                    error("temporary read failure")
+                }
+                emitAll(stored.observe())
+            }
+        }
+        loadKoinModules(module { single<SettingsRepository> { flaky } })
+        launch {
+            compose.onNodeWithText("Servers").assertDoesNotExist()
+            ready.complete(Unit)
+            compose.onNodeWithText("Sunucular").assertIsDisplayed()
+            fail = false
+            runBlocking { stored.setLanguage(AppLanguage.ENGLISH) }
+            compose.mainClock.advanceTimeBy(2_000)
+            compose.onNodeWithText("Servers").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `system back during deletion keeps preferences and its failure visible`() {
+        val reset = GlobalContext.get().get<GuideReset>()
+        val gate = CompletableDeferred<Unit>()
+        val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) {
+            gate.await()
+            throw java.io.IOException("cache")
+        }
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
+            compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitForIdle()
+            scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            gate.complete(Unit)
+            compose.waitForIdle()
+            compose.onNodeWithText("Not all data could be deleted. Delete again to finish.").performScrollTo().assertIsDisplayed()
+            assertFalse(reset.pending.value)
         }
     }
 

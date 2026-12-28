@@ -4,7 +4,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -51,6 +53,19 @@ class FileDisconnectRecordTest {
         record.record(disconnected = false)
 
         assertFalse(file().exists(), "the clear reaches the file")
+        assertFalse(FileDisconnectRecord(folder.root).disconnected())
+    }
+
+    @Test
+    fun `failed wipe leaves the marker set so the next connection retries removal`() {
+        val record = FileDisconnectRecord(folder.root)
+        file().mkdir()
+        val child = File(file(), "child").apply { createNewFile() }
+        assertTrue(record.disconnected())
+        assertFailsWith<IOException> { record.clear() }
+        assertTrue(record.disconnected())
+        child.delete()
+        record.record(false)
         assertFalse(FileDisconnectRecord(folder.root).disconnected())
     }
 
