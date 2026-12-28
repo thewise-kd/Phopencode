@@ -35,6 +35,14 @@ fail() {
   exit 1
 }
 
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --online ]; }; then
+  fail 'usage: gradle/verify-wrapper.sh [--online]'
+fi
+
+published_hash() {
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 30 "$official/gradle-$version-$1.sha256"
+}
+
 key_count() {
   grep -c "^$1=" "$properties" || true
 }
@@ -94,8 +102,8 @@ is_sha256 "$jar_pin" || fail "the pin in $jar_pin_file is not a SHA-256"
 [ "$jar_sum" = "$jar_pin" ] || fail "gradle-wrapper.jar hash $jar_sum does not match the pin $jar_pin"
 
 if [ "${1:-}" = --online ]; then
-  published_distribution=$(curl -fsSL "$official/gradle-$version-bin.zip.sha256")
-  published_jar=$(curl -fsSL "$official/gradle-$version-wrapper.jar.sha256")
+  published_distribution=$(published_hash bin.zip)
+  published_jar=$(published_hash wrapper.jar)
   [ "$distribution_sum" = "$published_distribution" ] ||
     fail "distributionSha256Sum differs from the published $published_distribution"
   [ "$jar_sum" = "$published_jar" ] ||

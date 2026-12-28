@@ -141,6 +141,7 @@ jobs:
 
           ssh-keygen -q -t ed25519 -N '' -C phopencode-test-host -f "$dir/host_ed25519"
           ssh-keygen -q -t ed25519 -N '' -C phopencode-test-user -f "$dir/user_ed25519"
+          echo "::add-mask::$(base64 -w 0 "$dir/user_ed25519")"
           install -m 600 "$dir/user_ed25519.pub" "$dir/authorized_keys"
 
           # Not root, so it can log in only its own user, and needs no PAM. StrictModes would
@@ -349,6 +350,8 @@ jobs:
           # One line, alphanumeric, in a 0600 file; masked in the log all the same.
           (umask 077; printf '%s\n' "$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')" > "$oc/password")
           echo "::add-mask::$(cat "$oc/password")"
+          basic=$(printf 'opencode:%s' "$(cat "$oc/password")" | base64 -w 0)
+          echo "::add-mask::$basic"
 
           # Detached, with a clean environment and its own home. The password reaches the server
           # through stdin and its environment, never through a command line.
@@ -379,7 +382,6 @@ jobs:
           done
           if [ "$code" != 200 ]; then
             echo "opencode serve did not get ready: HTTP $code" >&2
-            cat "$oc/serve.log" >&2
             exit 1
           fi
           python3 -I -c 'import json, sys; assert json.load(open(sys.argv[1]))["data"] == [], "a provider is enabled"' "$oc/reply.json"
@@ -418,7 +420,7 @@ jobs:
           disk-size: ${{ matrix.disk-size }}
           emulator-boot-timeout: ${{ matrix.boot-timeout }}
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
-          script: bash $RUNNER_TEMP/test-sshd/connected-tests.sh
+          script: bash "$RUNNER_TEMP/test-sshd/connected-tests.sh"
 
       # A run that dies without an error line leaves no reason in the log; the kernel log shows
       # an out-of-memory kill, and the memory figures show what was left.
@@ -437,40 +439,40 @@ jobs:
 
       # The artifact is public. Nothing that will be uploaded may hold a credential of this run:
       # the user key as the tests get it and line by line (lines shorter than 16 characters would
-      # match by chance, and the other lines still give the key away), or the opencode password.
-      # A file
-      # that does is named (never shown), left out of the upload, and fails the job.
+      # match by chance), or the opencode password, raw or in a Basic authorization header.
+      # Withhold the entire artifact on a match or a scan error, even after failed tests.
       - name: Check the reports and logs for credentials
+        id: scan
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/test-sshd/user_ed25519"
+          passfile="$RUNNER_TEMP/opencode/password"
+          [[ -s "$key" && -s "$passfile" ]]
           patterns="$RUNNER_TEMP/credential-patterns"
-          (
-            umask 077
-            {
-              if [ -f "$RUNNER_TEMP/test-sshd/user_ed25519" ]; then
-                base64 -w 0 "$RUNNER_TEMP/test-sshd/user_ed25519"
-                echo
-                grep -v -- '-----' "$RUNNER_TEMP/test-sshd/user_ed25519"
-              fi
-              if [ -f "$RUNNER_TEMP/opencode/password" ]; then cat "$RUNNER_TEMP/opencode/password"; fi
-            } | awk 'length >= 16' > "$patterns"
-          )
-          mapfile -t roots < <(find . \( -path '*/build/outputs/androidTest-results' \
-            -o -path '*/build/reports/androidTests' -o -path './build/emulator-logs' \) -type d)
-          found=()
-          if [ -s "$patterns" ] && [ "${#roots[@]}" -gt 0 ]; then
-            mapfile -t found < <(grep -rlF -f "$patterns" -- "${roots[@]}" || true)
-          fi
-          rm -f "$patterns"
-          if [ "${#found[@]}" -gt 0 ]; then
-            echo "A credential of this run is in these files; they are not uploaded:" >&2
-            printf '  %s\n' "${found[@]}" >&2
-            rm -f -- "${found[@]}"
-            exit 1
+          trap 'rm -f "$patterns"' EXIT
+          {
+            base64 -w 0 "$key"
+            echo
+            awk '!/-----/ && length >= 16' "$key"
+            cat "$passfile"
+            printf 'opencode:%s' "$(cat "$passfile")" | base64 -w 0
+            echo
+          } > "$patterns"
+          find -L . \( -path '*/build/outputs/androidTest-results' -o -path '*/build/reports/androidTests' \
+            -o -path './build/emulator-logs' \) -type d -print0 > "$RUNNER_TEMP/report-roots"
+          mapfile -d '' -t roots < "$RUNNER_TEMP/report-roots"
+          if [ "${#roots[@]}" -gt 0 ]; then
+            status=0
+            LC_ALL=C grep -RaF -f "$patterns" -- "${roots[@]}" >/dev/null 2>&1 || status=$?
+            if [ "$status" -ne 1 ]; then
+              echo "::error::Credential found or scan failed; withholding reports and logs" >&2
+              exit 1
+            fi
           fi
           echo "No credential in ${#roots[@]} report and log folders."
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: emulator-reports-api-${{ matrix.api-level }}${{ matrix.variant == 'releaseCheck' && '-releaseCheck' || '' }}

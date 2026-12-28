@@ -54,16 +54,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # helper/tests arrives in P11. Tests can import notifyd or helper.notifyd.
-      # Once the directory exists, a run that finds no tests fails on Python 3.12+.
+      # Tests can import notifyd or helper.notifyd.
       - env:
           PYTHONPATH: helper
-        run: |
-          if [ ! -d helper/tests ]; then
-            echo "helper/tests does not exist yet, nothing to run"
-            exit 0
-          fi
-          python3 -m unittest discover -s helper/tests
+        run: python3 -m unittest discover -s helper/tests
 
   android:
     runs-on: ubuntu-24.04
@@ -110,6 +104,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # audit_release checks the full history.
       - run: python3 scripts/check_strings.py
       - run: python3 scripts/check_boundaries.py
+      - run: python3 scripts/audit_release.py
+      - run: python3 scripts/capture_fixtures.py --check --self-test
       - run: python3 -m unittest discover -s scripts/tests
