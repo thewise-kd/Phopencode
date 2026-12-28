@@ -8,6 +8,8 @@ import io.github.thewisekd.phopencode.core.api.MessageApi
 import io.github.thewisekd.phopencode.core.api.OpencodeClient
 import io.github.thewisekd.phopencode.core.api.Prompt
 import io.github.thewisekd.phopencode.core.api.PromptDelivery
+import io.github.thewisekd.phopencode.core.model.Message
+import io.github.thewisekd.phopencode.core.model.MessageId
 import io.github.thewisekd.phopencode.core.model.Session
 import io.github.thewisekd.phopencode.core.model.SessionActivity
 import io.github.thewisekd.phopencode.core.model.SessionId
@@ -72,10 +74,19 @@ private class FakeChatSession(override val sessionId: SessionId) : ChatSession {
         return block(recording)
     }
 
-    fun live(status: SessionStatus = SessionStatus.Idle) {
+    fun live(
+        status: SessionStatus = SessionStatus.Idle,
+        messages: List<Message> = emptyList(),
+        inbox: List<InboxItem> = emptyList(),
+    ) {
         mutableState.value = ChatSessionState(
             availability = ChatAvailability.Live,
-            session = SessionState(Session(id = sessionId, title = "Chat"), status = status),
+            session = SessionState(
+                Session(id = sessionId, title = "Chat"),
+                status = status,
+                messages = messages,
+                inbox = inbox,
+            ),
             phase = SyncPhase.Live,
         )
     }
@@ -86,11 +97,15 @@ class DefaultComposerPresenterTest {
     private val sessionId = SessionId("ses_composer")
     private val text = "fix the " + "build please"
 
-    private fun TestScope.setup(status: SessionStatus = SessionStatus.Idle): Pair<FakeChatSession, DefaultComposerPresenter> {
+    private fun TestScope.setup(
+        status: SessionStatus = SessionStatus.Idle,
+        initialSkillId: String? = null,
+        onInitialSkillConsumed: () -> Unit = {},
+    ): Pair<FakeChatSession, DefaultComposerPresenter> {
         val chat = FakeChatSession(sessionId)
         chat.client.sessions.seed(Session(id = sessionId, title = "Chat"))
         chat.live(status)
-        val presenter = DefaultComposerPresenter(session = chat, scope = backgroundScope)
+        val presenter = DefaultComposerPresenter(chat, backgroundScope, initialSkillId, onInitialSkillConsumed)
         runCurrent()
         return chat to presenter
     }
@@ -665,5 +680,222 @@ class DefaultComposerPresenterTest {
         val intent = ComposerIntent.SendSkill(from = "/review " + text, text = text, skill = skill)
 
         assertFalse(intent.toString().contains(text))
+    }
+
+    // Initial skill from session creation (P16.8)
+
+    @Test
+    fun `an initial skill starts attached, goes with the first prompt, and clears for the next`() = runTest {
+        val chat = FakeChatSession(sessionId)
+        chat.client.sessions.seed(Session(id = sessionId, title = "Chat"))
+        chat.live()
+        val presenter = DefaultComposerPresenter(session = chat, scope = backgroundScope, initialSkillId = "review")
+        val seen = events(presenter)
+
+        // Present before the collector runs, while still disabled.
+        assertEquals(ComposerState(attachments = listOf(skill)), presenter.state.value)
+        runCurrent()
+        assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
+        assertTrue(presenter.state.value.canSend)
+
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(listOf(Prompt(text, skills = listOf("review"))), chat.sent)
+        assertEquals(emptyList(), presenter.state.value.attachments)
+        assertEquals(listOf<ComposerEvent>(ComposerEvent.Sent), seen)
+
+        presenter.onIntent(ComposerIntent.DraftChanged("follow up"))
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(Prompt("follow up"), chat.sent.last())
+    }
+
+    @Test
+    fun `an initial skill can be sent with nothing typed`() = runTest {
+        val (chat, presenter) = setup(initialSkillId = "review")
+
+        assertTrue(presenter.state.value.canSend)
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(listOf(Prompt("", skills = listOf("review"))), chat.sent)
+        assertEquals(emptyList(), presenter.state.value.attachments)
+    }
+
+    @Test
+    fun `an initial skill can be detached before sending`() = runTest {
+        val (chat, presenter) = setup(initialSkillId = "review")
+
+        presenter.onIntent(ComposerIntent.Detach(skill))
+        assertEquals(emptyList(), presenter.state.value.attachments)
+        assertFalse(presenter.state.value.canSend)
+
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(listOf(Prompt(text)), chat.sent)
+    }
+
+    @Test
+    fun `a failed first send keeps the initial skill for retry`() = runTest {
+        var consumed = 0
+        val (chat, presenter) = setup(initialSkillId = "review") { consumed++ }
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        chat.client.control.failNext(ApiError.Network)
+
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
+        assertEquals(ComposerError(ComposerAction.Send, ChatFailure.Unreachable), presenter.state.value.error)
+        assertEquals(0, consumed)
+        assertTrue(chat.prompts().isEmpty())
+
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(List(2) { Prompt(text, skills = listOf("review")) }, chat.sent)
+        assertEquals(InboxContent.User(text, skills = listOf("review")), chat.prompts().single().content)
+        assertEquals(1, consumed)
+        assertEquals(emptyList(), presenter.state.value.attachments)
+    }
+
+    @Test
+    fun `history arriving after an empty snapshot supersedes only the automatic skill`() = runTest {
+        var consumed = 0
+        val (chat, presenter) = setup(initialSkillId = "review") { consumed++ }
+        val other = PromptAttachment.Skill("explain")
+        presenter.onIntent(ComposerIntent.Attach(other))
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        chat.live(status = SessionStatus.Running)
+        runCurrent()
+        assertEquals(0, consumed)
+        assertEquals(listOf<PromptAttachment>(skill, other), presenter.state.value.attachments)
+
+        chat.live(messages = listOf(Message.User(id = MessageId("m1"), sessionId = sessionId, text = "remote")))
+        runCurrent()
+        assertEquals(1, consumed)
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        assertEquals(listOf(Prompt(text, skills = listOf("explain"))), chat.sent)
+        assertEquals(1, consumed)
+    }
+
+    @Test
+    fun `late inbox removes the untouched skill but a manual reattachment survives further updates`() = runTest {
+        val (chat, presenter) = setup(initialSkillId = "review")
+        val item = InboxItem(MessageId("m1"), sessionId, content = InboxContent.User("remote"), delivery = null)
+        chat.live(inbox = listOf(item))
+        runCurrent()
+        assertFalse(presenter.state.value.canSend)
+        presenter.onIntent(ComposerIntent.Attach(skill))
+        chat.live(SessionStatus.Running, inbox = listOf(item))
+        runCurrent()
+        assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
+    }
+
+    @Test
+    fun `a skill reattached after success is no longer pending when its own inbox update arrives`() = runTest {
+        val (chat, presenter) = setup(initialSkillId = "review")
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        presenter.onIntent(ComposerIntent.Attach(skill))
+        chat.live(inbox = chat.prompts())
+        runCurrent()
+        assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
+    }
+
+    @Test
+    fun `a blank initial skill is ignored`() = runTest {
+        val (_, spaces) = setup(initialSkillId = "   ")
+        val (_, empty) = setup(initialSkillId = "")
+
+        assertEquals(emptyList(), spaces.state.value.attachments)
+        assertFalse(spaces.state.value.canSend)
+        assertEquals(emptyList(), empty.state.value.attachments)
+        assertFalse(empty.state.value.canSend)
+    }
+
+    @Test
+    fun `sending the same skill through the palette deduplicates an initial skill`() = runTest {
+        val (chat, presenter) = setup(initialSkillId = "review")
+        presenter.onIntent(ComposerIntent.DraftChanged("/review now"))
+
+        presenter.onIntent(ComposerIntent.SendSkill(from = "/review now", text = "now", skill = skill))
+        runCurrent()
+
+        assertEquals(listOf(Prompt("now", skills = listOf("review"))), chat.sent)
+        assertEquals(emptyList(), presenter.state.value.attachments)
+    }
+
+    @Test
+    fun `an initial skill is dropped when a restored session already has messages or inbox items`() = runTest {
+        val withMessages = FakeChatSession(sessionId)
+        withMessages.live(messages = listOf(Message.User(id = MessageId("m1"), sessionId = sessionId, text = "hi")))
+        val presenterAfterMessages = DefaultComposerPresenter(
+            session = withMessages,
+            scope = backgroundScope,
+            initialSkillId = "review",
+        )
+        runCurrent()
+        assertEquals(emptyList(), presenterAfterMessages.state.value.attachments)
+
+        val withInbox = FakeChatSession(sessionId)
+        withInbox.live(
+            inbox = listOf(
+                InboxItem(
+                    id = MessageId("m2"),
+                    sessionId = sessionId,
+                    content = InboxContent.User(text = "queued"),
+                    delivery = PromptDelivery.Queue,
+                ),
+            ),
+        )
+        val presenterAfterInbox = DefaultComposerPresenter(
+            session = withInbox,
+            scope = backgroundScope,
+            initialSkillId = "review",
+        )
+        runCurrent()
+        assertEquals(emptyList(), presenterAfterInbox.state.value.attachments)
+    }
+
+    @Test
+    fun `recreating the composer after a successful send does not attach the skill a second time`() = runTest {
+        val (chat, first) = setup(initialSkillId = "review")
+        first.onIntent(ComposerIntent.Send)
+        runCurrent()
+        val accepted = chat.prompts().single()
+
+        chat.mutableState.value = ChatSessionState()
+        val restored = DefaultComposerPresenter(session = chat, scope = backgroundScope, initialSkillId = "review")
+        runCurrent()
+        assertFalse(restored.state.value.canSend)
+        chat.live(inbox = listOf(accepted))
+        runCurrent()
+        assertFalse(restored.state.value.canSend)
+
+        restored.onIntent(ComposerIntent.DraftChanged("follow up"))
+        restored.onIntent(ComposerIntent.Send)
+        runCurrent()
+        assertEquals(listOf(Prompt("", skills = listOf("review")), Prompt("follow up")), chat.sent)
+    }
+
+    @Test
+    fun `a skill detached and manually re-attached before sync stays even if the session has messages`() = runTest {
+        val chat = FakeChatSession(sessionId)
+        val presenter = DefaultComposerPresenter(session = chat, scope = backgroundScope, initialSkillId = "review")
+
+        val original = presenter.state.value.attachments.single()
+        presenter.onIntent(ComposerIntent.Detach(original))
+        presenter.onIntent(ComposerIntent.Attach(original))
+        chat.live(messages = listOf(Message.User(id = MessageId("m1"), sessionId = sessionId, text = "hi")))
+        runCurrent()
+
+        assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
     }
 }

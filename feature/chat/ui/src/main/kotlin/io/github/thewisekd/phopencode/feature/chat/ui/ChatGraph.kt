@@ -8,19 +8,24 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
+import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraphBuilder
+import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
+import io.github.thewisekd.phopencode.core.navigation.LegacyChat
 import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.core.navigation.SessionsRoute
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatSession
@@ -36,6 +41,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.TimelinePresen
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ToolPresenter
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.UsageEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.UsagePresenter
+import io.github.thewisekd.phopencode.feature.chat.logic.form.webUrlHost
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.ActionsEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.ActionsPresenter
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.BuiltInRun
@@ -84,14 +90,13 @@ import org.koin.mp.KoinPlatform
  * Leaving through a status, as for a session the active server does not have, goes back.
  */
 fun NavGraphBuilder.chatGraph(navController: NavController) {
-    composable<ChatRoute.Chat> { entry ->
-        val route = entry.toRoute<ChatRoute.Chat>()
+    val chat: @Composable (NavBackStackEntry, ChatRoute.Chat) -> Unit = { entry, route ->
         val status = rememberPresenter<StatusPresenter>(route)
         val usage = rememberPresenter<UsagePresenter>(route)
         val timeline = rememberPresenter<TimelinePresenter>(route)
         val reasoning = rememberPresenter<ReasoningPresenter>(route)
         val tool = rememberPresenter<ToolPresenter>(route)
-        val composer = rememberPresenter<ComposerPresenter>(route)
+        val composer = rememberPresenter<ComposerPresenter>(route, entry.savedStateHandle)
         val forms = rememberPresenter<FormPresenter>(route)
         val permissions = rememberPresenter<PermissionPresenter>(route)
         val subagents = rememberPresenter<SubagentPresenter>(route)
@@ -128,7 +133,7 @@ fun NavGraphBuilder.chatGraph(navController: NavController) {
                     if (composer.state.value.draft == event.from) composer.onIntent(ComposerIntent.DraftChanged(""))
                     timeline.onIntent(TimelineIntent.JumpToLatest)
                 }
-                is PaletteEvent.RunBuiltIn -> navController.runBuiltIn(event, route, composer, palette, actions, switcher)
+                is PaletteEvent.RunBuiltIn -> navController.runBuiltIn(event, entry, composer, palette, actions, switcher)
                 // The composer sends it only if it still holds the draft the skill came from.
                 is PaletteEvent.SendSkill ->
                     composer.onIntent(ComposerIntent.SendSkill(from = event.from, text = event.text, skill = event.skill))
@@ -143,7 +148,7 @@ fun NavGraphBuilder.chatGraph(navController: NavController) {
                 is ActionsEvent.OpenTurnDiff ->
                     navController.navigate(ChatRoute.TurnDiff(route.sessionId, event.messageId.value))
                 is ActionsEvent.OpenSession -> navController.navigate(ChatRoute.Chat(event.sessionId.value)) {
-                    popUpTo(route) { inclusive = true }
+                    popUpTo(entry.destination.id) { inclusive = true }
                 }
                 ActionsEvent.CompactionStarted -> timeline.onIntent(TimelineIntent.JumpToLatest)
                 is ActionsEvent.OpenFiles -> navController.navigate(FilesRoute.Tree(event.directory))
@@ -194,6 +199,9 @@ fun NavGraphBuilder.chatGraph(navController: NavController) {
             onBack = if (navController.previousBackStackEntry != null) ({ navController.popBackStack() }) else null,
         )
     }
+    composable<ChatRoute.Chat> { entry -> chat(entry, entry.toRoute<ChatRoute.Chat>()) }
+    // Older saved stacks contain this destination ID. Render in place, including beneath child screens.
+    composable<LegacyChat> { entry -> chat(entry, ChatRoute.Chat(entry.toRoute<LegacyChat>().sessionId)) }
     composable<ChatRoute.TokenUsage> { entry ->
         val route = entry.toRoute<ChatRoute.TokenUsage>()
         val usage = rememberPresenter<UsagePresenter>(route)
@@ -283,12 +291,31 @@ private fun NavController.onSubagentEvent(event: SubagentEvent, current: ChatRou
         is SubagentEvent.OpenParent -> {
             val id = event.sessionId.value
             val parent: ChatRoute = if (event.root) ChatRoute.Chat(id) else ChatRoute.ChildSession(id)
-            if (!popBackStack(parent, inclusive = false)) {
+            val returned = if (event.root) popToChat(id) else popBackStack(parent, inclusive = false)
+            if (!returned) {
                 navigate(parent) { popUpTo(current) { inclusive = true } }
             }
         }
         SubagentEvent.Close -> if (current is ChatRoute.Subagents) popBackStack()
     }
+}
+
+/** A chat's identity is its session, even when its route also carries a first-prompt skill. */
+private fun NavController.popToChat(id: String): Boolean {
+    val stack = navigatorProvider.getNavigator(ComposeNavigator::class.java).backStack.value
+    for (entry in stack.asReversed()) {
+        when {
+            entry.destination.hasRoute<ChatRoute.Chat>() -> {
+                val route = entry.toRoute<ChatRoute.Chat>()
+                if (route.sessionId == id) return popBackStack(route, inclusive = false)
+            }
+            entry.destination.hasRoute<LegacyChat>() -> {
+                val route = entry.toRoute<LegacyChat>()
+                if (route.sessionId == id) return popBackStack(route, inclusive = false)
+            }
+        }
+    }
+    return false
 }
 
 /**
@@ -300,7 +327,7 @@ private fun CollectFormEvents(forms: FormPresenter) {
     val uriHandler = LocalUriHandler.current
     CollectEvents(forms) { event ->
         when (event) {
-            is FormEvent.OpenUrl -> if (event.url.isWebUrl()) {
+            is FormEvent.OpenUrl -> if (webUrlHost(event.url) != null) {
                 try {
                     uriHandler.openUri(event.url)
                 } catch (_: ActivityNotFoundException) {
@@ -311,11 +338,6 @@ private fun CollectFormEvents(forms: FormPresenter) {
             }
         }
     }
-}
-
-private fun String.isWebUrl(): Boolean {
-    val scheme = substringBefore(':', missingDelimiterValue = "").lowercase()
-    return (scheme == "https" || scheme == "http") && startsWith("$scheme://", ignoreCase = true)
 }
 
 /**
@@ -341,7 +363,7 @@ private fun sendThroughPalette(intent: ComposerIntent, composer: ComposerPresent
  */
 private fun NavController.runBuiltIn(
     event: PaletteEvent.RunBuiltIn,
-    current: ChatRoute,
+    current: NavBackStackEntry,
     composer: ComposerPresenter,
     palette: PalettePresenter,
     actions: ActionsPresenter,
@@ -359,7 +381,7 @@ private fun NavController.runBuiltIn(
         is BuiltInRun.OpenSessions -> if (hasSessionList()) {
             popBackStack<SessionsRoute.SessionList>(inclusive = false)
         } else {
-            navigate(SessionsRoute.SessionList(directory = run.directory)) { popUpTo(current) { inclusive = true } }
+            navigate(SessionsRoute.SessionList(directory = run.directory)) { popUpTo(current.destination.id) { inclusive = true } }
         }
         is BuiltInRun.Refused -> Unit
     }
@@ -398,10 +420,13 @@ private class ChatDestination(private val route: ChatRoute) : ViewModel() {
 
     private val presenters = HashMap<KClass<*>, Any>()
 
-    fun <P : Any> presenter(type: KClass<P>): P = synchronized(presenters) {
+    fun <P : Any> presenter(type: KClass<P>, saved: SavedStateHandle?): P = synchronized(presenters) {
         @Suppress("UNCHECKED_CAST")
         presenters.getOrPut(type) {
-            koin.get<P>(type, null) { parametersOf(route, viewModelScope, session) }
+            koin.get<P>(type, null) {
+                if (saved != null) parametersOf(route, viewModelScope, session, saved)
+                else parametersOf(route, viewModelScope, session)
+            }
         } as P
     }
 }
@@ -413,9 +438,9 @@ private class ChatDestination(private val route: ChatRoute) : ViewModel() {
  * configuration changes and stops when the destination leaves the back stack.
  */
 @Composable
-private inline fun <reified P : Any> rememberPresenter(route: ChatRoute): P {
+private inline fun <reified P : Any> rememberPresenter(route: ChatRoute, saved: SavedStateHandle? = null): P {
     val destination = viewModel<ChatDestination>(key = ChatDestination::class.java.name) { ChatDestination(route) }
-    return remember(destination) { destination.presenter(P::class) }
+    return remember(destination) { destination.presenter(P::class, saved) }
 }
 
 /** Delivers [presenter]'s one-time events while the destination is at least started. */

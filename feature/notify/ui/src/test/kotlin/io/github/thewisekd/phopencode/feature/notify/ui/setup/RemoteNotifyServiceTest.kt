@@ -69,7 +69,7 @@ private class FakeServer(val files: FakeRemoteFiles) : RemoteExec {
     var failure: Exception? = null
 
     fun defaultAnswer(command: String): Pair<String, Int> = when {
-        "python3 -c" in command -> "python $python\nconfig $CONFIG_BASE\n" to 0
+        "python3 -I -c" in command -> "python $python\nconfig $CONFIG_BASE\n" to 0
         "mkdir -m 700" in command -> {
             val temp = "/tmp/" + nameIn(command)
             files.addDirectory(temp)

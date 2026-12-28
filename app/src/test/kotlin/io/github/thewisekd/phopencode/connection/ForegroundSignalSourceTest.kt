@@ -2,6 +2,8 @@ package io.github.thewisekd.phopencode.connection
 
 import android.app.Activity
 import android.app.Application
+import android.os.Handler
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import io.github.thewisekd.phopencode.StopKoinRule
 import org.junit.Rule
@@ -9,6 +11,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
 
@@ -69,6 +72,47 @@ class ForegroundSignalSourceTest {
         assertEquals(1, foregrounds())
         activity.pause().stop()
         Robolectric.buildActivity(Activity::class.java).setup()
+        assertEquals(2, foregrounds())
+    }
+
+    @Test
+    fun `going to the background before a replacement starts does not swallow the next foreground`() {
+        val activity = changingActivity()
+        source.onActivityStarted(activity)
+        activity.changing = true
+        source.onActivityStopped(activity)
+        // The relaunch finishes with no visible activity. The replacement starts only on return.
+        shadowOf(Looper.getMainLooper()).idle()
+        source.onActivityStarted(changingActivity())
+
+        assertEquals(2, foregrounds())
+    }
+
+    @Test
+    fun `a return already queued behind a stopped relaunch signals a new foreground`() {
+        val activity = changingActivity()
+        val returning = changingActivity()
+        source.onActivityStarted(activity)
+        activity.changing = true
+        val main = Handler(Looper.getMainLooper())
+        main.post { source.onActivityStopped(activity) }
+        main.post { source.onActivityStarted(returning) }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(2, foregrounds())
+    }
+
+    @Test
+    fun `the last visible activity stopping during another's recreation counts as background`() {
+        val rotating = changingActivity()
+        val other = changingActivity()
+        source.onActivityStarted(rotating)
+        source.onActivityStarted(other)
+        rotating.changing = true
+        source.onActivityStopped(rotating)
+        source.onActivityStopped(other)
+        source.onActivityStarted(other)
+
         assertEquals(2, foregrounds())
     }
 

@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.FolderError
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.FolderIntent
@@ -124,12 +125,13 @@ class FolderScreenBehaviorTest {
     }
 
     @Test
-    fun `remove takes a recent folder off the list`() {
-        show(browsing.copy(recent = listOf(RECENT_ONE, RECENT_TWO)))
+    fun `remove sends the profile that supplied the displayed row`() {
+        val profile = ServerProfileId("server-1")
+        show(browsing.copy(recent = listOf(RECENT_ONE, RECENT_TWO), recentProfile = profile))
 
         compose.onNodeWithContentDescription(en.removeRecent(RECENT_ONE)).performClick()
 
-        assertEquals(listOf<FolderIntent>(FolderIntent.RemoveRecent(RECENT_ONE)), intents)
+        assertEquals(listOf<FolderIntent>(FolderIntent.RemoveRecent(RECENT_ONE, profile)), intents)
     }
 
     @Test

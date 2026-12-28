@@ -22,6 +22,7 @@ import io.github.thewisekd.phopencode.core.navigation.CatalogRoute
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
+import io.github.thewisekd.phopencode.core.navigation.LegacyChat
 import io.github.thewisekd.phopencode.core.navigation.NotifyRoute
 import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.core.navigation.SessionsRoute
@@ -85,7 +86,7 @@ fun NavGraphBuilder.sessionsGraph(navController: NavController) {
         CollectEvents(presenter) { event ->
             when (event) {
                 // Back from the chat goes to where creation started, not to the filled-in form.
-                is SessionCreateEvent.OpenChat -> navController.navigate(ChatRoute.Chat(event.id.value)) {
+                is SessionCreateEvent.OpenChat -> navController.navigate(ChatRoute.Chat(event.id.value, skillId = event.skillId)) {
                     popUpTo<SessionsRoute.Create> { inclusive = true }
                 }
                 SessionCreateEvent.Close -> navController.popBackStack()
@@ -165,6 +166,7 @@ private fun NavController.hasSessionList(): Boolean = try {
 private fun NavBackStackEntry.showsSession(sessionId: String): Boolean = when {
     destination.hasRoute<SessionsRoute.Manage>() -> toRoute<SessionsRoute.Manage>().sessionId == sessionId
     destination.hasRoute<ChatRoute.Chat>() -> toRoute<ChatRoute.Chat>().sessionId == sessionId
+    destination.hasRoute<LegacyChat>() -> toRoute<LegacyChat>().sessionId == sessionId
     destination.hasRoute<ChatRoute.Subagents>() -> toRoute<ChatRoute.Subagents>().sessionId == sessionId
     destination.hasRoute<ChatRoute.ChildSession>() -> toRoute<ChatRoute.ChildSession>().sessionId == sessionId
     destination.hasRoute<ChatRoute.TurnDiff>() -> toRoute<ChatRoute.TurnDiff>().sessionId == sessionId

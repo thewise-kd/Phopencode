@@ -12,11 +12,30 @@ import android.net.Uri
 import android.os.Build
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import io.github.thewisekd.phopencode.core.api.ServerInfo
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
+import io.github.thewisekd.phopencode.core.remote.connection.ConnectionServer
+import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
+import io.github.thewisekd.phopencode.core.storage_api.HostEndpoint
+import io.github.thewisekd.phopencode.feature.files.logic.contract.BoundFileTransfers
+import io.github.thewisekd.phopencode.feature.files.logic.contract.FileTransfers
+import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
+import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
 import io.github.thewisekd.phopencode.feature.files.logic.contract.LocalDocument
+import io.github.thewisekd.phopencode.feature.files.logic.contract.NoFileService
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferId
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferJob
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferQueue
+import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferStatus
+import io.github.thewisekd.phopencode.feature.files.logic.transfer.DefaultTransferQueue
+import io.github.thewisekd.phopencode.feature.files.ui.unused
+import java.io.InputStream
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -38,9 +57,10 @@ import kotlin.test.assertTrue
 /** The app's queue as the service sees it: jobs the test sets, and what was cancelled. */
 private class FakeQueue(initial: List<TransferJob>) : TransferQueue {
     override val jobs = MutableStateFlow(initial)
+    override val documentsInUse = MutableStateFlow(false)
     val cancelled = mutableListOf<TransferId>()
 
-    override fun upload(directory: String, folder: String, document: LocalDocument): TransferId = error("not used")
+    override fun uploadAll(directory: String, folder: String, documents: List<LocalDocument>) = error("not used")
 
     override fun download(directory: String, path: String, document: LocalDocument): TransferId = error("not used")
 
@@ -48,6 +68,7 @@ private class FakeQueue(initial: List<TransferJob>) : TransferQueue {
 
     override fun cancel(id: TransferId) {
         cancelled += id
+        jobs.value = jobs.value.map { if (it.id == id) it.copy(status = TransferStatus.Cancelled) else it }
     }
 
     override fun clearFinished() = error("not used")
@@ -64,10 +85,11 @@ private class FakeQueue(initial: List<TransferJob>) : TransferQueue {
 class TransferServiceTest {
     private val context: Application = ApplicationProvider.getApplicationContext()
     private val queue = FakeQueue(emptyList())
+    private var serviceQueue: TransferQueue = queue
 
     @Before
     fun koin() {
-        startKoin { modules(module { single<TransferQueue> { queue } }) }
+        startKoin { modules(module { single<TransferQueue> { serviceQueue } }) }
     }
 
     @After
@@ -192,6 +214,55 @@ class TransferServiceTest {
     }
 
     @Test
+    fun `hidden jobs and asynchronous cleanup keep grants until the queue releases the documents`() {
+        val document = Uri.parse("content://test.documents/doc/1")
+        context.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        queue.documentsInUse.value = true
+        queue.jobs.value = listOf(DOWNLOADING_UNKNOWN)
+        val controller = started()
+        queue.jobs.value = emptyList()
+        idle()
+        val preparing = assertNotNull(shown())
+        assertEquals("Preparing transfers", preparing.title())
+        assertTrue(preparing.actions.isNullOrEmpty())
+        assertEquals(null, preparing.text())
+        controller.withIntent(TransferService.cancelIntent(context)).startCommand(0, 2)
+        idle()
+
+        assertFalse(shadowOf(controller.get()).isStoppedBySelf)
+        assertEquals(listOf(document), context.contentResolver.persistedUriPermissions.map { it.uri })
+        queue.documentsInUse.value = false
+        idle()
+        assertTrue(shadowOf(controller.get()).isStoppedBySelf)
+        assertTrue(context.contentResolver.persistedUriPermissions.isEmpty())
+    }
+
+    @Test
+    fun `a cleanup-only start follows grant use until cleanup ends`() {
+        val document = Uri.parse("content://test.documents/doc/1")
+        context.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        queue.documentsInUse.value = true
+        val service = started().get()
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        assertEquals(listOf(document), context.contentResolver.persistedUriPermissions.map { it.uri })
+
+        queue.documentsInUse.value = false
+        idle()
+        assertTrue(context.contentResolver.persistedUriPermissions.isEmpty())
+        assertTrue(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    fun `refused promotion keeps grants for hidden cleanup`() {
+        val document = Uri.parse("content://test.documents/doc/1")
+        context.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        queue.documentsInUse.value = true
+        val service = refused().get()
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertEquals(listOf(document), context.contentResolver.persistedUriPermissions.map { it.uri })
+    }
+
+    @Test
     fun `refused the foreground on an idle queue, it gives the grants back and stops without failing`() {
         val document = Uri.parse("content://test.documents/doc/1")
         context.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -214,6 +285,23 @@ class TransferServiceTest {
         assertTrue(shadowOf(service).isStoppedBySelf)
         assertEquals(null, shown(), "a notification without the foreground")
         assertEquals(listOf(document), context.contentResolver.persistedUriPermissions.map { it.uri })
+    }
+
+    @Test
+    fun `timeout stops pending notification updates and a later start follows again`() {
+        queue.jobs.value = listOf(UPLOADING)
+        queue.documentsInUse.value = true
+        val controller = started()
+        queue.jobs.value = emptyList()
+        controller.get().onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        idle()
+        assertEquals(null, shown())
+
+        controller.startCommand(0, 2)
+        idle()
+        queue.jobs.value = listOf(UPLOADING.copy(bytesDone = 80))
+        idle()
+        assertEquals(80, assertNotNull(shown()).extras.getInt(Notification.EXTRA_PROGRESS))
     }
 
     @Test
@@ -240,14 +328,73 @@ class TransferServiceTest {
     }
 
     @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `the notification atomically cancels an older overwrite retry before stopping the runner`() = runTest {
+        val uploads = mutableListOf<String>()
+        val port = object : BoundFileTransfers, FileTransfers by NoFileService {
+            override fun boundTo(profileId: ServerProfileId, generation: Long): FileTransfers = this
+
+            override suspend fun upload(
+                directory: String,
+                path: String,
+                source: InputStream,
+                overwrite: Boolean,
+                onProgress: (Long) -> Unit,
+            ) {
+                uploads += path
+                if (path == "/work/new") awaitCancellation()
+                if (!overwrite) throw FilesException(FilesFailure.AlreadyExists)
+            }
+        }
+        val state = ConnectionState.Connected(
+            client = unused(),
+            info = ServerInfo("2.2.5"),
+            generation = 1,
+            server = ConnectionServer(ServerProfileId("test"), HostEndpoint("test.example", 22)),
+        )
+        // A per-ID cancellation of the newer job would immediately run the older retry.
+        val scope = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
+        val real = DefaultTransferQueue(port, scope, connectionState = MutableStateFlow(state))
+        serviceQueue = real
+        val retry = real.upload("/work", "/work", FakeDocument("old"))
+        real.upload("/work", "/work", FakeDocument("new"))
+        real.answerOverwrite(retry, overwrite = true)
+        assertEquals(listOf(TransferStatus.Queued, TransferStatus.Running), real.jobs.value.map { it.status })
+        val controller = started()
+
+        controller.withIntent(TransferService.cancelIntent(context)).startCommand(0, 2)
+        idle()
+        assertEquals(listOf("/work/old", "/work/new"), uploads)
+        assertTrue(real.jobs.value.all { it.status == TransferStatus.Cancelled })
+        assertTrue(shadowOf(controller.get()).isStoppedBySelf)
+    }
+
+    @Test
     fun `the cancel action cancels every unfinished job`() {
         queue.jobs.value = listOf(UPLOADED, UPLOADING, QUEUED, AWAITING)
         val controller = started()
 
         controller.withIntent(TransferService.cancelIntent(context)).startCommand(0, 2)
-        idle()
+        // Before the main dispatcher gets another turn, the service must already be idle.
+        assertTrue(shadowOf(controller.get()).isStoppedBySelf)
+        assertTrue(shadowOf(controller.get()).isForegroundStopped)
+        // The cancelAll extension uses newest-first cancellation for non-production queues.
+        assertEquals(listOf(AWAITING.id, QUEUED.id, UPLOADING.id), queue.cancelled)
+    }
 
-        assertEquals(listOf(UPLOADING.id, QUEUED.id, AWAITING.id), queue.cancelled)
+    @Test
+    fun `a cold cancel releases grants even when the foreground start is refused`() {
+        val document = Uri.parse("content://test.documents/doc/1")
+        context.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        queue.jobs.value = listOf(AWAITING)
+        val controller = Robolectric.buildService(TransferService::class.java, TransferService.cancelIntent(context)).create()
+        controllers += controller
+        shadowOf(controller.get()).setThrowInStartForeground(IllegalStateException("not allowed"))
+
+        controller.startCommand(0, 1)
+
+        assertTrue(shadowOf(controller.get()).isStoppedBySelf)
+        assertTrue(context.contentResolver.persistedUriPermissions.isEmpty())
     }
 
     @Test

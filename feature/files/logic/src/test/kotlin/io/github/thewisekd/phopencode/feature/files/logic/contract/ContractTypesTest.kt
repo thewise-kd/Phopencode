@@ -310,6 +310,7 @@ class ContractTypesTest {
         assertMasked(TransferIntent.DownloadTo(Document(secretText)), secretText)
         val hit = ContentHit(secretPath, 3, secretText)
         assertMasked(hit, secretPath, secretText, "token")
+        assertMasked(ContentSearchHits(listOf(hit), ContentSearchTool.Grep), secretPath, secretText, "token")
         assertMasked(SearchResult.Name(entry), secretPath, "token")
         assertMasked(SearchResult.Content(hit), secretPath, secretText, "token")
         assertMasked(

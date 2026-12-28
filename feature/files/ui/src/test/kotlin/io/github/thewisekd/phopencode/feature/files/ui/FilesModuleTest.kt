@@ -1,13 +1,18 @@
 package io.github.thewisekd.phopencode.feature.files.ui
 
+import io.github.thewisekd.phopencode.core.model.FileEntry
+import io.github.thewisekd.phopencode.core.model.FileEntryType
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionManager
 import io.github.thewisekd.phopencode.core.remote.connection.OpencodeClientFactory
 import io.github.thewisekd.phopencode.core.remote.connection.ServerResolver
 import io.github.thewisekd.phopencode.core.remote.connection.ServerTools
 import io.github.thewisekd.phopencode.core.ssh.api.SshConnector
+import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.KnownHostsStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
+import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
+import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorBlock
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorState
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileChanges
@@ -28,6 +33,8 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferQueue
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferState
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreePresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeState
+import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerContent
+import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerState
 import io.github.thewisekd.phopencode.feature.files.logic.service.ConnectionFileService
@@ -36,8 +43,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -57,7 +66,7 @@ import kotlin.test.assertTrue
 private const val ROOT = "/srv/çalışma alanı"
 
 /** An implementation that fails every call; the idle manager below never makes one. */
-private inline fun <reified T : Any> unused(): T =
+internal inline fun <reified T : Any> unused(): T =
     Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, _ ->
         error("Not used: ${method.name}")
     } as T
@@ -84,7 +93,9 @@ class FilesModuleTest {
     private val appScope = CoroutineScope(Job())
     private val screenScope = CoroutineScope(Job())
 
-    private fun koin(): Koin = startKoin {
+    private val settings = MutableStateFlow(AppSettings())
+
+    private fun koin(content: FileContent? = null): Koin = startKoin {
         allowOverride(true)
         modules(
             filesModule,
@@ -92,6 +103,12 @@ class FilesModuleTest {
                 single { TransferQueueScope(appScope) }
                 single<GitChanges> { GitChanges { emptyList() } }
                 single { idleConnection(appScope) }
+                single<SettingsRepository> {
+                    object : SettingsRepository by unused<SettingsRepository>() {
+                        override fun observe() = settings
+                    }
+                }
+                if (content != null) single<FileContent> { content }
             },
         )
     }.koin
@@ -124,6 +141,31 @@ class FilesModuleTest {
             TransferState(directory = ROOT, folder = transfer.path),
             koin.get<TransferPresenter> { parametersOf(transfer, screenScope) }.state.value,
         )
+    }
+
+    @Test
+    fun `viewer and editor use the current settings limit`() = runTest {
+        val files = object : FileContent by NoFileService {
+            override suspend fun stat(directory: String, path: String) = FileEntry(path, FileEntryType.File, sizeBytes = 3)
+            override suspend fun read(directory: String, path: String, maxBytes: Long) = "abc".toByteArray()
+        }
+        val koin = koin(files)
+        fun viewer() = koin.get<ViewerPresenter> { parametersOf(FilesRoute.Viewer(ROOT, "a.txt", null), backgroundScope) }
+        fun editor() = koin.get<EditorPresenter> { parametersOf(FilesRoute.Editor(ROOT, "a.txt"), backgroundScope) }
+
+        settings.value = AppSettings(fileSizeLimitBytes = 2)
+        val warned = viewer()
+        val blocked = editor()
+        testScheduler.runCurrent()
+        assertEquals(ViewerContent.TooLarge(3, 2, canOpenAnyway = true), warned.state.value.content)
+        assertEquals(EditorBlock.TooLarge, blocked.state.value.blocked)
+
+        settings.value = AppSettings(fileSizeLimitBytes = 3)
+        warned.onIntent(ViewerIntent.Refresh)
+        val editable = editor()
+        testScheduler.runCurrent()
+        assertEquals(ViewerContent.Text("abc"), warned.state.value.content)
+        assertEquals("abc", editable.state.value.text)
     }
 
     @Test

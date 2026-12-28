@@ -9,11 +9,12 @@ import android.os.IBinder
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferQueue
+import io.github.thewisekd.phopencode.feature.files.logic.transfer.cancelAll
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.koin.mp.KoinPlatform
 
@@ -51,17 +52,17 @@ class TransferService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
+        if (intent?.action == ACTION_CANCEL) queue.cancelAll()
         val summary = summarize(queue.jobs.value)
-        if (intent?.action == ACTION_CANCEL) cancelAll()
         if (!goForeground(summary)) {
+            stopFollowing()
             // Refused: stop at once, since running on would leave the foreground-start deadline
             // pending. Grants go back now only if no job needs them.
-            if (summary == null) releaseTransferGrants(contentResolver)
+            if (summary == null && !queue.documentsInUse.value) releaseTransferGrants(contentResolver)
             stopSelf()
             return START_NOT_STICKY
         }
-        follow()
-        if (summary == null) stopIdle()
+        if (summary == null && !queue.documentsInUse.value) stopIdle() else follow()
         return START_NOT_STICKY
     }
 
@@ -70,14 +71,20 @@ class TransferService : Service() {
      * start came last. Grants still held go back at the next idle stop.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
+        stopFollowing()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
+        stopFollowing()
+        super.onDestroy()
+    }
+
+    /** stopSelf does not destroy the service immediately: prevent late notification reposts. */
+    private fun stopFollowing() {
         scope?.cancel()
         scope = null
-        super.onDestroy()
     }
 
     private fun follow() {
@@ -85,19 +92,18 @@ class TransferService : Service() {
         val following = MainScope()
         scope = following
         following.launch {
-            queue.jobs.map(::summarize).distinctUntilChanged().collect { summary ->
-                if (summary == null) {
-                    stopIdle()
-                } else {
-                    getSystemService(NotificationManager::class.java)
-                        .notify(NOTIFICATION_ID, transferNotification(this@TransferService, summary))
+            // A hidden runner or queued deletion can outlive the last visible job. While waiting,
+            // replace its notification with the generic foreground notification (no stale name).
+            combine(queue.jobs, queue.documentsInUse) { jobs, busy -> summarize(jobs) to busy }
+                .distinctUntilChanged().collect { (summary, busy) ->
+                    if (summary == null && !busy && !queue.documentsInUse.value) {
+                        stopIdle()
+                    } else {
+                        getSystemService(NotificationManager::class.java)
+                            .notify(NOTIFICATION_ID, transferNotification(this@TransferService, summary))
+                    }
                 }
-            }
         }
-    }
-
-    private fun cancelAll() {
-        queue.jobs.value.filterNot { it.status.isFinished }.forEach { queue.cancel(it.id) }
     }
 
     /** False when the system refused, as when the app is not allowed to start one from the background. */
@@ -117,6 +123,7 @@ class TransferService : Service() {
 
     /** The queue is idle: no job needs a picked document any more, so their grants go back too. */
     private fun stopIdle() {
+        stopFollowing()
         releaseTransferGrants(contentResolver)
         stop()
     }

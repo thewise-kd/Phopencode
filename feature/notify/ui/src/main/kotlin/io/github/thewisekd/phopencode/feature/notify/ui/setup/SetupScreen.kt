@@ -179,9 +179,8 @@ private val SetupError.retryIntent: SetupIntent?
         null
     } else {
         when (step) {
-            SetupStep.Load -> null
+            SetupStep.Load, SetupStep.CheckStatus -> SetupIntent.RefreshStatus
             SetupStep.SaveServer -> SetupIntent.SaveServer
-            SetupStep.CheckStatus -> SetupIntent.RefreshStatus
             SetupStep.Install -> SetupIntent.Install
             SetupStep.Remove -> SetupIntent.Remove
             SetupStep.SendTest -> SetupIntent.SendTest
@@ -314,7 +313,7 @@ private fun ServiceCard(state: SetupState, onIntent: (SetupIntent) -> Unit, onRe
     }
     Button(
         onClick = { onIntent(SetupIntent.Install) },
-        enabled = idle,
+        enabled = idle && state.hasTopic,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = spacing.touchTarget)
@@ -343,7 +342,7 @@ private fun TestCard(state: SetupState, onIntent: (SetupIntent) -> Unit) {
     BodyText(stringResource(R.string.notify_setup_test_message))
     FilledTonalButton(
         onClick = { onIntent(SetupIntent.SendTest) },
-        enabled = !state.busy,
+        enabled = !state.busy && state.hasTopic,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = spacing.touchTarget)
@@ -389,7 +388,7 @@ private fun TestSent() {
 private fun ServerCard(state: SetupState, onIntent: (SetupIntent) -> Unit) {
     val spacing = PhopencodeTheme.spacing
     val problem = state.serverProblem
-    val canSave = state.serverEdited && problem == null && !state.busy
+    val canSave = state.hasTopic && state.serverEdited && problem == null && !state.busy
     val note = when {
         problem != null -> stringResource(problem.messageRes)
         state.status.isInstalled -> stringResource(R.string.notify_setup_server_reinstall_hint)
@@ -418,7 +417,7 @@ private fun ServerCard(state: SetupState, onIntent: (SetupIntent) -> Unit) {
     ) {
         TextButton(
             onClick = { onIntent(SetupIntent.ResetServer) },
-            enabled = state.server != NtfyServer.DEFAULT && !state.busy,
+            enabled = state.hasTopic && state.server != NtfyServer.DEFAULT && !state.busy,
             modifier = Modifier.heightIn(min = spacing.touchTarget).testTag(SETUP_SERVER_RESET_TAG),
         ) {
             Text(stringResource(R.string.notify_setup_server_reset))
@@ -466,6 +465,10 @@ private fun StillProgress(message: String, modifier: Modifier = Modifier) {
         )
     }
 }
+
+/** True once loading has produced a topic; controls that require it stay disabled before then. */
+private val SetupState.hasTopic: Boolean
+    get() = subscriptionLink != null
 
 private val NotifyServiceStatus?.isInstalled: Boolean
     get() = this == NotifyServiceStatus.Stopped || this == NotifyServiceStatus.Running

@@ -668,6 +668,29 @@ class DefaultFormPresenterTest {
     }
 
     @Test
+    fun `hostless and whitespace-padded web addresses are not opened`() = runTest {
+        val (chat, presenter) = setup()
+        val urls = listOf(
+            "https:///path",
+            "https://",
+            "http://:8080/path",
+            "https://bad_host.example/login",
+            "https://x.example ",
+            "\thttps://x.example",
+        )
+        chat.show(form("frm_x", *urls.mapIndexed { i, url -> FormField.External(key = "e$i", url = url) }.toTypedArray()))
+        runCurrent()
+        val events = mutableListOf<FormEvent>()
+        backgroundScope.launch { presenter.events.toList(events) }
+
+        urls.indices.forEach { presenter.onIntent(FormIntent.OpenExternal(FormId("frm_x"), "e$it")) }
+        runCurrent()
+
+        assertTrue(events.isEmpty())
+        urls.indices.forEach { assertEquals(FieldProblem.NotOpened, presenter.problemOf("e$it", "frm_x")) }
+    }
+
+    @Test
     fun `nothing prints the user's answers or the model's text`() = runTest {
         val (chat, presenter) = setup()
         val field = FormField.FreeText(key = "pw", title = "Title " + marker)

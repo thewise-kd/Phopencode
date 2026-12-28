@@ -7,6 +7,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /** A server's `pattern` is never run on the phone: the server alone enforces it. */
 class FormFieldsTest {
@@ -51,5 +52,43 @@ class FormFieldsTest {
                 FieldAnswer.Text("not-mail"),
             ),
         )
+    }
+
+    @Test
+    fun `webUrlHost and isWebUrl accept only untrimmed http and https addresses with a non-blank host`() {
+        val valid = listOf(
+            "https://auth.example.com/login?code=demo" to "auth.example.com",
+            "http://intranet.local/sso" to "intranet.local",
+            "HTTPS://AUTH.EXAMPLE.COM:8443/path#frag" to "AUTH.EXAMPLE.COM",
+            "https://[::1]:8443/login" to "[::1]",
+        )
+        for ((url, expectedHost) in valid) {
+            assertEquals(expectedHost, webUrlHost(url), url)
+            assertTrue(FormFields.isWebUrl(url), url)
+        }
+
+        val invalid = listOf(
+            " https://auth.example.com/login",
+            "https://auth.example.com/login ",
+            "\thttps://auth.example.com/login",
+            "https://auth.example.com/login\n",
+            "http:no-host",
+            "https:///path",
+            "https://",
+            "http://:8080/path",
+            "https://user@",
+            "https://bad_host.example/login",
+            "javascript:alert(1)",
+            "file:///etc/hosts",
+            "ftp://example.org",
+            "intent://x#Intent;end",
+            "//example.com/path",
+            "",
+            "   ",
+        )
+        for (url in invalid) {
+            assertNull(webUrlHost(url), url)
+            assertFalse(FormFields.isWebUrl(url), url)
+        }
     }
 }

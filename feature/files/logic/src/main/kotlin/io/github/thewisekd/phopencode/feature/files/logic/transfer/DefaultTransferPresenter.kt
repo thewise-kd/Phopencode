@@ -1,6 +1,8 @@
 package io.github.thewisekd.phopencode.feature.files.logic.transfer
 
 import io.github.thewisekd.phopencode.core.model.FileEntryType
+import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
+import io.github.thewisekd.phopencode.feature.files.logic.contract.BoundFileTransfers
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileTransfers
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
@@ -21,9 +23,13 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,7 +80,7 @@ class DefaultTransferPresenter(
 
     override fun onIntent(intent: TransferIntent) {
         when (intent) {
-            is TransferIntent.Upload -> intent.documents.forEach { queue.upload(directory, folder, it) }
+            is TransferIntent.Upload -> queue.uploadAll(directory, folder, intent.documents)
             is TransferIntent.RequestDownload -> change { it.copy(pendingDownload = intent.path) }
             is TransferIntent.DownloadTo -> downloadTo(intent.document)
             TransferIntent.CancelDownload -> change { it.copy(pendingDownload = null) }
@@ -103,6 +109,9 @@ class DefaultTransferPresenter(
 /**
  * The app's one transfer queue (P8.12), on the app's [scope] so that transfers outlive the screen.
  *
+ * - A job belongs to the profile and generation standing at enqueue. A disconnect fails unfinished
+ *   jobs. A replacement connection sees none of the old jobs, even while a runner is unwinding.
+ *   Every remote call checks the binding inside the port, independently of observer scheduling.
  * - Order: one job runs at a time, the oldest [TransferStatus.Queued] one. A job waiting for its
  *   overwrite answer does not hold up the ones after it; answered yes, it is queued again in its
  *   place, ahead of every newer job, and uploads with `overwrite`.
@@ -154,9 +163,10 @@ class DefaultTransferPresenter(
  *   test dispatcher.
  */
 class DefaultTransferQueue(
-    private val transfers: FileTransfers,
+    private val transfers: BoundFileTransfers,
     private val scope: CoroutineScope,
     private val cleanupContext: CoroutineContext = Dispatchers.IO,
+    private val connectionState: StateFlow<ConnectionState>,
 ) : TransferQueue {
     /**
      * @property job What [jobs] shows.
@@ -204,46 +214,84 @@ class DefaultTransferQueue(
 
     private val mutableJobs = MutableStateFlow<List<TransferJob>>(emptyList())
 
-    override val jobs: StateFlow<List<TransferJob>> = mutableJobs.asStateFlow()
+    // A download owns its grant until success or the end of cleanup, even if removed from entries.
+    private val pendingDownloads = mutableSetOf<TransferId>()
+    private val mutableDocumentsInUse = MutableStateFlow(false)
+    override val documentsInUse = mutableDocumentsInUse.asStateFlow()
 
-    override fun upload(directory: String, folder: String, document: LocalDocument): TransferId {
-        val name = document.name
-        val valid = isPlainName(name)
-        val id = add { id ->
-            TransferJob(
-                id = id,
-                direction = TransferDirection.Upload,
-                directory = directory,
-                remotePath = join(folder, name),
-                localName = name,
-                totalBytes = document.sizeBytes,
-                status = if (valid) TransferStatus.Queued else TransferStatus.Failed(FilesFailure.PathRejected),
-            ) to document
+    private val connected: ConnectionState.Connected?
+        get() = connectionState.value as? ConnectionState.Connected
+
+    private fun TransferJob.matches(connection: ConnectionState.Connected?): Boolean =
+        connection != null && serverProfileId == connection.server.profileId && connectionGeneration == connection.generation
+
+    private fun TransferJob.visibleOn(connection: ConnectionState.Connected?): Boolean =
+        if (connection == null) status.isFinished else matches(connection)
+
+    // A new screen or service can read the queue before the connection observer has run. Check
+    // snapshots (including the first replay) against the live connection at the point of delivery.
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    override val jobs: StateFlow<List<TransferJob>> = object : StateFlow<List<TransferJob>> by mutableJobs.asStateFlow() {
+        override val value: List<TransferJob>
+            get() = visible(mutableJobs.value)
+
+        override val replayCache: List<List<TransferJob>>
+            get() = listOf(value)
+
+        override suspend fun collect(collector: FlowCollector<List<TransferJob>>): Nothing =
+            mutableJobs.collect { collector.emit(visible(it)) }
+
+        private fun visible(snapshot: List<TransferJob>): List<TransferJob> {
+            val connection = connected
+            return snapshot.filter { it.visibleOn(connection) }
         }
-        watchScope()
-        startNext()
-        return id
     }
 
-    override fun download(directory: String, path: String, document: LocalDocument): TransferId {
-        val id = add { id ->
-            TransferJob(
-                id = id,
-                direction = TransferDirection.Download,
-                directory = directory,
-                remotePath = path,
-                localName = document.name,
-            ) to document
+    override fun uploadAll(directory: String, folder: String, documents: List<LocalDocument>): List<TransferId> =
+        enqueue(directory, folder, TransferDirection.Upload, documents.toList())
+
+    override fun download(directory: String, path: String, document: LocalDocument): TransferId =
+        enqueue(directory, path, TransferDirection.Download, listOf(document)).single()
+
+    /** Publish the whole selection in order under one binding, without querying any provider. */
+    private fun enqueue(
+        directory: String,
+        path: String,
+        direction: TransferDirection,
+        documents: List<LocalDocument>,
+    ): List<TransferId> {
+        if (documents.isEmpty()) return emptyList()
+        val added = synchronized(lock) {
+            val connection = connected
+            val selection = documents.map { document ->
+                val id = TransferId(nextId++)
+                if (direction == TransferDirection.Download) pendingDownloads += id
+                val job = TransferJob(
+                    id = id,
+                    direction = direction,
+                    directory = directory,
+                    remotePath = path,
+                    localName = if (direction == TransferDirection.Download) path.substringAfterLast('/') else "… ${id.value}",
+                    serverProfileId = connection?.server?.profileId,
+                    connectionGeneration = connection?.generation,
+                    status = if (connection == null) TransferStatus.Failed(FilesFailure.NotConnected) else TransferStatus.Queued,
+                )
+                Entry(job, document)
+            }
+            entries = entries + selection
+            publish()
+            selection
         }
+        if (added.first().job.status.isFinished) removePartialLater(added)
         watchScope()
         startNext()
-        return id
+        return added.map { it.job.id }
     }
 
     override fun answerOverwrite(id: TransferId, overwrite: Boolean) {
         synchronized(lock) {
             val entry = find(id) ?: return
-            if (entry.job.status != TransferStatus.AwaitingOverwrite) return
+            if (entry.job.status != TransferStatus.AwaitingOverwrite || !entry.job.matches(connected)) return
             val status = if (overwrite) TransferStatus.Queued else TransferStatus.Cancelled
             replace(entry.copy(job = entry.job.copy(status = status, bytesDone = 0), overwrite = overwrite))
         }
@@ -290,6 +338,38 @@ class DefaultTransferQueue(
             scope.coroutineContext[Job]
         } ?: return
         scopeJob.invokeOnCompletion { drain() }
+        scope.launch { connectionState.collect { connectionChanged() } }
+    }
+
+    /** Keep a running entry until its stream cleanup finishes, even if it is no longer visible. */
+    private fun connectionChanged() {
+        val stopped = mutableListOf<Entry>()
+        var runner: Job? = null
+        synchronized(lock) {
+            // Read the latest value under the queue lock: an older emission must not drop a new job.
+            val current = connected
+            entries = entries.mapNotNull { entry ->
+                val job = entry.job
+                when {
+                    job.matches(current) -> entry
+                    job.status == TransferStatus.Running -> {
+                        runner = entry.runner
+                        entry
+                    }
+                    else -> {
+                        if (!job.status.isFinished) stopped += entry
+                        when {
+                            current != null -> null
+                            job.status.isFinished -> entry
+                            else -> entry.copy(job = job.copy(status = TransferStatus.Failed(FilesFailure.NotConnected)))
+                        }
+                    }
+                }
+            }
+            publish()
+        }
+        runner?.cancel()
+        removePartialLater(stopped)
     }
 
     /**
@@ -303,7 +383,8 @@ class DefaultTransferQueue(
         }
         val (id, attempt, runner) = synchronized(lock) {
             if (entries.any { it.job.status == TransferStatus.Running }) return
-            val next = entries.firstOrNull { it.job.status == TransferStatus.Queued } ?: return
+            val current = connected ?: return
+            val next = entries.firstOrNull { it.job.status == TransferStatus.Queued && it.job.matches(current) } ?: return
             val attempt = next.attempt + 1
             val runner = scope.launch(start = CoroutineStart.LAZY) { run(next.job.id, attempt) }
             replace(
@@ -366,9 +447,12 @@ class DefaultTransferQueue(
         val entry = synchronized(lock) { find(id) } ?: return
         val outcome = try {
             yield()
+            val current = connected
+            if (current == null || !entry.job.matches(current)) throw FilesException(FilesFailure.NotConnected)
+            val pinned = transfers.boundTo(current.server.profileId, current.generation)
             when (entry.job.direction) {
-                TransferDirection.Upload -> upload(entry, attempt)
-                TransferDirection.Download -> download(entry, attempt)
+                TransferDirection.Upload -> upload(entry, attempt, pinned)
+                TransferDirection.Download -> download(entry, attempt, pinned)
             }
         } catch (e: CancellationException) {
             finish(entry, attempt, Outcome.Cancelled)
@@ -390,12 +474,14 @@ class DefaultTransferQueue(
      * server holds the whole file, so a failure closing the stream afterwards is ignored and the
      * job is done; after a port failure it is ignored too, so that the port's reason shows.
      */
-    private suspend fun upload(entry: Entry, attempt: Int): Outcome {
-        val job = entry.job
+    private suspend fun upload(entry: Entry, attempt: Int, pinned: FileTransfers): Outcome {
+        // An overwrite retries the exact target the user approved, even if the provider renamed it.
+        val job = if (entry.overwrite) entry.job else resolveUpload(entry)
+        currentCoroutineContext().ensureActive()
         var sent = 0L
         val input = entry.document.openInput()
         return try {
-            transfers.upload(job.directory, job.remotePath, input, entry.overwrite) { bytes ->
+            pinned.upload(job.directory, job.remotePath, input, entry.overwrite) { bytes ->
                 sent = bytes
                 progress(job.id, attempt, bytes, total = null)
             }
@@ -407,14 +493,33 @@ class DefaultTransferQueue(
         }
     }
 
-    private suspend fun download(entry: Entry, attempt: Int): Outcome {
+    /** Only the running upload asks for metadata. A late answer cannot switch connections. */
+    private suspend fun resolveUpload(entry: Entry): TransferJob {
+        entry.document.prepareUpload()
+        currentCoroutineContext().ensureActive()
+        val name = entry.document.name
+        if (!isPlainName(name)) throw FilesException(FilesFailure.PathRejected)
+        val job = entry.job.copy(
+            remotePath = join(entry.job.remotePath, name),
+            localName = name,
+            totalBytes = entry.document.sizeBytes,
+        )
+        currentCoroutineContext().ensureActive()
+        synchronized(lock) {
+            if (!job.matches(connected)) throw FilesException(FilesFailure.NotConnected)
+            replace(entry.copy(job = job))
+        }
+        return job
+    }
+
+    private suspend fun download(entry: Entry, attempt: Int, pinned: FileTransfers): Outcome {
         val job = entry.job
-        val stat = transfers.stat(job.directory, job.remotePath)
+        val stat = pinned.stat(job.directory, job.remotePath)
         if (stat.type == FileEntryType.Directory) throw FilesException(FilesFailure.Unsupported)
         progress(job.id, attempt, bytes = 0, total = stat.sizeBytes)
         val sink = entry.document.openOutput()
         val written = try {
-            transfers.download(job.directory, job.remotePath, sink) { bytes ->
+            pinned.download(job.directory, job.remotePath, sink) { bytes ->
                 progress(job.id, attempt, bytes, total = null)
             }
         } catch (@Suppress("TooGenericExceptionCaught") e: Throwable) {
@@ -458,11 +563,20 @@ class DefaultTransferQueue(
             val current = find(entry.job.id) ?: return@synchronized
             if (current.attempt != attempt || current.job.status != TransferStatus.Running) return@synchronized
             val job = current.job
-            val next = when (outcome) {
-                is Outcome.Done -> job.copy(status = TransferStatus.Done, bytesDone = outcome.bytes, totalBytes = outcome.bytes)
-                Outcome.AwaitingOverwrite -> job.copy(status = TransferStatus.AwaitingOverwrite, bytesDone = 0)
-                is Outcome.Failed -> job.copy(status = TransferStatus.Failed(outcome.reason))
-                Outcome.Cancelled -> job.copy(status = TransferStatus.Cancelled)
+            val connection = connected
+            if (outcome is Outcome.Done) pendingDownloads.remove(job.id)
+            if (connection != null && !job.matches(connection)) {
+                entries = entries.filterNot { it.job.id == job.id }
+                publish()
+                return@synchronized
+            }
+            // A disconnect during the final local close cannot undo a successful transfer.
+            val next = when {
+                outcome is Outcome.Done -> job.copy(status = TransferStatus.Done, bytesDone = outcome.bytes, totalBytes = outcome.bytes)
+                connection == null -> job.copy(status = TransferStatus.Failed(FilesFailure.NotConnected))
+                outcome == Outcome.AwaitingOverwrite -> job.copy(status = TransferStatus.AwaitingOverwrite, bytesDone = 0)
+                outcome is Outcome.Failed -> job.copy(status = TransferStatus.Failed(outcome.reason))
+                else -> job.copy(status = TransferStatus.Cancelled)
             }
             replace(current.copy(job = next, runner = null))
         }
@@ -492,7 +606,17 @@ class DefaultTransferQueue(
      */
     private fun removePartial(entry: Entry) {
         if (entry.job.direction != TransferDirection.Download) return
-        val document = entry.document
+        try {
+            deleteOrTruncate(entry.document)
+        } finally {
+            synchronized(lock) {
+                pendingDownloads.remove(entry.job.id)
+                updateDocumentUse()
+            }
+        }
+    }
+
+    private fun deleteOrTruncate(document: LocalDocument) {
         val deleted = try {
             document.delete()
         } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
@@ -508,15 +632,6 @@ class DefaultTransferQueue(
 
     // The model
 
-    private inline fun add(make: (TransferId) -> Pair<TransferJob, LocalDocument>): TransferId =
-        synchronized(lock) {
-            val id = TransferId(nextId++)
-            val (job, document) = make(id)
-            entries = entries + Entry(job, document)
-            publish()
-            id
-        }
-
     private fun find(id: TransferId): Entry? = entries.firstOrNull { it.job.id == id }
 
     /** Replaces the entry of the same ID and publishes; call it holding [lock]. */
@@ -526,7 +641,15 @@ class DefaultTransferQueue(
     }
 
     private fun publish() {
-        mutableJobs.value = entries.map { it.job }
+        updateDocumentUse()
+        // Notify existing collectors immediately even if only an old, still unwinding runner remains.
+        val connection = connected
+        mutableJobs.value = entries.mapNotNull { entry -> entry.job.takeIf { it.visibleOn(connection) } }
+    }
+
+    /** Called under [lock]. Hidden runners retain their documents until finish, regardless of UI visibility. */
+    private fun updateDocumentUse() {
+        mutableDocumentsInUse.value = pendingDownloads.isNotEmpty() || entries.any { !it.job.status.isFinished }
     }
 
     private companion object {

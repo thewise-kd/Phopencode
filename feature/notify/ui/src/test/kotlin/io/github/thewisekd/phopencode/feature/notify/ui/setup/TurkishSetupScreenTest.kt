@@ -1,6 +1,8 @@
 package io.github.thewisekd.phopencode.feature.notify.ui.setup
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -12,6 +14,7 @@ import io.github.thewisekd.phopencode.feature.notify.logic.contract.NotifyFailur
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.NotifyServiceStatus
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.NtfyServerProblem
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.SetupError
+import io.github.thewisekd.phopencode.feature.notify.logic.contract.SetupIntent
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.SetupState
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.SetupStep
 import org.junit.Rule
@@ -19,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import kotlin.test.assertEquals
 
 /** The setup speaks Turkish on a Turkish phone: a sample of its strings, the parity check covers the rest. */
 @RunWith(RobolectricTestRunner::class)
@@ -90,5 +94,29 @@ class TurkishSetupScreenTest {
                 "\"ntfy'da abone ol\" düğmesine yeniden dokunun.",
         )
         shown("ntfy'ı indir")
+    }
+
+    @Test
+    fun `a failed load shows Tekrar dene in Turkish and disables actions until loaded`() {
+        val harness = compose.showSetup(
+            SetupState(
+                loading = false,
+                serverText = "https://ntfy.example.com",
+                subscriptionLink = null,
+                error = SetupError(SetupStep.Load, NotifyFailure.StorageFailed),
+            ),
+        )
+
+        shown("Bildirim ayarları yüklenemedi. ntfy ayarları bu telefonda okunamadı ya da kaydedilemedi.")
+        val retry = compose.onNodeWithText("Tekrar dene").performScrollTo()
+        retry.assertIsDisplayed()
+        retry.performClick()
+        assertEquals(listOf<SetupIntent>(SetupIntent.RefreshStatus), harness.intents)
+
+        compose.onNodeWithTag(SETUP_OPEN_TAG).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag(SETUP_INSTALL_TAG).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag(SETUP_TEST_TAG).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag(SETUP_SERVER_SAVE_TAG).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag(SETUP_REFRESH_TAG).performScrollTo().assertIsEnabled()
     }
 }

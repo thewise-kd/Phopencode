@@ -2,6 +2,7 @@ package io.github.thewisekd.phopencode.feature.files.logic.viewer
 
 import io.github.thewisekd.phopencode.core.model.FileEntry
 import io.github.thewisekd.phopencode.core.model.FileEntryType
+import io.github.thewisekd.phopencode.core.testing.storage.FakeSettingsRepository
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileContent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
@@ -11,6 +12,8 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerEvent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerMode
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerState
+import java.io.IOException
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -18,7 +21,12 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -654,5 +662,227 @@ class DefaultViewerPresenterTest {
         val printed = presenter.state.value.toString()
         assertFalse(printed.contains("private"))
         assertFalse(printed.contains("secret-ish"))
+    }
+
+    // Settings-driven file size limit
+
+    private fun TestScope.configuredPresenter(
+        limitFlow: Flow<Long>,
+        path: String = PATH,
+        availableHeap: Long = 2L shl 30,
+        scope: CoroutineScope = backgroundScope,
+    ) = DefaultViewerPresenter(
+        directory = ROOT,
+        path = path,
+        line = null,
+        files = file,
+        scope = scope,
+        fileSizeLimitBytes = limitFlow,
+        availableHeapBytes = { availableHeap },
+    )
+
+    @Test
+    fun `configured file size limit governs direct open, warning and hard ceiling`() = runTest {
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(200L)
+        val limitFlow = settings.observe().map { it.fileSizeLimitBytes }
+
+        // At the configured limit: opens directly.
+        file.content = ByteArray(200) { 'a'.code.toByte() }
+        val direct = configuredPresenter(limitFlow)
+        runCurrent()
+        assertEquals(ViewerContent.Text("a".repeat(200)), direct.state.value.content)
+        assertEquals(listOf("read $ROOT $PATH 200"), file.reads)
+
+        // Above the configured limit, up to 10x: warns, and OpenAnyway reads up to 2000.
+        file.calls.clear()
+        file.content = ByteArray(500) { 'b'.code.toByte() }
+        val warned = configuredPresenter(limitFlow)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(500L, 200L, canOpenAnyway = true), warned.state.value.content)
+        assertTrue(file.reads.isEmpty())
+
+        warned.onIntent(ViewerIntent.OpenAnyway)
+        runCurrent()
+        assertEquals(listOf("read $ROOT $PATH 2000"), file.reads)
+        assertEquals(ViewerContent.Text("b".repeat(500)), warned.state.value.content)
+
+        // Above 10x the configured limit: blocked, never read.
+        file.calls.clear()
+        file.statSize = 2_500L
+        val blocked = configuredPresenter(limitFlow)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(2_500L, 2_000L, canOpenAnyway = false), blocked.state.value.content)
+        assertTrue(file.reads.isEmpty())
+    }
+
+    @Test
+    fun `raising the limit in settings lets a warned or blocked file open on refresh`() = runTest {
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(200L)
+        file.content = ByteArray(500) { 'c'.code.toByte() }
+        val presenter = configuredPresenter(settings.observe().map { it.fileSizeLimitBytes })
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(500L, 200L, canOpenAnyway = true), presenter.state.value.content)
+
+        // Raising limit above the file size: refresh opens it directly even though the file's stat is unchanged.
+        settings.setFileSizeLimit(600L)
+        presenter.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.Text("c".repeat(500)), presenter.state.value.content)
+
+        settings.setFileSizeLimit(40L)
+        presenter.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(500L, 400L, canOpenAnyway = false), presenter.state.value.content)
+        settings.setFileSizeLimit(600L)
+        presenter.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.Text("c".repeat(500)), presenter.state.value.content)
+    }
+
+    @Test
+    fun `heap changes retry a heap block but never evict or reread unchanged loaded content`() = runTest {
+        val mib = 1L shl 20
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(10 * mib)
+        var heap = 64 * mib
+        file.statSize = 6 * mib
+        val viewer = DefaultViewerPresenter(
+            ROOT, PATH, null, file, backgroundScope,
+            fileSizeLimitBytes = settings.observe().map { it.fileSizeLimitBytes },
+            availableHeapBytes = { heap },
+        )
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(6 * mib, 4 * mib, false), viewer.state.value.content)
+
+        heap = 128 * mib
+        viewer.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        val text = ViewerContent.Text(file.content.decodeToString())
+        assertEquals(text, viewer.state.value.content)
+        for (available in listOf(127 * mib, 64 * mib, 160 * mib)) {
+            heap = available
+            viewer.onIntent(ViewerIntent.Refresh)
+            runCurrent()
+            assertEquals(text, viewer.state.value.content)
+        }
+        assertEquals(listOf("read $ROOT $PATH ${8 * mib}"), file.reads)
+        heap = 64 * mib
+        file.statSize = 7 * mib
+        viewer.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(7 * mib, 4 * mib, false), viewer.state.value.content)
+    }
+
+    @Test
+    fun `refresh withdraws open anyway when the budget falls and restores it on recovery`() = runTest {
+        val mib = 1L shl 20
+        var heap = 64 * mib
+        file.statSize = 2 * mib
+        val viewer = DefaultViewerPresenter(ROOT, PATH, null, file, backgroundScope, availableHeapBytes = { heap })
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(2 * mib, mib, true), viewer.state.value.content)
+        heap = 16 * mib
+        viewer.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(2 * mib, mib, false), viewer.state.value.content)
+        heap = 64 * mib
+        viewer.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(2 * mib, mib, true), viewer.state.value.content)
+        assertTrue(file.reads.isEmpty())
+    }
+
+    @Test
+    fun `viewer heap budget limits direct and open anyway reads even with a high setting`() = runTest {
+        val mib = 1L shl 20
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(100 * mib)
+        val limits = settings.observe().map { it.fileSizeLimitBytes }
+        file.statSize = 90 * mib
+        val blocked = configuredPresenter(limits, availableHeap = 128 * mib)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(90 * mib, 8 * mib, false), blocked.state.value.content)
+        assertTrue(file.reads.isEmpty())
+        file.statSize = 5 * mib
+        configuredPresenter(limits, availableHeap = 128 * mib)
+        runCurrent()
+        assertEquals(listOf("read $ROOT $PATH ${8 * mib}"), file.reads)
+        settings.setFileSizeLimit(2 * mib)
+        val warned = configuredPresenter(limits, availableHeap = 128 * mib)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(5 * mib, 2 * mib, true), warned.state.value.content)
+        warned.onIntent(ViewerIntent.OpenAnyway)
+        runCurrent()
+        assertEquals(2, file.reads.size)
+        assertEquals("read $ROOT $PATH ${8 * mib}", file.reads.last())
+    }
+
+    @Test
+    fun `raising the limit above 10 MiB raises the hard ceiling too and still caps at 100 MiB`() = runTest {
+        val mib = 1L shl 20
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(25 * mib)
+        val limitFlow = settings.observe().map { it.fileSizeLimitBytes }
+
+        // 15 MiB is above the default 10 MiB hard ceiling, yet below the configured 25 MiB limit: opens directly.
+        file.statSize = 15 * mib
+        file.content = "small body".toByteArray()
+        val opened = configuredPresenter(limitFlow)
+        runCurrent()
+        assertEquals(ViewerContent.Text("small body"), opened.state.value.content)
+        assertEquals(listOf("read $ROOT $PATH ${25 * mib}"), file.reads)
+
+        // 30 MiB warns at 25 MiB and can open anyway up to the 100 MiB cap.
+        file.calls.clear()
+        file.statSize = 30 * mib
+        val warned = configuredPresenter(limitFlow)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(30 * mib, 25 * mib, canOpenAnyway = true), warned.state.value.content)
+        warned.onIntent(ViewerIntent.OpenAnyway)
+        runCurrent()
+        assertEquals(listOf("read $ROOT $PATH ${100 * mib}"), file.reads)
+
+        // 105 MiB exceeds the 100 MiB cap and cannot be opened.
+        file.calls.clear()
+        file.statSize = 105 * mib
+        val blocked = configuredPresenter(limitFlow)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(105 * mib, 100 * mib, canOpenAnyway = false), blocked.state.value.content)
+    }
+
+    @Test
+    fun `invalid or failing configured limits fall back safely without running in the constructor`() = runTest {
+        var collected = 0
+        val failing = flow<Long> {
+            collected++
+            throw IOException("storage offline")
+        }
+        // Like Main.immediate, start launch inline but dispatch the continuation after yield.
+        val pending = ArrayDeque<Runnable>()
+        val immediate = object : CoroutineDispatcher() {
+            override fun isDispatchNeeded(context: CoroutineContext) = false
+            override fun dispatch(context: CoroutineContext, block: Runnable) { pending.addLast(block) }
+        }
+        configuredPresenter(failing, scope = CoroutineScope(backgroundScope.coroutineContext + immediate))
+        assertEquals(0, collected, "settings flow is never collected in the constructor")
+        while (pending.isNotEmpty()) pending.removeFirst().run()
+        assertEquals(1, collected)
+        assertEquals(listOf("read $ROOT $PATH ${DefaultViewerPresenter.DEFAULT_WARN_BYTES}"), file.reads)
+
+        // Non-positive stored value falls back to default; huge value caps at 100 MiB.
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(-1L)
+        file.calls.clear()
+        configuredPresenter(settings.observe().map { it.fileSizeLimitBytes })
+        runCurrent()
+        assertEquals(listOf("read $ROOT $PATH ${DefaultViewerPresenter.DEFAULT_WARN_BYTES}"), file.reads)
+
+        settings.setFileSizeLimit(Long.MAX_VALUE)
+        file.calls.clear()
+        configuredPresenter(settings.observe().map { it.fileSizeLimitBytes })
+        runCurrent()
+        assertEquals(listOf("read $ROOT $PATH ${100L shl 20}"), file.reads)
     }
 }

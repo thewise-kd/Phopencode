@@ -633,4 +633,63 @@ class DefaultSessionCreatePresenterTest {
         assertEquals(0, fixture.createCalls())
         assertEquals(emptyList(), events)
     }
+
+    @Test
+    fun `creating a session started from a skill carries its skillId into OpenChat`() = runTest {
+        val fixture = connected()
+        val presenter = fixture.presenter(directory = "/srv/app", skillId = "skill-1")
+        val events = fixture.events(presenter)
+        settle()
+
+        presenter.onIntent(SessionCreateIntent.Create)
+        settle()
+
+        val created = fixture.client.sessions.list().items.single()
+        assertEquals(listOf<SessionCreateEvent>(SessionCreateEvent.OpenChat(created.id, skillId = "skill-1")), events)
+    }
+
+    @Test
+    fun `creating without a skill or with a blank skillId opens chat with no skillId`() = runTest {
+        val fixture = connected()
+        val plain = fixture.presenter(directory = "/srv/app")
+        val plainEvents = fixture.events(plain)
+        val blank = fixture.presenter(directory = "/srv/app", skillId = "   ")
+        val blankEvents = fixture.events(blank)
+        settle()
+
+        plain.onIntent(SessionCreateIntent.Create)
+        blank.onIntent(SessionCreateIntent.Create)
+        settle()
+
+        val plainEvent = plainEvents.single() as SessionCreateEvent.OpenChat
+        val blankEvent = blankEvents.single() as SessionCreateEvent.OpenChat
+        assertNull(plainEvent.skillId)
+        assertNull(blankEvent.skillId)
+        assertEquals(SessionCreateEvent.OpenChat(plainEvent.id), plainEvent)
+    }
+
+    @Test
+    fun `a session created with a skill before a disconnect still carries the skill once its server is back`() = runTest {
+        val fixture = connected()
+        val presenter = fixture.presenter(directory = "/srv/app", skillId = "skill-1")
+        val events = fixture.events(presenter)
+        settle()
+        val first = fixture.client
+        val gate = CompletableDeferred<Unit>()
+        fixture.recent.addGate = gate
+
+        presenter.onIntent(SessionCreateIntent.Create)
+        runCurrent()
+        val created = first.sessions.list().items.single()
+        fixture.manager.disconnect()
+        gate.complete(Unit)
+        settle()
+        assertEquals(emptyList(), events)
+
+        fixture.recent.addGate = null
+        fixture.connect()
+        settle()
+
+        assertEquals(listOf<SessionCreateEvent>(SessionCreateEvent.OpenChat(created.id, skillId = "skill-1")), events)
+    }
 }

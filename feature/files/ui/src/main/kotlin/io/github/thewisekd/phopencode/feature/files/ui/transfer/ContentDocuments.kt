@@ -5,14 +5,24 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.activity.result.contract.ActivityResultContract
 import io.github.thewisekd.phopencode.feature.files.logic.contract.LocalDocument
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.Semaphore
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * Turns a document picked in the system picker into a [LocalDocument]. Reads nothing: it is called
@@ -76,11 +86,34 @@ private val TRUNCATING_MODES = listOf("wt", "rwt")
 
 private class Metadata(val name: String?, val size: Long?)
 
-private fun ContentResolver.metadata(uri: Uri): Metadata {
+// The permits belong to the blocking calls, not to their cancellable waiters. No backlog of
+// abandoned requests can build up, even if a provider never returns from query or cancellation.
+private class ProviderCalls(parallelism: Int) {
+    private val permits = Semaphore(parallelism)
+    private val executor = Dispatchers.IO.limitedParallelism(parallelism).asExecutor()
+
+    fun tryStart(call: () -> Unit): Boolean {
+        if (!permits.tryAcquire()) return false
+        executor.execute {
+            try {
+                call()
+            } finally {
+                permits.release()
+            }
+        }
+        return true
+    }
+}
+
+internal const val MAX_PROVIDER_QUERIES = 4
+private val providerQueries = ProviderCalls(MAX_PROVIDER_QUERIES)
+private val providerCancellations = ProviderCalls(2)
+
+private fun ContentResolver.metadata(uri: Uri, signal: CancellationSignal): Metadata {
     var name: String? = null
     var size: Long? = null
     try {
-        query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { row ->
+        query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null, signal)?.use { row ->
             if (row.moveToFirst()) {
                 val nameColumn = row.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeColumn = row.getColumnIndex(OpenableColumns.SIZE)
@@ -88,6 +121,10 @@ private fun ContentResolver.metadata(uri: Uri): Metadata {
                 if (sizeColumn >= 0 && !row.isNull(sizeColumn)) size = row.getLong(sizeColumn).takeIf { it >= 0 }
             }
         }
+    } catch (cancelled: OperationCanceledException) {
+        throw CancellationException("Document lookup cancelled")
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (unreadable: RuntimeException) {
         // A provider that cannot tell: the fallback name and an unknown size.
     }
@@ -106,7 +143,28 @@ private class UriDocument(
     private val uri: Uri,
     private val fallbackName: String,
 ) : LocalDocument {
-    private val metadata by lazy { resolver.metadata(uri) }
+    @Volatile private var cached: Metadata? = null
+    private val metadata: Metadata
+        get() = cached ?: resolver.metadata(uri, CancellationSignal()).also { cached = it }
+
+    // Provider IPC can block, including cancellation itself. Abandon the wait immediately even
+    // if the provider ignores its signal. Only the queue runner may open or transfer bytes.
+    override suspend fun prepareUpload() {
+        if (cached != null) return
+        val result = suspendCancellableCoroutine<Metadata> { continuation ->
+            val signal = CancellationSignal()
+            continuation.invokeOnCancellation {
+                providerCancellations.tryStart { signal.cancel() }
+            }
+            val started = providerQueries.tryStart {
+                if (continuation.isActive) continuation.resumeWith(runCatching { resolver.metadata(uri, signal) })
+            }
+            if (!started) continuation.resumeWith(Result.failure(IOException("Document provider busy")))
+        }
+        // An abandoned worker must never overwrite a subsequent attempt's name with a fallback.
+        currentCoroutineContext().ensureActive()
+        cached = result
+    }
 
     override val name: String
         get() = documentName(metadata.name, fallbackName)

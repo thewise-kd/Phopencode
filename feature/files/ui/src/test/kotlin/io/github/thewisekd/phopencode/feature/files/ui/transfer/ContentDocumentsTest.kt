@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
@@ -17,11 +18,21 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 private const val AUTHORITY = "phopencode.test.documents"
 
@@ -35,8 +46,21 @@ class TestDocumentsProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?,
         sortOrder: String?,
+        cancellationSignal: CancellationSignal?,
+    ): Cursor {
+        onSignal?.invoke(cancellationSignal)
+        return query(uri, projection, selection, selectionArgs, sortOrder)
+    }
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?,
     ): Cursor {
         queries++
+        onQuery?.invoke()
         val columns = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
         val cursor = MatrixCursor(columns)
         val entry = names[uri.lastPathSegment] ?: return cursor
@@ -68,6 +92,8 @@ class TestDocumentsProvider : ContentProvider() {
     companion object {
         lateinit var directory: File
         var queries = 0
+        var onQuery: (() -> Unit)? = null
+        var onSignal: ((CancellationSignal?) -> Unit)? = null
 
         /** Modes refused with IllegalArgumentException and with FileNotFoundException. */
         val rejectedModes = mutableSetOf<String>()
@@ -100,19 +126,105 @@ class ContentDocumentsTest {
 
     @After
     fun clean() {
+        TestDocumentsProvider.onSignal = null
+        TestDocumentsProvider.onQuery = null
         TestDocumentsProvider.directory.deleteRecursively()
     }
 
     private fun uri(segment: String): Uri = Uri.parse("content://$AUTHORITY/doc/$segment")
 
     @Test
+    fun `cancelling upload metadata stops waiting even if the provider ignores cancellation`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val caller = Thread.currentThread()
+        TestDocumentsProvider.onQuery = {
+            check(Thread.currentThread() !== caller)
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            returned.countDown()
+        }
+        try {
+            val document = documents.open(uri("slow"), fallbackName = "upload", forWriting = false)
+            val job = launch(start = CoroutineStart.UNDISPATCHED) { document.prepareUpload() }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            withTimeout(5_000) { job.cancelAndJoin() }
+            assertTrue(job.isCancelled)
+            assertEquals(1L, returned.count)
+        } finally {
+            TestDocumentsProvider.onQuery = null
+            release.countDown()
+            assertTrue(returned.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun `the provider receives cancellation and reusing the document gets a fresh query and signal`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val signals = mutableListOf<CancellationSignal>()
+        TestDocumentsProvider.names["retry"] = "report.pdf" to 42L
+        TestDocumentsProvider.onSignal = { supplied ->
+            val signal = assertNotNull(supplied)
+            signals += signal
+            if (signals.size == 1) {
+                signal.setOnCancelListener { cancelled.countDown() }
+                entered.countDown()
+                cancelled.await(10, TimeUnit.SECONDS)
+            }
+            signal.throwIfCanceled()
+        }
+        val document = documents.open(uri("retry"), "upload", forWriting = false)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { document.prepareUpload() }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        withTimeout(5_000) { job.cancelAndJoin() }
+        assertTrue(cancelled.await(5, TimeUnit.SECONDS))
+        withTimeout(5_000) { document.prepareUpload() }
+        assertEquals(2, signals.size)
+        assertNotSame(signals.first(), signals.last())
+        assertFalse(signals.last().isCanceled)
+        assertEquals("report.pdf", document.name)
+        assertEquals(42L, document.sizeBytes)
+    }
+
+    @Test
+    fun `abandoned queries are bounded and saturated preparation fails without a fallback upload`() = runBlocking {
+        val release = CountDownLatch(1)
+        val returned = CountDownLatch(MAX_PROVIDER_QUERIES)
+        try {
+            repeat(MAX_PROVIDER_QUERIES) { index ->
+                val entered = CountDownLatch(1)
+                TestDocumentsProvider.onQuery = {
+                    entered.countDown()
+                    release.await(15, TimeUnit.SECONDS)
+                    returned.countDown()
+                }
+                val document = documents.open(uri("slow$index"), "upload", forWriting = false)
+                val job = launch(start = CoroutineStart.UNDISPATCHED) { document.prepareUpload() }
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                withTimeout(5_000) { job.cancelAndJoin() }
+            }
+            val next = documents.open(uri("next"), "upload", forWriting = false)
+            assertFailsWith<IOException> { withTimeout(5_000) { next.prepareUpload() } }
+            assertEquals(MAX_PROVIDER_QUERIES, TestDocumentsProvider.queries)
+        } finally {
+            TestDocumentsProvider.onQuery = null
+            release.countDown()
+            assertTrue(returned.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun `the name and size come from the provider`() {
         TestDocumentsProvider.names["1"] = "rapor.pdf" to 12L
 
         val document = documents.open(uri("1"), fallbackName = "upload", forWriting = false)
+        runBlocking { document.prepareUpload() }
 
         assertEquals("rapor.pdf", document.name)
         assertEquals(12L, document.sizeBytes)
+        assertEquals(1, TestDocumentsProvider.queries)
     }
 
     @Test

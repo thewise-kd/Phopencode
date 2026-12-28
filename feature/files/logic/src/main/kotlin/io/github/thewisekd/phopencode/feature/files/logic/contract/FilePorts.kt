@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.feature.files.logic.contract
 import io.github.thewisekd.phopencode.core.api.ApiException
 import io.github.thewisekd.phopencode.core.api.Location
 import io.github.thewisekd.phopencode.core.model.FileEntry
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.model.VcsFile
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionManager
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
@@ -112,6 +113,15 @@ interface FileTransfers {
 }
 
 /**
+ * A [FileTransfers] port that can pin its operations to one standing connection ([profileId] and
+ * [generation]), failing with [FilesFailure.NotConnected] if another server or generation stands
+ * when a call begins. Implemented by `ConnectionFileService`.
+ */
+interface BoundFileTransfers : FileTransfers {
+    fun boundTo(profileId: ServerProfileId, generation: Long): FileTransfers
+}
+
+/**
  * Name and content search under the project's folder. Filled by P8.1 (names through `FsApi.find`,
  * content through `rg` or `grep` over SSH, every argument through `ShellQuote`); used by the search
  * logic (P8.14).
@@ -126,10 +136,19 @@ interface FileSearch {
      * Lines that contain [query] as plain text, not a pattern; at most [limit]. [query] is passed as
      * one quoted argument after `--`, so it is never read as an option.
      *
-     * @param tool Fails with [FilesFailure.ToolMissing] when it is not installed; the search logic
-     *   then tries [ContentSearchTool.Grep].
+     * Runs `rg` when installed on the server and falls back to `grep` otherwise, returning the hits
+     * together with the [ContentSearchTool] that actually ran. Fails with [FilesFailure.ToolMissing]
+     * when neither tool (or `head`) is installed on the server.
      */
-    suspend fun searchContent(directory: String, query: String, tool: ContentSearchTool, limit: Int): List<ContentHit>
+    suspend fun searchContent(directory: String, query: String, limit: Int): ContentSearchHits
+}
+
+/** The hits of one content search together with the tool that actually ran; prints no path or text. */
+data class ContentSearchHits(
+    val hits: List<ContentHit>,
+    val tool: ContentSearchTool,
+) {
+    override fun toString(): String = "ContentSearchHits(hits=${hits.size}, tool=$tool)"
 }
 
 /** A line that matched a content search. */
@@ -213,7 +232,6 @@ object NoFileService : FileListing, FileContent, FileChanges, FileTransfers, Fil
     override suspend fun searchContent(
         directory: String,
         query: String,
-        tool: ContentSearchTool,
         limit: Int,
-    ): List<ContentHit> = unsupported()
+    ): ContentSearchHits = unsupported()
 }

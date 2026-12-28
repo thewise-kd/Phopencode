@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.connect.ui.hostkey
 
+import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -75,6 +76,11 @@ fun HostKeyScreen(
     onIntent: (HostKeyIntent) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // Let the presenter close the screen only after the manager has an answer. A stale request
+    // has nothing to reject, so Back can leave it normally.
+    BackHandler(enabled = state.loading || state.request != null || state.deciding) {
+        if (state.request != null && !state.deciding) onIntent(HostKeyIntent.Reject)
+    }
     PhopencodeScaffold(
         title = stringResource(R.string.connect_hostkey_title),
         modifier = modifier.fillMaxSize().testTag("placeholder:$route"),

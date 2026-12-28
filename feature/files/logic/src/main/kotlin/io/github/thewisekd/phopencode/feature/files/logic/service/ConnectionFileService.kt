@@ -8,14 +8,18 @@ import io.github.thewisekd.phopencode.core.files.FileException
 import io.github.thewisekd.phopencode.core.files.FileService
 import io.github.thewisekd.phopencode.core.files.FileWriteOptions
 import io.github.thewisekd.phopencode.core.files.RemoteFileService
+import io.github.thewisekd.phopencode.core.files.SearchTool
 import io.github.thewisekd.phopencode.core.model.FileEntry
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.remote.connection.BoundConnection
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionManager
 import io.github.thewisekd.phopencode.core.remote.connection.NotConnectedException
 import io.github.thewisekd.phopencode.core.ssh.api.RemoteExec
 import io.github.thewisekd.phopencode.core.ssh.api.SftpClient
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
+import io.github.thewisekd.phopencode.feature.files.logic.contract.BoundFileTransfers
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentHit
+import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentSearchHits
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentSearchTool
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileChanges
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileContent
@@ -55,7 +59,30 @@ fun interface FileServiceFactory {
 class ConnectionFileService(
     private val connection: ConnectionManager,
     private val services: FileServiceFactory = FileServiceFactory(::RemoteFileService),
-) : FileListing, FileContent, FileChanges, FileTransfers, FileSearch {
+) : FileListing, FileContent, FileChanges, BoundFileTransfers, FileSearch {
+
+    private data class TransferPin(val profileId: ServerProfileId, val generation: Long) {
+        override fun toString(): String = "TransferPin(generation=$generation)"
+    }
+
+    private inner class PinnedTransfers(private val pin: TransferPin) : FileTransfers {
+        override suspend fun stat(directory: String, path: String): FileEntry =
+            call(directory, pin) { it.stat(path) }
+
+        override suspend fun upload(
+            directory: String,
+            path: String,
+            source: InputStream,
+            overwrite: Boolean,
+            onProgress: (Long) -> Unit,
+        ) = call(directory, pin) { it.upload(path, source, FileWriteOptions(overwrite = overwrite), onProgress) }
+
+        override suspend fun download(directory: String, path: String, sink: OutputStream, onProgress: (Long) -> Unit): Long =
+            call(directory, pin) { it.download(path, sink, onProgress) }
+    }
+
+    override fun boundTo(profileId: ServerProfileId, generation: Long): FileTransfers =
+        PinnedTransfers(TransferPin(profileId, generation))
 
     override suspend fun list(directory: String, folder: String): List<FileEntry> =
         call(directory) { it.list(folder) }
@@ -111,10 +138,11 @@ class ConnectionFileService(
     /**
      * Lines under [directory] that hold [query] as plain text, case-sensitive.
      *
-     * Known limits:
-     * - [tool] is ignored: the file service picks `rg` when the server has it and `grep` otherwise,
-     *   and fails with [FilesFailure.ToolMissing] only when it has neither (or no `head`).
-     * - [limit] becomes [ContentQuery.maxResults], clamped to 1..[ContentQuery.MAX_RESULTS].
+     * The underlying [FileService] picks `rg` when installed on the server and falls back to `grep`
+     * otherwise, failing with [FilesFailure.ToolMissing] when neither tool (or `head`) is present;
+     * this method returns the hits together with the tool that actually ran.
+     *
+     * Known limit: [limit] becomes [ContentQuery.maxResults], clamped to 1..[ContentQuery.MAX_RESULTS].
      *
      * A [query] that is empty or not one line fails with [FilesFailure.Rejected] before anything is
      * sent.
@@ -122,13 +150,16 @@ class ConnectionFileService(
     override suspend fun searchContent(
         directory: String,
         query: String,
-        tool: ContentSearchTool,
         limit: Int,
-    ): List<ContentHit> {
+    ): ContentSearchHits {
         if (!ContentQuery.isValidText(query)) throw FilesException(FilesFailure.Rejected)
         val contentQuery = ContentQuery(text = query, maxResults = limit.coerceIn(1, ContentQuery.MAX_RESULTS))
         return call(directory) { service ->
-            service.searchContent(directory, contentQuery).matches.map { ContentHit(it.path, it.line, it.text) }
+            val result = service.searchContent(directory, contentQuery)
+            ContentSearchHits(
+                hits = result.matches.map { ContentHit(it.path, it.line, it.text) },
+                tool = result.tool.toContentSearchTool(),
+            )
         }
     }
 
@@ -136,9 +167,18 @@ class ConnectionFileService(
      * Runs [block] on a file service rooted at [directory], on the connection standing now. The SFTP
      * client, the command runner and the API's file search all come from the one [BoundConnection]
      * [ConnectionManager.withConnection] captured; nothing is looked up from the manager's state.
+     * When [pin] is set, the bound connection must match that exact server profile and generation
+     * before anything is opened.
      */
-    private suspend fun <T> call(directory: String, block: suspend (FileService) -> T): T = try {
+    private suspend fun <T> call(
+        directory: String,
+        pin: TransferPin? = null,
+        block: suspend (FileService) -> T,
+    ): T = try {
         connection.withConnection { bound ->
+            if (pin != null && (bound.server.profileId != pin.profileId || bound.generation != pin.generation)) {
+                throw NotConnectedException()
+            }
             val sftp = bound.openSftp(directory)
             try {
                 block(services.create(sftp, bound.exec, bound.fs))
@@ -162,6 +202,11 @@ class ConnectionFileService(
             } catch (_: Exception) {
                 // Closing is cleanup; the call's own outcome stands.
             }
+        }
+
+        fun SearchTool.toContentSearchTool(): ContentSearchTool = when (this) {
+            SearchTool.Ripgrep -> ContentSearchTool.Ripgrep
+            SearchTool.Grep -> ContentSearchTool.Grep
         }
     }
 }

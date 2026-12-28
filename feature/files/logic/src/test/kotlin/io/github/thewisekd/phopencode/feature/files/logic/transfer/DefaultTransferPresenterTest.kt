@@ -30,6 +30,10 @@ private class RecordingQueue : TransferQueue {
     val mutableJobs = MutableStateFlow<List<TransferJob>>(emptyList())
 
     override val jobs: StateFlow<List<TransferJob>> = mutableJobs
+    override val documentsInUse = MutableStateFlow(false)
+
+    override fun uploadAll(directory: String, folder: String, documents: List<LocalDocument>) =
+        documents.map { upload(directory, folder, it) }
 
     val calls = mutableListOf<String>()
     val documents = mutableListOf<LocalDocument>()
@@ -100,7 +104,7 @@ class DefaultTransferPresenterTest {
     @Test
     fun `follows a real queue end to end`() = runTest {
         val transfers = FakeTransfers()
-        val queue = DefaultTransferQueue(transfers, backgroundScope)
+        val queue = testQueue(transfers, backgroundScope)
         val presenter = presenter(queue)
 
         presenter.onIntent(TransferIntent.Upload(listOf(FakeDocument("a.txt", ByteArray(3)))))

@@ -21,7 +21,6 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
@@ -32,10 +31,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.update
@@ -94,7 +92,7 @@ import kotlinx.coroutines.yield
  *
  * Which server: the connection names its own profile in [ConnectionState.Connected.server]. A
  * client is opened or used only while the state is `Connected`, its `server.profileId` is
- * [ActiveServer]'s profile, and its generation is the one the client was opened on; otherwise the
+ * the [activeProfile], and its generation is the one the client was opened on; otherwise the
  * client is closed and browsing shows [FolderError.NotConnected]. So the previous server's
  * connection, still standing for a moment after the active server changes, is never browsed under
  * the new one, and the new server's connection serves on the next request whichever of the two
@@ -102,7 +100,7 @@ import kotlinx.coroutines.yield
  * checked again after a client is opened: a client whose connection changed while it opened is
  * closed unused. A listing belongs to the profile of the connection whose client made it.
  *
- * Recent folders follow [RecentFoldersStore.observe] for [ActiveServer]'s profile. A storage
+ * Recent folders follow [RecentFoldersStore.observe] for the [activeProfile]. A storage
  * failure shows [FolderError.StorageFailed], which a later listing does not clear; a failed read
  * is tried again a second later, and again after each further failure. Selecting a folder stores it and then reports it, even when storing failed: the pick matters more than the
  * history. It is stored under the profile the folder shown was listed for, and only while that
@@ -203,7 +201,7 @@ class DefaultFolderPresenter(
                 if (current != FolderPaths.ROOT) browse(FolderPaths.parent(current))
             }
             is FolderIntent.Select -> select(intent.path)
-            is FolderIntent.RemoveRecent -> removeRecent(intent.path)
+            is FolderIntent.RemoveRecent -> removeRecent(intent)
             FolderIntent.Retry -> {
                 // Browsing errors give way to the new listing; a storage failure is not about it.
                 mutableState.update { state ->
@@ -464,12 +462,23 @@ class DefaultFolderPresenter(
     }
 
     /**
-     * The connection standing now if it serves [profile], by default [ActiveServer]'s profile read
+     * Process restore connects without the progress screen that normally sets [ActiveServer].
+     * Initialize the shared selection from the standing connection only on a fresh process.
+     */
+    private fun activeProfile(): ServerProfileId? {
+        activeServer.id.value?.let { return it }
+        val connected = connection.state.value as? ConnectionState.Connected ?: return null
+        activeServer.restoreIfUnset(connected.server.profileId)
+        return activeServer.id.value
+    }
+
+    /**
+     * The connection standing now if it serves [profile], by default the [activeProfile] read
      * now: the state is `Connected` and its `server.profileId` is that profile. Null otherwise,
      * including without an active profile. A caller that has already read the active profile passes
      * it, so that a switch between two reads cannot mix two profiles.
      */
-    private fun serving(profile: ServerProfileId? = activeServer.id.value): ConnectionState.Connected? {
+    private fun serving(profile: ServerProfileId? = activeProfile()): ConnectionState.Connected? {
         if (profile == null) return null
         val connected = connection.state.value as? ConnectionState.Connected ?: return null
         return connected.takeIf { it.server.profileId == profile }
@@ -499,11 +508,15 @@ class DefaultFolderPresenter(
         CoroutineScope(closer).launch { closeQuietly(old) }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun followRecent() {
-        activeServer.id
-            .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else recentOf(id) }
-            .collect { recent -> mutableState.update { it.copy(recent = recent) } }
+        activeServer.id.collectLatest { id ->
+            // Invalidate the old rows even if the next store read suspends indefinitely.
+            mutableState.update { it.copy(recent = emptyList(), recentProfile = null) }
+            if (id == null) return@collectLatest
+            recentOf(id).collect { recent ->
+                mutableState.update { it.copy(recent = recent, recentProfile = id) }
+            }
+        }
     }
 
     private fun recentOf(id: ServerProfileId): Flow<List<String>> =
@@ -528,7 +541,7 @@ class DefaultFolderPresenter(
      * between cannot put this server's folder in another server's history.
      */
     private fun select(requested: String) {
-        val active = activeServer.id.value
+        val active = activeProfile()
         val listedFor = synchronized(lock) { shownProfile }
         if (active == null) {
             mutableState.update { it.withError(FolderError.NotConnected).withConnectionDetail() }
@@ -553,10 +566,12 @@ class DefaultFolderPresenter(
         }
     }
 
-    /** As in [select], the profile is the one active when the user asks. */
-    private fun removeRecent(path: String) {
-        val id = activeServer.id.value ?: return
-        scope.launch { storing { recentFolders.remove(id, path) } }
+    /** A delayed tap on an old row must never remove the same path from another server. */
+    private fun removeRecent(intent: FolderIntent.RemoveRecent) {
+        val owner = intent.profile ?: return
+        val displayed = mutableState.value
+        if (owner != activeServer.id.value || owner != displayed.recentProfile || intent.path !in displayed.recent) return
+        scope.launch { storing { recentFolders.remove(owner, intent.path) } }
     }
 
     /** Runs [block]; a failure shows [FolderError.StorageFailed]. Cancellation passes through. */

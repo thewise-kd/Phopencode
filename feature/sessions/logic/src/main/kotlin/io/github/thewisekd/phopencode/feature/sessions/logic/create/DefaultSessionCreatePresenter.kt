@@ -94,7 +94,7 @@ import kotlinx.coroutines.yield
  */
 class DefaultSessionCreatePresenter(
     private val directory: String?,
-    private val skillId: String?,
+    skillId: String?,
     private val connection: ConnectionManager,
     private val recentFolders: RecentFoldersStore,
     private val scope: CoroutineScope,
@@ -102,7 +102,7 @@ class DefaultSessionCreatePresenter(
     private val mutableState = MutableStateFlow(
         SessionCreateState(
             directory = directory.orEmpty(),
-            skillId = skillId,
+            skillId = skillId?.takeIf { it.isNotBlank() },
             folderError = typingError(directory.orEmpty()),
         ),
     )
@@ -370,7 +370,7 @@ class DefaultSessionCreatePresenter(
             connection.state.first { serves(it, profile) }
         }
         mutableState.update { it.copy(error = null) }
-        eventChannel.trySend(SessionCreateEvent.OpenChat(id))
+        eventChannel.trySend(SessionCreateEvent.OpenChat(id, skillId = state.value.skillId))
     }
 
     /** The created session, or null after showing why it could not be created. */

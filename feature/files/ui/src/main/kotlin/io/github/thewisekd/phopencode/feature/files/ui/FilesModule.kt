@@ -1,6 +1,8 @@
 package io.github.thewisekd.phopencode.feature.files.ui
 
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
+import io.github.thewisekd.phopencode.core.remote.connection.ConnectionManager
+import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ConnectionGitChanges
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileChanges
@@ -25,6 +27,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.transfer.DefaultTransf
 import io.github.thewisekd.phopencode.feature.files.logic.tree.DefaultTreePresenter
 import io.github.thewisekd.phopencode.feature.files.logic.viewer.DefaultViewerPresenter
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.map
 import org.koin.core.module.Module
 import org.koin.dsl.module
 
@@ -60,7 +63,13 @@ val filesModule: Module = module {
     single<FileTransfers> { get<ConnectionFileService>() }
     single<FileSearch> { get<ConnectionFileService>() }
     single<GitChanges> { ConnectionGitChanges(connection = get()) }
-    single<TransferQueue> { DefaultTransferQueue(transfers = get(), scope = get<TransferQueueScope>().scope) }
+    single<TransferQueue> {
+        DefaultTransferQueue(
+            transfers = get<ConnectionFileService>(),
+            scope = get<TransferQueueScope>().scope,
+            connectionState = get<ConnectionManager>().state,
+        )
+    }
 
     factory<TreePresenter> { (route: FilesRoute.Tree, scope: CoroutineScope) ->
         DefaultTreePresenter(directory = route.directory, files = get(), git = get(), scope = scope)
@@ -75,10 +84,17 @@ val filesModule: Module = module {
             line = route.line,
             files = get(),
             scope = scope,
+            fileSizeLimitBytes = get<SettingsRepository>().observe().map { it.fileSizeLimitBytes },
         )
     }
     factory<EditorPresenter> { (route: FilesRoute.Editor, scope: CoroutineScope) ->
-        DefaultEditorPresenter(directory = route.directory, path = route.path, files = get(), scope = scope)
+        DefaultEditorPresenter(
+            directory = route.directory,
+            path = route.path,
+            files = get(),
+            scope = scope,
+            fileSizeLimitBytes = get<SettingsRepository>().observe().map { it.fileSizeLimitBytes },
+        )
     }
     factory<SearchPresenter> { (route: FilesRoute.Search, scope: CoroutineScope) ->
         DefaultSearchPresenter(directory = route.directory, search = get(), scope = scope)

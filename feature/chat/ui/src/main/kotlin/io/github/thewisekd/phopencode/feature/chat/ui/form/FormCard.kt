@@ -53,6 +53,7 @@ import io.github.thewisekd.phopencode.core.model.TextFormat
 import io.github.thewisekd.phopencode.core.ui.component.ErrorBanner
 import io.github.thewisekd.phopencode.core.ui.icon.PhopencodeIcons
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
+import io.github.thewisekd.phopencode.feature.chat.logic.form.webUrlHost
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.FieldAnswer
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.FieldProblem
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.FormAction
@@ -61,8 +62,6 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Fo
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.FormIntent
 import io.github.thewisekd.phopencode.feature.chat.ui.R
 import java.math.BigDecimal
-import java.net.URI
-import java.net.URISyntaxException
 
 /**
  * One pending form (P7.3): its fields as radio buttons, checkboxes, "your own answer", text, number
@@ -588,13 +587,11 @@ private fun External(field: FormField.External, answer: FieldAnswer.External, en
         )
         return
     }
-    page.host?.let { host ->
-        Text(
-            text = stringResource(R.string.chat_form_external_host, host),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall,
-        )
-    }
+    Text(
+        text = stringResource(R.string.chat_form_external_host, page.host),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall,
+    )
     FilledTonalButton(
         onClick = onOpen,
         enabled = enabled,
@@ -613,19 +610,9 @@ private fun External(field: FormField.External, answer: FieldAnswer.External, en
 }
 
 /** A web page's address, as far as the card shows it. */
-private class WebPage(val host: String?)
+internal class WebPage(val host: String)
 
-/** [url] when it is `http` or `https`, with its host; null for any other scheme or no URL at all. */
-private fun webPage(url: String): WebPage? {
-    val uri = try {
-        URI(url.trim())
-    } catch (_: URISyntaxException) {
-        return null
-    }
-    val scheme = uri.scheme?.lowercase() ?: return null
-    if (scheme != "http" && scheme != "https") return null
-    return WebPage(uri.host?.takeIf { it.isNotBlank() })
-}
+internal fun webPage(url: String): WebPage? = webUrlHost(url)?.let(::WebPage)
 
 /** How many of a multiple choice to pick, when the field says. */
 @Composable

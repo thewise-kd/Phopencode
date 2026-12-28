@@ -8,9 +8,11 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.lifecycle.SavedStateHandle
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
@@ -25,6 +27,7 @@ import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
+import io.github.thewisekd.phopencode.core.navigation.LegacyChat
 import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.core.navigation.Route
 import io.github.thewisekd.phopencode.core.navigation.SessionsRoute
@@ -104,6 +107,7 @@ import org.koin.dsl.module
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private const val SESSION = "ses_1"
@@ -249,7 +253,8 @@ class ChatGraphTest {
                         built += Built("tool", route, session)
                         tool
                     }
-                    factory<ComposerPresenter> { (route: ChatRoute, _: CoroutineScope, session: ChatSession) ->
+                    factory<ComposerPresenter> { (route: ChatRoute, _: CoroutineScope, session: ChatSession, saved: SavedStateHandle) ->
+                        composerHandles += saved
                         built += Built("composer", route, session)
                         composer
                     }
@@ -350,7 +355,12 @@ class ChatGraphTest {
         val chat = ChatRoute.Chat(SESSION)
 
         open(chat)
+        assertChatBuilt(chat)
+    }
 
+    private val composerHandles = mutableListOf<SavedStateHandle>()
+
+    private fun assertChatBuilt(chat: ChatRoute.Chat) {
         compose.onNodeWithTag("placeholder:$chat").assertIsDisplayed()
         assertEquals(listOf(chat as ChatRoute), sessions.map { it.first })
         val session = sessions.single().second
@@ -927,5 +937,81 @@ class ChatGraphTest {
         compose.waitForIdle()
 
         assertEquals(listOf(page), opened.toList())
+    }
+
+    @Test
+    fun `a chat opened with a skill passes the skill route to every presenter`() {
+        setNavHost()
+        val chat = ChatRoute.Chat(SESSION, skillId = "review")
+
+        open(chat)
+
+        assertChatBuilt(chat)
+        assertSame(compose.runOnIdle { navController.currentBackStackEntry!!.savedStateHandle }, composerHandles.single())
+    }
+
+    @Test
+    fun `a saved stack from the single argument chat graph restores into a working plain chat`() {
+        val restoration = StateRestorationTester(compose)
+        var oldGraph = true
+        restoration.setContent {
+            PhopencodeTheme {
+                navController = rememberNavController()
+                NavHost(navController, startDestination = ConnectRoute.ServerList) {
+                    composable<ConnectRoute.ServerList> { Box(Modifier.fillMaxSize().testTag("start")) }
+                    if (oldGraph) {
+                        composable<LegacyChat> { Box(Modifier.fillMaxSize().testTag("old")) }
+                    } else {
+                        chatGraph(navController)
+                    }
+                }
+            }
+        }
+        compose.runOnIdle { navController.navigate(LegacyChat(SESSION)) }
+        compose.onNodeWithTag("old").assertIsDisplayed()
+        oldGraph = false
+        restoration.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        assertChatBuilt(ChatRoute.Chat(SESSION))
+        compose.runOnIdle { navController.popBackStack() }
+        compose.onNodeWithTag("start").assertIsDisplayed()
+    }
+
+    @Test
+    fun `returning to a parent chat opened with a skill goes back to it`() {
+        setNavHost()
+        val chat = ChatRoute.Chat(SESSION, skillId = "review")
+        open(chat)
+        val parent = compose.runOnIdle { navController.currentBackStackEntry!! }
+        open(ChatRoute.Subagents(SESSION))
+        val child = ChatRoute.ChildSession("ses_2")
+        open(child)
+
+        send(SubagentEvent.OpenParent(SessionId(SESSION), root = true), from = child)
+
+        assertEquals(listOf(ConnectRoute.ServerList, chat), backStack())
+        assertSame(parent, compose.runOnIdle { navController.currentBackStackEntry })
+    }
+
+    @Test
+    fun `a form's web step refuses hostless and whitespace-padded urls`() {
+        setNavHost()
+        val chat = ChatRoute.Chat(SESSION)
+        open(chat)
+
+        listOf(
+            "https:///no-host",
+            "https://",
+            "http:no-host",
+            "http://:8080/sign-in",
+            "https://bad_host.example/sign-in",
+            " https://example.com/sign-in",
+            "https://example.com/sign-in ",
+        ).forEach { url ->
+            forms.getValue(chat).eventChannel.trySend(FormEvent.OpenUrl(url))
+        }
+        compose.waitForIdle()
+
+        assertEquals(emptyList(), opened.toList())
     }
 }

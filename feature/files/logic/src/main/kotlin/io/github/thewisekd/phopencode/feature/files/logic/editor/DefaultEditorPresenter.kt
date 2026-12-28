@@ -7,6 +7,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorState
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileContent
+import io.github.thewisekd.phopencode.feature.files.logic.contract.FileSizeLimits
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
 import java.nio.ByteBuffer
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
@@ -61,7 +63,10 @@ import kotlinx.coroutines.yield
  * @param directory The project's folder, from the route.
  * @param path The file, from the route.
  * @param files Reads and saves the file.
- * @param maxBytes Above this, the file is not loaded for editing (`EditorBlock.TooLarge`).
+ * @param maxBytes Above this, the file is not loaded for editing (`EditorBlock.TooLarge`), used
+ *   when [fileSizeLimitBytes] is null or cannot be read.
+ * @param fileSizeLimitBytes Live configured file size limit from Settings; when given, governs the
+ *   maximum editable file size on every load.
  */
 class DefaultEditorPresenter(
     private val directory: String,
@@ -69,6 +74,8 @@ class DefaultEditorPresenter(
     private val files: FileContent,
     private val scope: CoroutineScope,
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
+    private val fileSizeLimitBytes: Flow<Long>? = null,
+    private val availableHeapBytes: () -> Long = FileSizeLimits::availableHeapBytes,
 ) : EditorPresenter {
     /**
      * What the server had when the file was loaded or last saved.
@@ -203,13 +210,26 @@ class DefaultEditorPresenter(
         }
     }
 
+    private suspend fun currentMaxBytes(): Long {
+        val configured = fileSizeLimitBytes ?: return maxBytes
+        val limit = try {
+            configured.first()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+            return maxBytes
+        }
+        return FileSizeLimits.sanitize(limit, maxBytes)
+    }
+
     private suspend fun fetch(): Loaded {
+        val limit = minOf(currentMaxBytes(), FileSizeLimits.readBudget(availableHeapBytes()))
         val entry: FileEntry
         val bytes: ByteArray
         try {
             entry = files.stat(directory, path)
-            if ((entry.sizeBytes ?: 0L) > maxBytes) return Loaded.Blocked(EditorBlock.TooLarge)
-            bytes = files.read(directory, path, maxBytes)
+            if ((entry.sizeBytes ?: 0L) > limit) return Loaded.Blocked(EditorBlock.TooLarge)
+            bytes = files.read(directory, path, limit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: FilesException) {
@@ -221,7 +241,7 @@ class DefaultEditorPresenter(
         } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
             return Loaded.Failed(FilesFailure.Unknown)
         }
-        if (bytes.size > maxBytes) return Loaded.Blocked(EditorBlock.TooLarge)
+        if (bytes.size > limit) return Loaded.Blocked(EditorBlock.TooLarge)
         if (bytes.any { it == 0.toByte() }) return Loaded.Blocked(EditorBlock.Binary)
         val text = decode(bytes) ?: return Loaded.Blocked(EditorBlock.Malformed)
         return Loaded.Text(Base(LineEndings.split(text), entry.modifiedAt, bytes.size.toLong()))

@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -19,6 +21,7 @@ import io.github.thewisekd.phopencode.feature.notify.logic.contract.NotifyFailur
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.NotifyServiceStatus
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.NtfyServerProblem
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.SetupError
+import io.github.thewisekd.phopencode.feature.notify.logic.contract.SetupIntent
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.SetupState
 import io.github.thewisekd.phopencode.feature.notify.logic.contract.SetupStep
 import org.junit.Rule
@@ -26,6 +29,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import kotlin.test.assertEquals
 
 /** The setup in English: the explanation, every status, step, problem and failure in words. */
 @RunWith(RobolectricTestRunner::class)
@@ -242,5 +246,29 @@ class EnglishSetupScreenTest {
                 "You can install it again at any time.",
         ).assertIsDisplayed()
         compose.onNodeWithText("Cancel").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a failed load shows Try again in English and disables actions until loaded`() {
+        val harness = compose.showSetup(
+            SetupState(
+                loading = false,
+                serverText = "https://ntfy.example.com",
+                subscriptionLink = null,
+                error = SetupError(SetupStep.Load, NotifyFailure.StorageFailed),
+            ),
+        )
+
+        shown("The notification settings could not be loaded. The ntfy settings could not be read from or saved on this phone.")
+        val retry = compose.onNodeWithText("Try again").performScrollTo()
+        retry.assertIsDisplayed()
+        retry.performClick()
+        assertEquals(listOf<SetupIntent>(SetupIntent.RefreshStatus), harness.intents)
+
+        compose.onNodeWithTag(SETUP_OPEN_TAG).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag(SETUP_INSTALL_TAG).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag(SETUP_TEST_TAG).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag(SETUP_SERVER_SAVE_TAG).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag(SETUP_REFRESH_TAG).performScrollTo().assertIsEnabled()
     }
 }

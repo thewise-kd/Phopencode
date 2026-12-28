@@ -355,6 +355,76 @@ class DefaultSetupPresenterTest {
     }
 
     @Test
+    fun `a failed topic store recovers on refresh once the store accepts writes`() = runTest {
+        secrets.putFailure = IOException("unavailable")
+        val r = loaded()
+
+        assertNull(r.state.subscriptionLink)
+        assertEquals(SetupError(SetupStep.Load, NotifyFailure.StorageFailed), r.state.error)
+
+        secrets.putFailure = null
+        r.presenter.onIntent(SetupIntent.RefreshStatus)
+        assertTrue(r.state.loading)
+        assertNull(r.state.error)
+        runCurrent()
+
+        assertFalse(r.state.loading)
+        assertNull(r.state.error)
+        val persisted = assertNotNull(secrets.text(NotifySecrets.TOPIC))
+        assertNotEquals(madeTopic, persisted, "the failed attempt and retry draw different topics")
+        assertEquals("ntfy://ntfy.sh/$persisted", r.state.subscriptionLink)
+        assertEquals(listOf("status"), service.calls)
+    }
+
+    @Test
+    fun `an edited server cannot be saved or reset while no topic is loaded, and recovers on refresh`() = runTest {
+        val savedServer = "https://saved.example.test"
+        secrets.seed(NotifySecrets.SERVER, savedServer)
+        secrets.readFailure = IOException("unavailable")
+        val r = loaded()
+
+        r.presenter.onIntent(SetupIntent.EditServer(ownServer))
+        assertEquals(ownServer, r.state.serverText)
+        assertNull(r.state.serverProblem)
+        assertTrue(r.state.serverEdited)
+
+        r.presenter.onIntent(SetupIntent.SaveServer)
+        r.presenter.onIntent(SetupIntent.ResetServer)
+        r.presenter.onIntent(SetupIntent.Install)
+        r.presenter.onIntent(SetupIntent.SendTest)
+        runCurrent()
+        assertTrue(service.calls.isEmpty())
+        assertTrue(secrets.puts.isEmpty())
+        assertEquals(savedServer, secrets.text(NotifySecrets.SERVER))
+        assertNull(r.state.subscriptionLink)
+        assertEquals(NtfyServer.DEFAULT, r.state.server)
+
+        // Dismissing the load error leaves no topic; RefreshStatus still reloads and keeps the user's edit.
+        r.presenter.onIntent(SetupIntent.DismissError)
+        assertNull(r.state.error)
+        assertNull(r.state.subscriptionLink)
+
+        secrets.readFailure = null
+        r.presenter.onIntent(SetupIntent.RefreshStatus)
+        assertTrue(r.state.loading)
+        runCurrent()
+
+        assertFalse(r.state.loading)
+        assertNull(r.state.error)
+        assertEquals(savedServer, r.state.server.url)
+        assertEquals("ntfy://saved.example.test/$madeTopic", r.state.subscriptionLink)
+        assertEquals(ownServer, r.state.serverText)
+        assertTrue(r.state.serverEdited)
+        assertEquals(listOf("status"), service.calls)
+
+        r.presenter.onIntent(SetupIntent.SaveServer)
+        runCurrent()
+        assertEquals(ownServer, secrets.text(NotifySecrets.SERVER))
+        assertEquals(ownServer, r.state.server.url)
+        assertEquals("ntfy://ntfy.example.test/$madeTopic", r.state.subscriptionLink)
+    }
+
+    @Test
     fun `a status that cannot be read is shown as unknown with the reason`() = runTest {
         service.failures["status"] = NotifyException(NotifyFailure.NotConnected)
         val r = loaded()

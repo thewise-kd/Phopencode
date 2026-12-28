@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.files.logic.contract
 
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import java.io.InputStream
 import java.io.OutputStream
 import kotlinx.coroutines.flow.StateFlow
@@ -44,7 +45,10 @@ data class TransferState(
  * document). Implementations hold no open stream between calls.
  */
 interface LocalDocument {
-    /** The display name: an upload's remote file name, and what a download row shows. */
+    /** Resolve any blocking metadata before an upload. Cancellation must abandon a pending query. */
+    suspend fun prepareUpload() = Unit
+
+    /** The display name used as the remote file name after [prepareUpload]. */
     val name: String
 
     /** Null when the provider does not tell. */
@@ -100,9 +104,13 @@ sealed interface TransferStatus {
 
 /**
  * @property directory The project's folder the job works in.
- * @property remotePath The file on the server: the upload's target or the download's source.
- * @property localName The local document's name.
+ * @property remotePath The upload's folder until its name is known, then the target; a download's source.
+ * @property localName The upload's display name (a placeholder until resolved), or the download's source name.
  * @property totalBytes Null until known.
+ * @property serverProfileId The server profile this job was queued on; null when queued without a
+ *   connection binding.
+ * @property connectionGeneration The connection generation this job was queued on; null when queued
+ *   without a connection binding.
  */
 data class TransferJob(
     val id: TransferId,
@@ -113,6 +121,8 @@ data class TransferJob(
     val bytesDone: Long = 0,
     val totalBytes: Long? = null,
     val status: TransferStatus = TransferStatus.Queued,
+    val serverProfileId: ServerProfileId? = null,
+    val connectionGeneration: Long? = null,
 ) {
     /**
      * Between 0 and 1; null while the size is not known. [TransferStatus.Done] is always 1, an empty
@@ -140,8 +150,15 @@ interface TransferQueue {
     /** Every job not yet cleared, oldest first. */
     val jobs: StateFlow<List<TransferJob>>
 
+    /** Includes metadata lookup, hidden transfers and pending cleanup. Keep URI grants while true. */
+    val documentsInUse: StateFlow<Boolean>
+
+    /** All documents from one picker result must share a single enqueue connection. */
+    fun uploadAll(directory: String, folder: String, documents: List<LocalDocument>): List<TransferId>
+
     /** Queues uploading [document] into [folder] under its own name. */
-    fun upload(directory: String, folder: String, document: LocalDocument): TransferId
+    fun upload(directory: String, folder: String, document: LocalDocument): TransferId =
+        uploadAll(directory, folder, listOf(document)).single()
 
     /** Queues downloading [path] into [document]. */
     fun download(directory: String, path: String, document: LocalDocument): TransferId

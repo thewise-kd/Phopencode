@@ -14,6 +14,20 @@ import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.format.DateTimeParseException
 
+/** The host shown for an external step. Validate the exact URL that will be opened, without trimming it. */
+fun webUrlHost(url: String): String? {
+    if (url != url.trim()) return null
+    val uri = try {
+        URI(url)
+    } catch (_: URISyntaxException) {
+        return null
+    }
+    return when (uri.scheme?.lowercase()) {
+        "http", "https" -> uri.host?.takeIf { it.isNotBlank() }
+        else -> null
+    }
+}
+
 /**
  * The rules of one form's fields, as the contract (`FormContract.kt`) states them: the answer a field
  * starts from, which answers it takes, whether it is shown, what is wrong with an answer, and how an
@@ -212,13 +226,7 @@ internal object FormFields {
     }
 
     /** Whether the app may open [url]: an absolute `http` or `https` address with a host. */
-    fun isWebUrl(url: String): Boolean = try {
-        val uri = URI(url)
-        val scheme = uri.scheme?.lowercase()
-        (scheme == "http" || scheme == "https") && !uri.host.isNullOrEmpty()
-    } catch (_: URISyntaxException) {
-        false
-    }
+    fun isWebUrl(url: String): Boolean = webUrlHost(url) != null
 
     private const val MAX_NUMBER_LENGTH = 100
 }

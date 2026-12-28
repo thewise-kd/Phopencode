@@ -14,7 +14,7 @@ internal fun routesWith(text: String): List<Route> = listOf(
     SessionsRoute.SessionList(directory = text),
     SessionsRoute.Create(directory = text, skillId = text),
     SessionsRoute.Manage(sessionId = text),
-    ChatRoute.Chat(sessionId = text),
+    ChatRoute.Chat(sessionId = text, skillId = text),
     ChatRoute.Subagents(sessionId = text),
     ChatRoute.ChildSession(sessionId = text),
     ChatRoute.TurnDiff(sessionId = text, messageId = text),
@@ -53,6 +53,7 @@ internal val routesWithDefaults: List<Route> = listOf(
     ConnectRoute.ServerForm(),
     SessionsRoute.SessionList(),
     SessionsRoute.Create(),
+    ChatRoute.Chat(sessionId = "ses_1"),
     FilesRoute.Viewer(directory = "/srv/app", path = "/srv/app/main.kt"),
     GitRoute.FileDiff(directory = "/srv/app", path = "main.kt"),
 )
