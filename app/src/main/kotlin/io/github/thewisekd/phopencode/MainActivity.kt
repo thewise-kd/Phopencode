@@ -144,12 +144,12 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val nav = navController
-        val beforeMount = nav?.currentDestination == null
+        val beforeMount = nav == null
         val recovering = guideReset.pending.value || nav?.wipeInProgress() == true
         if (intent.data != null && (beforeMount || notification.queued.value || recovering)) {
             // Keep the launch intent intact: Navigation can restart a new task or ignore a link
             // entirely when restoring a nonempty stack. Resolve early taps once it mounts instead.
-            val matches = if (beforeMount) intent.dataString == DeepLinks.PENDING else nav?.matchingDeepLink(intent) != null
+            val matches = if (beforeMount) intent.dataString == DeepLinks.PENDING else nav.matchingDeepLink(intent) != null
             if (matches && !notification.queued.value) {
                 notification.resolveOnMount = beforeMount && !recovering
                 notification.queued.value = true

@@ -635,6 +635,26 @@ class MainActivityTest {
     }
 
     @Test
+    fun `a notification reopens Pending after the sole browser destination was popped`() {
+        storeGuide(seen = true)
+        val browser = view(DeepLinks.PENDING).setFlags(0)
+        ActivityScenario.launch<MainActivity>(browser).use { scenario ->
+            compose.waitForIdle()
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                nav.popBackStack()
+                assertTrue(nav.stack().isEmpty())
+            }
+            compose.waitForIdle()
+            deliver(scenario, DeepLinks.PENDING)
+            scenario.onActivity {
+                assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<NotifyRoute.Pending>())
+            }
+        }
+    }
+
+    @Test
     fun `a cold start from the pending link opens the pending list above the server list`() {
         // Not covered by the guide, even on a first launch: the guide waits for a plain launch.
         storeGuide(seen = false)
