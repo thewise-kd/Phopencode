@@ -1,5 +1,5 @@
 """P12.6: the user documentation exists in English and Turkish, the two languages have the same
-structure, every relative link resolves, and the version numbers they state match the code.
+structure, every relative link resolves, and versions match the code requirements and published APK.
 
 Headings and links inside fenced code blocks and inline code are ignored. Anchors are checked
 against GitHub's heading IDs: lower case, punctuation other than `-` and `_` dropped, spaces
@@ -10,6 +10,10 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Update only after a stable APK is published. The build's versionName and changelog
+# are updated before signing, so neither proves that users can download that APK.
+PUBLISHED_TAG = "v0.2.0"
 
 # (English, Turkish) pairs, relative to the repository root.
 PAIRS = (
@@ -29,13 +33,6 @@ EXTERNAL = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
 
 def read(path):
     return (REPO_ROOT / path).read_text(encoding="utf-8")
-
-
-def app_tag():
-    match = re.search(r'^\s*versionName\s*=\s*"([^"]+)"', read("app/build.gradle.kts"), re.MULTILINE)
-    if not match:
-        raise AssertionError("Missing app versionName")
-    return "v" + match.group(1)
 
 
 def prose_lines(text):
@@ -250,16 +247,17 @@ class ReleasedTest(unittest.TestCase):
 
     def test_supported_versions_include_current_release(self):
         section = read("SECURITY.md").split("## Supported versions\n", 1)[1].split("\n## ", 1)[0]
-        self.assertIn(app_tag(), section)
+        release = f"[{PUBLISHED_TAG}]({self.RELEASES}/tag/{PUBLISHED_TAG})"
+        self.assertIn(release, "\n".join(prose_lines(section)))
 
     def test_install_checksums_use_current_apk(self):
-        apk = "Phopencode-%s.apk" % app_tag()
+        apk = f"Phopencode-{PUBLISHED_TAG}.apk"
         for doc in PAIRS[1]:
             with self.subTest(doc=doc):
                 text = read(doc)
                 self.assertIn("sha256sum -c " + apk + ".sha256", text)
                 self.assertIn("shasum -a 256 -c " + apk + ".sha256", text)
-                self.assertEqual(set(re.findall(r"Phopencode-v[\d.]+\.apk", text)), {apk})
+                self.assertEqual(set(re.findall(r"Phopencode-v[\w.+-]+\.apk", text)), {apk})
 
     def test_released_features_in_both_languages(self):
         for english, turkish in PAIRS[:2]:
@@ -276,7 +274,7 @@ class ReleasedTest(unittest.TestCase):
     def test_security_models_cover_release_and_source_hardening(self):
         for doc in PAIRS[2]:
             text = read(doc)
-            for term in (app_tag(), "P16", "KeepAliveService", "TransferService", "guideSeen",
+            for term in (f"**{PUBLISHED_TAG}**", "P16", "KeepAliveService", "TransferService", "guideSeen",
                          "previewNoticeAccepted", "ServiceWorkerController", "Reporting-Endpoints",
                          "report-uri", "FLAG_SECURE", "deleteAllData()", "io.heckel.ntfy"):
                 with self.subTest(doc=doc, term=term):
@@ -326,7 +324,7 @@ class EarlyStageTest(unittest.TestCase):
                 self.assertEqual(list(boxes)[:2], ["NOTE", "WARNING"], readme + ": WARNING must follow the NOTE box")
                 warning = boxes["WARNING"]
                 self.assertIn(self.ISSUES, links(warning))
-                self.assertIn(app_tag(), warning)
+                self.assertIn(f"({PUBLISHED_TAG})", warning)
 
     def test_disclaimer_says_as_is_and_links_the_license(self):
         for readme, title in self.DISCLAIMERS.items():
