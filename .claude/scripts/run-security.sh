@@ -182,7 +182,7 @@ else
   {
     git ls-files --cached --others --exclude-standard -z |
       { grep -zvE "$AUDITOR_CONFIG" || true; } |
-      tar --null --files-from=- --ignore-failed-read -cf - 2>/dev/null |
+      tar --null --verbatim-files-from --files-from=- --ignore-failed-read -cf - 2>/dev/null |
       tar -xf - -C "$work/tree"
   } || die 5 "could not copy the tree"
 fi

@@ -58,6 +58,25 @@ class KeyParity(TempRepoCase):
         self.write(f"{VALUES}/{name}", english)
         self.write(f"{VALUES_TR}/{name}", turkish)
 
+    def test_format_parity_checks_index_conversion_and_count(self):
+        for en, tr in (('%1$s', ''), ('', '%d'), ('%1$s', '%2$s'), ('%d', '%s'),
+                       ('%d %s', '%s %d'), ('%1$s %1$s', '%1$s'), ('%1$tY', '%1$tm')):
+            with self.subTest(en=en, tr=tr):
+                self.write_pair(resources(string('chat_form_item', en)), resources(string('chat_form_item', tr)))
+                self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
+    def test_indexed_formats_can_move_and_percent_escapes_are_not_arguments(self):
+        self.write_pair(resources(string('chat_form_item', '<b>%1$s</b> %2$04d %%s')),
+                        resources(string('chat_form_item', '%2$04d %1$s')))
+        self.assert_clean()
+
+    def test_formats_cannot_move_between_array_items_or_plural_quantities(self):
+        for tag, first, second in (('string-array', '', ''), ('plurals', ' quantity="one"', ' quantity="other"')):
+            with self.subTest(tag=tag):
+                body = f'<{tag} name="chat_form_item"><item{first}>%s</item><item{second}>%d</item></{tag}>'
+                self.write_pair(resources(body), resources(body.replace('%s', '%d').replace('>%d</item></', '>%s</item></')))
+                self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
     def test_matching_keys_pass(self):
         self.write_pair(
             resources(string("chat_form_title"), string("chat_form_send")),
@@ -330,6 +349,11 @@ class HardCodedText(TempRepoCase):
         "turkish text": 'Text("Gönder")',
         "escaped turkish text": 'Text("G\\u00f6nder")',
         "template with words": 'Text("Hello $name")',
+        "template fallback": 'Text("${name ?: "Unnamed"}")',
+        "nested template": 'Text("""${"${ /* } */ "Send" }"}""")',
+        "inside template call": 'val x = "${Text("Send")}"',
+        "template in semantics": 'Box(Modifier.semantics { contentDescription = "${"Back"}" })',
+        "later template in semantics": 'Box(Modifier.semantics { contentDescription = "${name}${"Next"}" })',
         "raw string": 'Text("""Send""")',
         "concatenation": 'Text("Hello " + name)',
         "elvis fallback": 'Text(name ?: "Unnamed")',
@@ -363,6 +387,8 @@ class HardCodedText(TempRepoCase):
         "punctuation": 'Text("•")',
         "numbers": 'Text("123")',
         "only a template": 'Text("$name")',
+        "template argument": 'Text("${name.removePrefix("chat/")}")',
+        "template comparison": 'Text("${if (name == "chat") a else b}")',
         "templates and punctuation": 'Text("${name.length} / $name")',
         "escapes": 'Text("\\n")',
         "format string": 'Text("%d".format(name.length))',

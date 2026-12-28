@@ -84,6 +84,14 @@ class CliContract(TempRepoCase):
 class AndroidImports(GitRepoCase):
     script = "check_boundaries.py"
 
+    def test_extra_closing_quotes_do_not_hide_the_next_import(self):
+        for count in (4, 5, 6, 7):
+            with self.subTest(count=count):
+                self.track(SOURCE, 'val x = """import android.os.Hidden' + '"' * count + '; import android.os.Bundle\n')
+                result = self.check()
+                self.assert_problem(f'{SOURCE}:1', 'android.os.Bundle', result)
+                self.assertNotIn('Hidden', result.stdout)
+
     def test_an_empty_repository_passes(self):
         self.assert_clean()
 
@@ -382,6 +390,15 @@ class UrlCredentials(GitRepoCase):
 class NtfyTopics(GitRepoCase):
     script = "check_boundaries.py"
 
+    def test_subscription_links_on_other_servers_are_redacted(self):
+        host = 'push.example.org:8443'
+        self.track('notes.txt', f'ntfy://{host}/<topic>\nNTFY://{host}/{MIXED}\n')
+        result = self.check()
+        self.assert_problem('notes.txt:2', 'ntfy', result)
+        self.assertNotIn('notes.txt:1:', result.stdout)
+        self.assertNotIn(MIXED, result.stdout + result.stderr)
+        self.assertNotIn(host, result.stdout + result.stderr)
+
     def host(self):
         return join("ntfy", ".sh")
 
@@ -432,6 +449,26 @@ class NtfyTopics(GitRepoCase):
 
 class PasswordAssignments(GitRepoCase):
     script = "check_boundaries.py"
+
+    def test_lowercase_shell_and_multiline_assignments_are_redacted(self):
+        for path, assignment in (
+            ('start.sh', f'export db_{PASSWORD}={REAL_VALUE}'),
+            ('guide.md', f'export db_{PASSWORD}={REAL_VALUE}'),
+            ('start.sh', f'{PASSWORD}=\\\n{REAL_VALUE}'),
+            ('start.sh', f'{PASSWORD}="\n{REAL_VALUE}\n"'),
+            ('ci.yml', f'run: client_api_key={REAL_VALUE}'),
+            ('settings.yml', f'{PASSWORD}:\n  {REAL_VALUE}'),
+            ('settings.yml', f'{PASSWORD}: |-\n  {REAL_VALUE}'),
+            ('Main.kt', f'val {PASSWORD}: String =\n    "{REAL_VALUE}"'),
+            ('Main.kt', f'val {PASSWORD} = """\n{REAL_VALUE}\n"""'),
+            ('data.json', f'"{PASSWORD}":\n  "{REAL_VALUE}"'),
+        ):
+            with self.subTest(path=path):
+                self.track(path, 'first\n' + assignment + '\n')
+                result = self.check()
+                self.assert_problem(f'{path}:2', 'hard-coded', result)
+                self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+                self.track(path, '')
 
     def test_quoted_assignments_are_reported_without_echoing_the_value(self):
         for line in (

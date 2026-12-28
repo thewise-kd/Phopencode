@@ -9,6 +9,7 @@ String resources, in every `src/<set>/res/` that is not a test source set:
   `values-tr/`; an empty `strings_*.xml` stub needs one too,
 - the two files hold the same keys, except `translatable="false"` keys, which
   live in `values/` only,
+- format arguments match in both languages, per string, quantity or array item,
 - keys of `strings_<f>_<screen>.xml` start with `<f>_<screen>_`. A plain
   `strings.xml` has no prefix to follow, it is the module-level file.
 
@@ -44,7 +45,9 @@ COMPOSE_PACKAGES = (
     ["androidx", ".", "navigation", ".", "compose", "."],
 )
 ALLOW_COMMENT = re.compile(r"strings-ok:\s*\S")
-FORMAT_SPECIFIER = re.compile(r"%(?:\d+\$)?[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z%]")
+FORMAT_SPECIFIER = re.compile(
+    r"%(?:(\d+)\$)?([-#+ 0,(<]*\d*(?:\.\d+)?)([tT][a-zA-Z]|[a-zA-Z%])"
+)
 
 # The argument index that holds user-visible text in calls that take it by position.
 POSITIONAL_TEXT = {
@@ -85,7 +88,7 @@ OPERATORS = (
     "&&", "||",
 )
 
-Resource = namedtuple("Resource", "element name line translatable")
+Resource = namedtuple("Resource", "element name line translatable formats")
 
 
 class Token(namedtuple("Token", "kind text line")):
@@ -135,6 +138,21 @@ def is_shipped(relative_parts):
 # String resources
 
 
+def format_arguments(text):
+    """Resolve Java Formatter's independent implicit, explicit and previous argument indices."""
+    arguments = []
+    implicit, previous = 0, '0'
+    for explicit, flags, conversion in FORMAT_SPECIFIER.findall(text):
+        if conversion in ('%', 'n'):
+            continue
+        if '<' not in flags:
+            if not explicit:
+                implicit += 1
+            previous = explicit or str(implicit)
+        arguments.append((previous, flags.replace('<', ''), conversion))
+    return sorted(arguments)
+
+
 def parse_resources(path):
     """Returns (resources, None), or (None, (line, message)) for a broken file.
 
@@ -143,23 +161,42 @@ def parse_resources(path):
     found = []
     depth = 0
     is_resources = False
+    current = None
+    item = None
+    chunks = []
     parser = xml.parsers.expat.ParserCreate()
 
     def start(name, attributes):
-        nonlocal depth, is_resources
+        nonlocal depth, is_resources, current, item
         if depth == 0:
             is_resources = name == "resources"
         elif depth == 1 and is_resources and name in STRING_ELEMENTS and "name" in attributes:
             translatable = attributes.get("translatable", "true") != "false"
-            found.append(Resource(name, attributes["name"], parser.CurrentLineNumber, translatable))
+            current = Resource(name, attributes["name"], parser.CurrentLineNumber, translatable, {})
+            found.append(current)
+            if name == 'string':
+                item = 0
+        elif depth == 2 and current and current.element != 'string' and name == 'item':
+            item = attributes.get('quantity', len(current.formats))
         depth += 1
 
+    def characters(data):
+        if item is not None:
+            chunks.append(data)
+
     def end(_name):
-        nonlocal depth
+        nonlocal depth, current, item
         depth -= 1
+        if current and item is not None and depth == (1 if current.element == 'string' else 2):
+            current.formats[item] = format_arguments(''.join(chunks))
+            chunks.clear()
+            item = None
+        if depth == 1:
+            current = None
 
     parser.StartElementHandler = start
     parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
     try:
         parser.Parse(path.read_bytes(), True)
     except xml.parsers.expat.ExpatError as error:
@@ -236,6 +273,9 @@ def check_pair(file_name, english, turkish, english_name, turkish_name, problems
             problems.append(
                 (turkish_name, resource.line, f'key {resource.name} is translatable="false" in {ENGLISH}/')
             )
+        elif any(resource.formats.get(key, []) != counterpart.formats.get(key, [])
+                 for key in resource.formats.keys() | counterpart.formats.keys()):
+            problems.append((turkish_name, resource.line, f"format specifiers differ from {ENGLISH}/ for {resource.name}"))
 
 
 def check_res_directory(res, root, problems):
@@ -277,7 +317,7 @@ def check_res_directory(res, root, problems):
 class Tokenizer:
     """Reads Kotlin into identifiers, strings and punctuation.
 
-    A string token's text is its literal part only: templates are dropped and
+    A string token's text is its literal part only: braced templates follow as separate groups and
     escapes decoded, so `"Hi $name\\n"` reads `Hi `. It never raises on broken
     source; an unterminated construct simply ends where the line or file does.
     """
@@ -298,7 +338,8 @@ class Tokenizer:
         self.line += self.source.count("\n", self.position, end)
         self.position = end
 
-    def run(self):
+    def run(self, template=False):
+        depth = 0
         while self.position < len(self.source):
             char = self.peek()
             line = self.line
@@ -308,17 +349,24 @@ class Tokenizer:
                 self.line_comment()
             elif self.source.startswith("/*", self.position):
                 self.block_comment()
-            elif self.source.startswith('"""', self.position):
-                self.tokens.append(Token("string", self.raw_string(), line))
             elif char == '"':
-                self.tokens.append(Token("string", self.plain_string(), line))
+                # Keep the literal in its original argument position. Reading it may
+                # emit groups of template tokens, including nested strings.
+                slot = len(self.tokens)
+                self.tokens.append(None)
+                text = self.raw_string() if self.source.startswith('"""', self.position) else self.plain_string()
+                self.tokens[slot] = Token("string", text, line)
             elif char == "'":
                 self.char_literal()
             elif char == "`":
                 self.tokens.append(Token("name", self.backtick_name(), line))
             elif char.isalnum() or char == "_":
                 self.tokens.append(Token("id", self.word(), line))
+            elif template and char == '}' and not depth:
+                self.advance()
+                break
             else:
+                depth += (char == '{') - (char == '}')
                 self.tokens.append(Token("op", self.operator(), line))
         return self.tokens, self.comments
 
@@ -376,21 +424,12 @@ class Tokenizer:
             self.advance()
 
     def template(self):
-        """Skips `$name` or `${...}`; a lone `$` is literal text and returns False."""
+        """Tokenizes `${...}` and skips `$name`; a lone `$` is literal text."""
         if self.peek(1) == "{":
+            self.tokens.append(Token('op', '${', self.line))
             self.advance(2)
-            depth = 1
-            while self.position < len(self.source) and depth:
-                char = self.peek()
-                if self.source.startswith('"""', self.position):
-                    self.raw_string()
-                elif char == '"':
-                    self.plain_string()
-                elif char == "'":
-                    self.char_literal()
-                else:
-                    depth += (char == "{") - (char == "}")
-                    self.advance()
+            self.run(template=True)
+            self.tokens.append(Token('op', '}$', self.line))
             return True
         if self.peek(1).isalpha() or self.peek(1) == "_":
             self.advance()
@@ -457,6 +496,7 @@ class Frame:
         self.index = 0
         self.argument = None
         self.at_start = True
+        self.template_target = None
 
     def grouped(self):
         """Returns the frame of a grouping `(`, which passes text to the same target."""
@@ -584,6 +624,11 @@ def text_target(tokens, index, frame):
 def open_frame(tokens, index, enclosing):
     bracket = tokens[index].code
     previous = tokens[index - 1] if index else None
+    if bracket == '${':
+        frame = enclosing.grouped()
+        if enclosing.bracket == '{':
+            frame.argument = enclosing.template_target
+        return frame
     if (
         bracket == "("
         and enclosing.bracket == "("
@@ -639,8 +684,9 @@ def find_hard_coded_text(source):
         frame = stack[-1]
         if token.kind == "string":
             frame.at_start = False
+            frame.template_target = text_target(tokens, index, frame)
             if has_words(token.text):
-                target = text_target(tokens, index, frame)
+                target = frame.template_target
                 if target and not ALLOW_COMMENT.search(comments.get(token.line, "")):
                     found.append(
                         (
@@ -649,10 +695,10 @@ def find_hard_coded_text(source):
                             "or `// strings-ok: <reason>` if it is never translated",
                         )
                     )
-        elif token.code in ("(", "[", "{"):
+        elif token.code in ("(", "[", "{", "${"):
             frame.at_start = False
             stack.append(open_frame(tokens, index, frame))
-        elif token.code in (")", "]", "}"):
+        elif token.code in (")", "]", "}", "}$"):
             if len(stack) > 1:
                 stack.pop()
         elif token.code == "," and frame.bracket == "(":

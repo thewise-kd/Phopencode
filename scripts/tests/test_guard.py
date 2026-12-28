@@ -25,7 +25,8 @@ class GuardCase(GitRepoCase):
         self.outside.mkdir()
 
     def run_guard(self, command, cwd=None, tool="Bash"):
-        event = {"tool_name": tool, "tool_input": {"command": command}, "cwd": str(cwd or self.root)}
+        key = "file_path" if tool in ("Write", "Edit") else "command"
+        event = {"tool_name": tool, "tool_input": {key: command}, "cwd": str(cwd or self.root)}
         return subprocess.run(
             [sys.executable, str(GUARD)],
             input=json.dumps(event),
@@ -85,6 +86,37 @@ class GitLocationTest(GuardCase):
     """git add and commit run only where `cd` and `git -C` lead; an overridden location is denied."""
 
     DENIED = "without overriding the repository location"
+
+    def test_attached_options_and_linked_worktree(self):
+        linked = self.base / 'linked'
+        self.git('worktree', 'add', '-q', '-b', 'feature', str(linked))
+        self.assert_allowed(f'git -C{linked} -cuser.name=Test add README.md')
+        (linked / 'notifyd.json').write_text('{}')
+        self.assert_blocked(f'git -C{linked} add -A', fragment='notifyd.json')
+        self.assert_blocked(f'git -C{linked} -ccore.worktree=. commit -m x', fragment=self.DENIED)
+        self.assert_blocked(f'git -C {linked} -cpush.default=matching push', fragment='push')
+
+    def test_dry_run_failure_blocks_without_echoing_arguments(self):
+        result = self.run_guard('git add -- missing-path-for-test')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('dry-run', result.stderr)
+        self.assertNotIn('missing-path-for-test', result.stderr)
+
+    def test_dry_run_cannot_be_canceled_by_later_flags(self):
+        self.write('new.txt', 'test')
+        self.assert_blocked('git add --no-dry-run new.txt', fragment='dry-run')
+        self.git('diff', '--cached', '--exit-code')
+
+    def test_sensitive_json_is_blocked_for_writes_and_git(self):
+        for name in ('notifyd.json', 'google-services.json'):
+            path = 'nested/' + name
+            for tool in ('Write', 'Edit'):
+                self.assertEqual(self.run_guard(path, tool=tool).returncode, 2)
+            self.write(path, '{}')
+            self.assert_blocked('git add nested', fragment=name)
+            self.git('add', path)
+            self.assert_blocked('git commit -m x', fragment=name)
+            self.git('rm', '-f', path)
 
     def clean_repo(self):
         other = self.base / "other"

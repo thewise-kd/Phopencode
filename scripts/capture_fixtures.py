@@ -292,6 +292,8 @@ def _shape_problems(path, text):
 def _tree_files(root):
     """Returns the files below `root` and a problem for everything that cannot be walked."""
     files, problems = [], []
+    if Path(root).is_symlink():
+        return [], ["%s: symbolic link, so it was not checked" % root]
 
     def failed(error):
         problems.append("%s: folder is missing or unreadable" % error.filename)
@@ -299,9 +301,11 @@ def _tree_files(root):
     for folder, folders, names in os.walk(root, onerror=failed):
         for name in folders + names:
             path = Path(folder) / name
-            if path.is_file():
+            if path.is_symlink():
+                problems.append("%s: symbolic link, so it was not checked" % path)
+            elif path.is_file():
                 files.append(path)
-            elif path.is_symlink() or not path.is_dir():
+            elif not path.is_dir():
                 problems.append("%s: not a regular file or folder, so it was not checked" % path)
     return sorted(files), problems
 
@@ -1406,7 +1410,8 @@ def record_into(base, work_root, binary, output, selected):
     if selected is None:
         (output / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
-    leaked = [str(p) for p in output.rglob("*") if p.is_file() and server.password in p.read_text(encoding="utf-8")]
+    files, _ = _tree_files(output)
+    leaked = [str(p) for p in files if server.password in p.read_text(encoding="utf-8")]
     problems = check_tree(output, identity)
     for line in problems:
         print(line, flush=True)
@@ -2071,6 +2076,15 @@ class CheckRunTests(unittest.TestCase):
         self.addCleanup(hidden.chmod, 0o755)
         self.assert_fails("hidden")
 
+    def test_symlink_to_a_regular_file_is_rejected_without_reading_it(self):
+        target = self.folder / 'outside.txt'
+        target.write_text('ordinary text')
+        link = self.output / 'linked.txt'
+        link.symlink_to(target)
+        files, problems = _tree_files(self.output)
+        self.assertNotIn(link, files)
+        self.assertTrue(any('linked.txt' in problem for problem in problems))
+
     def test_symlink_to_a_folder_is_a_problem(self):
         outside = self.folder / "outside"
         outside.mkdir()
@@ -2125,7 +2139,7 @@ def run_check(output):
     machine = machine_identity()
     output = Path(os.path.abspath(output))
     found = check_tree(output, machine) + check_tree(DOCS_DIR, machine)
-    if output.is_dir() and not any(output.rglob("events.jsonl")):
+    if not output.is_symlink() and output.is_dir() and not any(output.rglob("events.jsonl")):
         found.append("%s: no recorded flows" % output)
     for line in found:
         print(line)

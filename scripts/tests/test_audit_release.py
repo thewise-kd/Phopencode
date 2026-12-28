@@ -352,6 +352,14 @@ class MissingTrackedFiles(AuditCase):
 
 
 class RealRepository(unittest.TestCase):
+    def test_preview_exception_matches_the_actual_history(self):
+        audit = load_audit()
+        path = f"feature/preview/logic/{audit._TESTS}/feature/preview/logic/page/DefaultPagePresenterTest.kt"
+        self.assertTrue(audit.commit_allowed(
+            "c45a92cfc2b1821ced1df82043e6de4d571e9ee3", path,
+            "86dc254750a91d6d99ce665ec38f0d81d1c3fc0a", 53, "secret scan: hard-coded secret",
+        ))
+
     def test_the_working_tree_rules_pass_on_the_real_repository(self):
         result = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "audit_release.py"), "--skip-history"],
@@ -1147,6 +1155,46 @@ class NetworkRules(AuditCase):
         super().setUp()
         self.make_clean_repo()
 
+    def test_later_bases_and_non_system_trust_anchors_are_reported(self):
+        audit = load_audit()
+        for extra, rule in (
+            ('<base-config cleartextTrafficPermitted="true"/>', 'cleartext'),
+            ('<base-config/>', 'cleartext'),
+            ('<domain-config><trust-anchors><certificates src="system"/>'
+             '<certificates src="user"/></trust-anchors></domain-config>', 'trust-anchors'),
+            ('<base-config cleartextTrafficPermitted="false"><trust-anchors>'
+             '<certificates src="@raw/custom"/></trust-anchors></base-config>', 'trust-anchors'),
+        ):
+            with self.subTest(extra=extra):
+                xml = NETWORK_CONFIG.replace('</network-security-config>', extra + '</network-security-config>')
+                self.assertIn(rule, '\n'.join(audit.audit_network_config('config.xml', xml)))
+
+    def test_network_and_browser_state_apis_are_scoped_to_reviewed_files(self):
+        names = [
+            'java.net.URI', 'android.app.DownloadManager', 'android.net.LocalSocket',
+            'android.webkit.ServiceWorkerController', 'android.webkit.CookieManager',
+            'android.webkit.WebStorage', 'android.net.*', 'android.app.*',
+        ]
+        self.track(FEATURE_FILE, ''.join(f'import {name}\n' for name in names))
+        policy = f'core/markdown/{KT}/core/markdown/LinkPolicy.kt'
+        wipe = f'app/{KT}/di/AppModules.kt'
+        self.track(policy, 'import java.net.URI\nimport java.net.URL\n')
+        self.track(wipe, 'import android.webkit.WebView\nimport android.webkit.ServiceWorkerController\n')
+        result = self.check()
+        for line in range(1, len(names) + 1):
+            self.assert_problem(f'{FEATURE_FILE}:{line}', 'network API', result)
+        for path in (policy, wipe):
+            self.assertNotIn(f'{path}:1:', result.stdout)
+            self.assert_problem(f'{path}:2', 'network API', result)
+
+    def test_helper_does_not_get_async_or_process_escape_hatches(self):
+        for module in ('rules', 'ntfy', 'sse'):
+            self.track(f'helper/notifyd/{module}.py', 'from asyncio import open_connection\nimport subprocess as proc\n')
+        result = self.check()
+        for module in ('rules', 'ntfy', 'sse'):
+            for line in (1, 2):
+                self.assert_problem(f'helper/notifyd/{module}.py:{line}', 'network module', result)
+
     def test_cleartext_by_default_is_reported(self):
         self.track(
             "app/src/main/res/xml/network_security_config.xml",
@@ -1754,6 +1802,7 @@ class PreviewHistoryAllowlist(AuditCase):
         self.assertEqual([], self.history(audit))
         for wrong in (
             ("0" * 40, path, blob, 3, "hard-coded secret"),
+            (commit[:12] + "0" * 28, path, blob, 3, "hard-coded secret"),
             (commit, "feature/x/src/test/kotlin/Other.kt", blob, 3, "hard-coded secret"),
             (commit, path, "0" * 40, 3, "hard-coded secret"),
             (commit, path, blob, 4, "hard-coded secret"),

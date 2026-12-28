@@ -92,17 +92,17 @@ URL_CREDENTIALS = re.compile(
     r"""\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@'"`]+:([^\s/'"`]+)@([^\s/:?#'"`<>)\]]*)"""
 )
 NTFY_URL = re.compile(r"(?<![\w.-])ntfy\.sh/([A-Za-z0-9_-]+)")
+NTFY_LINK = re.compile(r"ntfy://[^\s/\"'<>`]+/([A-Za-z0-9_-]+)", re.I)
 NTFY_SITE_PATHS = {"docs", "app", "v1", "pricing", "account", "login", "signup", "static"}
 
 _KEYWORD = (
     "password|passwd|passphrase|secret|api[_-]?key|auth[_-]?token|access[_-]?token"
     "|private[_-]?key|ntfy[_-]?topic"
 )
-QUOTED_ASSIGNMENT = re.compile(
-    rf"""({_KEYWORD})["']?[ \t]*(?::[ \t]*[\w.<>?,]+[ \t]*)?(?::|=(?!=))[ \t]*"""
-    r"""(?:"([^"\n]*)"|'([^'\n]*)')""",
-    re.I,
-)
+_VALUE_SPACE = r"(?:\s|\\\r?\n)*"
+_ASSIGNMENT = rf"""({_KEYWORD})["']?\s*(?::\s*[\w.<>?,]+\s*)?(?::|=(?!=)){_VALUE_SPACE}"""
+QUOTED_ASSIGNMENT = re.compile(_ASSIGNMENT + r"""(?:"([^"\n]*)"|'([^'\n]*)')""", re.I)
+SHELL_QUOTED_ASSIGNMENT = re.compile(_ASSIGNMENT + r"""(?:"([^"]*)"|'([^']*)')""", re.I)
 # What may follow a quoted value that ends its word: space or punctuation of the
 # surrounding text, a quote closing an outer string, perhaps after a line ending
 # escape, a sentence's full stop, or a method call on it. Anything else is more of
@@ -117,11 +117,15 @@ _DELIMITED_VALUE = r"""(?:\$?\{\{[^\n]*?\}\}|\$\{[^{}\n]*\}|<[^<>\n]*>)(?=[\s"';
 SHELL_ASSIGNMENT = re.compile(
     r"(?<![\w-])[A-Z0-9_]*"
     r"(PASSWORD|PASSWD|PASSPHRASE|SECRET|API_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|PRIVATE_?KEY|NTFY_?TOPIC)"
-    r"=(" + _DELIMITED_VALUE + r"""|[^\s"';]+)""",
+    r"=(?:\\\r?\n)*(" + _DELIMITED_VALUE + r"""|[^\s"';]+)""",
     re.M,
 )
+MIXED_SHELL_ASSIGNMENT = re.compile(SHELL_ASSIGNMENT.pattern, re.I | re.M)
+EXPORTED_ASSIGNMENT = re.compile(r"\bexport[ \t]+" + SHELL_ASSIGNMENT.pattern, re.I | re.M)
+SHELL_SUFFIXES = {'.sh', '.bash', '.zsh', '.ksh'}
 CONFIG_ASSIGNMENT = re.compile(
-    rf"({_KEYWORD})[ \t]*([:=])[ \t]*(" + _DELIMITED_VALUE + r"""|[^\s"'#]+)""",
+    rf"({_KEYWORD})\s*([:=]){_VALUE_SPACE}(?:[|>][-+]?[ \t]*\r?\n[ \t]+)?("
+    + _DELIMITED_VALUE + r"""|[^\s"'#]+)""",
     re.I | re.M,
 )
 YAML_SUFFIXES = {".yml", ".yaml"}
@@ -253,6 +257,8 @@ def strip_to_code(text, nested_comments):
             if text.startswith('"""', index):
                 in_raw = False
                 index += 3
+                while nested_comments and index < length and text[index] == '"':
+                    index += 1
             else:
                 index += 1
         elif in_string:
@@ -330,7 +336,7 @@ def is_shell_statement(keyword, text, value_start, path):
     return (
         may_hold_shell(path)
         and text[value_start - 2 : value_start] == '="'
-        and (keyword.isupper() or Path(path).suffix == ".sh")
+        and (keyword.isupper() or Path(path).suffix in SHELL_SUFFIXES)
     )
 
 
@@ -374,22 +380,42 @@ def find_heuristic_secrets(text, path):
         topic = match.group(1)
         if topic.lower() not in NTFY_SITE_PATHS and not is_placeholder(topic):
             yield match.start(), f"real ntfy topic: {PLACEHOLDER_ADVICE}"
-    for match in QUOTED_ASSIGNMENT.finditer(text):
+    for match in NTFY_LINK.finditer(text):
+        if not is_placeholder(match.group(1)):
+            yield match.start(), f"ntfy subscription link with a real topic: {PLACEHOLDER_ADVICE}"
+    shell_script = Path(path).suffix in SHELL_SUFFIXES or re.match(r'#![^\n]*\b(?:ba|da|z|k)?sh\b', text)
+    quoted = SHELL_QUOTED_ASSIGNMENT if shell_script else QUOTED_ASSIGNMENT
+    for match in quoted.finditer(text):
         keyword = match.group(1)
         double_quoted = match.group(2) is not None
         value = match.group(2) if double_quoted else match.group(3)
+        # The first pair of quotes in a raw literal otherwise looks like an empty value.
+        end = match.end()
+        quote = '"' if double_quoted else "'"
+        if not value and text.startswith(quote, end):
+            # A Python class named Secret followed by its docstring is not an assignment.
+            start = text.rfind("\n", 0, match.start()) + 1
+            if path.endswith(".py") and re.fullmatch(r"\s*class\s+\w+:\s*", text[start:end - 2]):
+                continue
+            close = text.find(quote * 3, end + 1)
+            if close != -1:
+                value = text[end + 1:close]
+                end = close + 3
         computed = (
             double_quoted
             and is_shell_statement(keyword, text, match.start(2), path)
             and is_command_substitution(text, match.start(2), '"')
         )
-        word_ended = QUOTED_WORD_END.match(text, match.end()) is not None
+        word_ended = QUOTED_WORD_END.match(text, end) is not None
         if not computed and not (word_ended and is_placeholder(value)):
             yield match.start(), assignment_message(keyword)
-    for match in SHELL_ASSIGNMENT.finditer(text):
-        computed = is_command_substitution(text, match.start(2))
-        if not computed and not is_placeholder(match.group(2)):
-            yield match.start(), assignment_message(match.group(1))
+    # Lowercase keyword arguments in source code are often expressions, not shell values.
+    assignments = (MIXED_SHELL_ASSIGNMENT,) if shell_script else (SHELL_ASSIGNMENT, EXPORTED_ASSIGNMENT)
+    for pattern in assignments:
+        for match in pattern.finditer(text):
+            computed = is_command_substitution(text, match.start(2))
+            if not computed and not is_placeholder(match.group(2)):
+                yield match.start(), assignment_message(match.group(1))
     if is_config_file(path):
         for match in CONFIG_ASSIGNMENT.finditer(text):
             keyword, _separator, value = match.groups()

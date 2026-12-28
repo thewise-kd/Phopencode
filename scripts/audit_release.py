@@ -19,13 +19,13 @@ public too. Locations are `path` or `path:line` in the working tree, and
    (`--no-replace-objects`, GIT_NO_REPLACE_OBJECTS, GIT_GRAFT_FILE), so a replacement cannot
    hide the original commit, while the objects under refs/replace/* are scanned like any ref;
    a grafts file is reported. Content rules are check_boundaries.py's own (private key blocks,
-   token formats, credentials in URLs and Authorization headers, ntfy.sh topics, hard-coded
+    token formats, credentials in URLs and Authorization headers, ntfy topics and links, hard-coded
    secret assignments, server addresses in host positions), so both scripts agree on what a
    secret is, plus three that only make sense for a whole history: high-entropy values
    assigned to a `password`/`secret`/`token`/`key` name, any public IPv4 address (loopback,
    private, link-local and the documentation ranges 192.0.2/24, 198.51.100/24, 203.0.113/24
    are not public), any address in 100.64.0.0/10 (shared/CGNAT space, where Tailscale puts
-   every device; reported as its own rule), and `ntfy://host/<topic>` subscription links.
+    every device; reported as its own rule).
    An address followed by `/prefix`, with a prefix of 24 or less and all host bits zero,
    names a network, not a device, and neither address rule reports it.
    The address scan is IPv4 only (check_boundaries' host-position rule is too): IPv6
@@ -149,7 +149,7 @@ DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 # Known false positives in the history: {(path, rule fragment, value digest): why}. The digest is
 # the first 16 hex digits of the SHA-256 of the matched value, so an entry covers that one value
 # at that one path, in every commit, and the value itself never has to be written here. Only the
-# audit's own rules (public IP, high-entropy value, ntfy link) report a value to compare.
+# audit's own rules (public IP, shared IP, high-entropy value) report a value to compare.
 _TESTS = "src/test/kotlin/io/github/thewisekd/phopencode"
 HISTORY_ALLOWLIST = {
     ("scripts/tests/test_check_boundaries.py", "public IP", "6694f83c9f476da3"):
@@ -188,11 +188,16 @@ HISTORY_ALLOWLIST = {
 # commit, path or blob is still reported. Only for text already fixed in the working tree whose
 # old commit stays in history.
 HISTORY_COMMIT_ALLOWLIST = {
-    ("135529227e84b7a9796088280f4bd82367d44c44",
+    (commit,
      f"feature/preview/logic/{_TESTS}/feature/preview/logic/page/DefaultPagePresenterTest.kt",
      "86dc254750a91d6d99ce665ec38f0d81d1c3fc0a", 53, "hard-coded secret"):
         "P13.11's made-up test value, two string literals joined; the working tree now builds it "
-        "at runtime from parts the rule does not match",
+        "at runtime from parts the rule does not match"
+    for commit in (
+        "c45a92cfc2b1821ced1df82043e6de4d571e9ee3",  # master
+        # --all can see the identical blob first on the pre-rebase origin/feature/live-preview.
+        "135529227e84b7a9796088280f4bd82367d44c44",
+    )
 }
 
 KEYSTORE_SUFFIXES = (".jks", ".keystore", ".p12", ".pfx", ".bks")
@@ -210,7 +215,6 @@ SHARED_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 CIDR_PREFIX = re.compile(r"/(\d{1,2})(?!\d)")
 MAX_NETWORK_PREFIX = 24
 IPV4 = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?!\w|\.\d)")
-NTFY_LINK = re.compile(r"ntfy://[^\s/\"'<>`]+/([A-Za-z0-9_-]+)")
 
 
 def entropy(value):
@@ -281,9 +285,6 @@ def history_text_findings(text):
             yield match.start(), "secret scan: public IP address", match.group(1)
         elif is_shared_address(match.group(1)):
             yield match.start(), "secret scan: Tailscale/CGNAT address", match.group(1)
-    for match in NTFY_LINK.finditer(text):
-        if not check_boundaries.is_placeholder(match.group(1)):
-            yield match.start(), "secret scan: ntfy subscription link with a real topic", match.group(1)
 
 
 def digest(value):
@@ -431,11 +432,15 @@ def audit_history(root):
         short = commit[:12]
         for line, finding in scan_content("", message.encode("utf-8")):
             problems.append(f"{short}:(commit message):{line}: {finding}")
-        add_tree(tree, short)
+        add_tree(tree, commit)
     problems.extend(audit_refs(root, add_tree, occurrences))
+    # Abbreviate only for display, never for comparing a commit pin.
+    def display(where):
+        return where if where.startswith("refs/") else where[:12]
+
     for path, where in first_path.items():
         for finding in path_findings(path):
-            problems.append(f"{where}:{path}: {finding}")
+            problems.append(f"{display(where)}:{path}: {finding}")
     by_blob = {}
     for (sha, path), where in occurrences.items():
         by_blob.setdefault(sha, []).append((path, where))
@@ -447,14 +452,14 @@ def audit_history(root):
                 cache[kind] = raw_findings(path, data)
             for line, finding in apply_allowlist(path, cache[kind]):
                 if not commit_allowed(where, path, sha, line, finding):
-                    problems.append(f"{where}:{path}:{line}: {finding}")
+                    problems.append(f"{display(where)}:{path}:{line}: {finding}")
     return problems
 
 
 def commit_allowed(where, path, blob, line, finding):
     """True for a finding HISTORY_COMMIT_ALLOWLIST pins to this commit, path, blob and line."""
-    return len(where) >= 12 and any(
-        commit.startswith(where) and path == entry_path and blob == entry_blob
+    return any(
+        commit == where and path == entry_path and blob == entry_blob
         and line == entry_line and fragment in finding
         for commit, entry_path, entry_blob, entry_line, fragment in HISTORY_COMMIT_ALLOWLIST
     )
@@ -1501,10 +1506,21 @@ _PREVIEW_UI = f"feature/preview/ui/{_PACKAGE}/feature/preview/ui"
 # The one main-source file that may listen on a socket (D9): only with a ServerSocket bound to
 # 127.0.0.1 in its constructor, see audit_preview_bridge.
 PREVIEW_BRIDGE = f"{_PREVIEW_LOGIC}/transport/LoopbackBridge.kt"
+WEB_DATA_WIPE = f"app/{_PACKAGE}/di/AppModules.kt"
+URI_PARSERS = (
+    f"core/markdown/{_PACKAGE}/core/markdown/LinkPolicy.kt",
+    f"core/remote/{_PACKAGE}/core/remote/connection/ConnectionManager.kt",
+    f"feature/chat/logic/{_PACKAGE}/feature/chat/logic/form/FormFields.kt",
+    f"feature/notify/logic/{_PACKAGE}/feature/notify/logic/contract/Ntfy.kt",
+    f"{_PREVIEW_LOGIC}/page/NavigationPolicy.kt",
+    f"{_PREVIEW_LOGIC}/service/ConnectionPreviewPorts.kt",
+)
 
 # Main-source paths (exact files, or directories ending in /) that may use network APIs, read
 # from the code. Nothing else in the app opens a connection.
 NETWORK_CODE = {
+    **{path: "parses URI components locally for validation or port selection" for path in URI_PARSERS},
+    WEB_DATA_WIPE: "deletes browser data and clears the WebView cache on device wipe",
     "core/ssh/src/main/":
         "the SSH connection (sshj, the host name lookup it needs) and the direct-tcpip tunnel; "
         "the tunnel's SocketFactory is the only way other code reaches the server",
@@ -1537,8 +1553,11 @@ NETWORK_CODE = {
 
 # NETWORK_CODE files that may use only these network APIs (a dotted name, or a package and
 # everything under it). An entry here keeps a file's exemption to what its reason names.
-_WEBVIEW_ONLY = ("android.webkit", "android.net.http.SslError")
+_WEBVIEW_ONLY = ("android.webkit.WebView", "android.net.http.SslError")
+_WEB_DATA = ("android.webkit.CookieManager", "android.webkit.WebStorage", "android.webkit.WebViewDatabase")
 NETWORK_SCOPES = {
+    **{path: ("java.net.URI",) for path in URI_PARSERS},
+    WEB_DATA_WIPE: ("android.webkit.WebView", "androidx.webkit.WebStorageCompat", *_WEB_DATA),
     f"core/remote/{_PACKAGE}/core/remote/preview/ListenTable.kt":
         ("java.net.InetAddress", "java.net.UnknownHostException"),
     PREVIEW_BRIDGE: (
@@ -1551,8 +1570,9 @@ NETWORK_SCOPES = {
     ),
     **{
         f"{_PREVIEW_UI}/page/{name}.kt": _WEBVIEW_ONLY
-        for name in ("PreviewWebClients", "PreviewWebHolder", "PreviewWebHost", "PreviewWebView", "PreviewWebViews")
+        for name in ("PreviewWebClients", "PreviewWebHolder", "PreviewWebHost", "PreviewWebView")
     },
+    f"{_PREVIEW_UI}/page/PreviewWebViews.kt": (*_WEBVIEW_ONLY, *_WEB_DATA, "android.webkit.ServiceWorkerController"),
 }
 
 # Main-source files that hand a URL to another app. Each was read: none fetches anything itself.
@@ -1588,6 +1608,9 @@ DISPLAY_URLS = {
 }
 
 NETWORK_APIS = (
+    "java.net.URI", "android.app.DownloadManager", "android.net.LocalSocket", "android.net.LocalServerSocket",
+    "android.webkit.ServiceWorkerController", "androidx.webkit.ServiceWorkerControllerCompat",
+    "androidx.webkit.WebStorageCompat", *_WEB_DATA,
     "java.net.Socket", "java.net.ServerSocket", "java.net.DatagramSocket",
     "java.net.MulticastSocket", "java.net.URL", "java.net.URLConnection",
     "java.net.HttpURLConnection", "java.net.InetAddress", "java.net.http",
@@ -1598,13 +1621,14 @@ NETWORK_APIS = (
     "net.schmizz.sshj", "com.hierynomus.sshj", "com.jcraft.jsch", "android.webkit.WebView",
     "android.net.http", "coil3.network", "io.grpc", "org.java_websocket",
 )
-NETWORK_WILDCARDS = ("java.net", "javax.net", "java.nio.channels", "android.webkit")
+NETWORK_WILDCARDS = ("java.net", "javax.net", "java.nio.channels", "android.webkit", "androidx.webkit",
+                     "android.app", "android.net")
 NETWORK_API = DottedNames(NETWORK_APIS, NETWORK_WILDCARDS)
 # Names that open a listening or datagram socket. Only PREVIEW_BRIDGE may, and only ServerSocket.
 LISTENING_API = re.compile(
     r"\b(?:ServerSocket|ServerSocketChannel|AsynchronousServerSocketChannel|ServerSocketFactory"
     r"|SSLServerSocket|SSLServerSocketFactory|createServerSocket|DatagramSocket|MulticastSocket"
-    r"|DatagramChannel|AsynchronousDatagramChannel)\b"
+    r"|DatagramChannel|AsynchronousDatagramChannel|LocalServerSocket)\b"
 )
 LOOPBACK_ADDRESS = re.compile(r"(?:java\.net\.)?InetAddress\.getByAddress\(byteArrayOf\(127,0,0,1\)\)")
 FULL_NAME = re.compile(r"\w+(?:\s*\.\s*(?:\w+|\*))*")
@@ -1619,9 +1643,10 @@ HELPER_NETWORK_FILES = {
     "helper/notifyd/sse.py": "reads the event stream of the local opencode server",
 }
 HELPER_HOSTS = {"ntfy.sh": "the default ntfy server, decision D5"}
+HELPER_DENIED = ("asyncio", "subprocess")
 PYTHON_NETWORK = (
     "socket", "ssl", "http.client", "urllib.request", "urllib3", "requests", "httpx", "aiohttp",
-    "ftplib", "smtplib", "telnetlib", "xmlrpc.client", "websocket", "websockets", "asyncio.streams",
+    "ftplib", "smtplib", "telnetlib", "xmlrpc.client", "websocket", "websockets", *HELPER_DENIED,
 )
 SHELL_NETWORK = re.compile(r"(?<![\w-])(?:curl|wget|nc|ncat|netcat|socat|ssh|scp|rsync|telnet)(?![\w-])|/dev/(?:tcp|udp)/")
 
@@ -1848,9 +1873,13 @@ def audit_network_config(path, text):
     def flag(element, name):
         return (element.get(name) or "").strip()
 
-    base = config.find("base-config")
-    if base is None or flag(base, "cleartextTrafficPermitted") != "false":
+    if config.find("base-config") is None or any(
+        flag(base, "cleartextTrafficPermitted") != "false" for base in config.iter("base-config")
+    ):
         problems.append(f"{path}: cleartext must be denied in base-config")
+    for anchors in config.iter("trust-anchors"):
+        if not len(anchors) or any(cert.tag != "certificates" or flag(cert, "src") != "system" for cert in anchors):
+            problems.append(f"{path}: trust-anchors may contain only system certificates")
     for domain_config in config.iter("domain-config"):
         permitted = flag(domain_config, "cleartextTrafficPermitted")
         if permitted not in ("", "true", "false"):
@@ -2131,7 +2160,9 @@ def audit_helper(root, files):
         suffix = PurePosixPath(path).suffix
         if suffix == ".py":
             text = read_text(root, path) or ""
-            if path not in HELPER_NETWORK_FILES:
+            if path in HELPER_NETWORK_FILES:
+                problems.extend(denied_imports(path, text, HELPER_DENIED, "unreviewed network module in helper"))
+            else:
                 problems.extend(
                     denied_imports(path, text, PYTHON_NETWORK, "network module outside ntfy.py and sse.py")
                 )
