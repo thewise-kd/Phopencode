@@ -315,8 +315,34 @@ class MainActivityTest {
     }
 
     @Test
+    fun `a fresh notification task discards a link abandoned by the previous task`() {
+        storeGuide(seen = true)
+        GlobalContext.get().get<GuideReset>().deferredLink = Uri.parse(DeepLinks.PENDING)
+        ActivityScenario.launch<MainActivity>(view(DeepLinks.PENDING)).use { scenario ->
+            compose.waitForIdle()
+            scenario.onActivity { assertNotNull(it.navController).navigate(ConnectRoute.Keys) }
+            compose.waitForIdle()
+            scenario.onActivity {
+                val initial = it.intent
+                InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
+                it.intent = initial
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.Keys>())
+            }
+        }
+    }
+
+    @Test
     @Config(qualifiers = "en")
-    fun `notification taps during a wipe and its guide open Pending only once after the guide`() {
+    fun `a single notification during a wipe survives guide recreation`() = checkWipeNotification(repeatTap = false)
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `notification taps during a wipe and its guide open Pending only once after the guide`() =
+        checkWipeNotification(repeatTap = true)
+
+    private fun checkWipeNotification(repeatTap: Boolean) {
         val reset = GlobalContext.get().get<GuideReset>()
         val gate = CompletableDeferred<Unit>()
         val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) { gate.await() }
@@ -343,7 +369,8 @@ class MainActivityTest {
             assertEquals(Uri.parse(DeepLinks.PENDING), reset.deferredLink)
             gate.complete(Unit)
             compose.waitForIdle()
-            deliver(DeepLinks.PENDING)
+            if (repeatTap) deliver(DeepLinks.PENDING) else scenario.recreate()
+            compose.waitForIdle()
             scenario.onActivity {
                 val nav = assertNotNull(it.navController)
                 assertTrue(assertNotNull(nav.currentDestination).hasRoute<SettingsRoute.Guide>())

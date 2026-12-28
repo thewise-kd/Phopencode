@@ -87,7 +87,11 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) intent?.let(::startsOwnTask)
+        if (savedInstanceState == null) {
+            // A deferred tap belongs to the previous task unless wipe recovery is still due.
+            if (!guideReset.pending.value) guideReset.deferredLink = null
+            intent?.let(::startsOwnTask)
+        }
         keptProfile = savedInstanceState?.getString(RestoreConnection.SAVED_PROFILE_KEY)?.let(::ServerProfileId)
         restore.activityCreated(keptProfile)
         // Main.immediate: the current state is taken before onCreate returns.
