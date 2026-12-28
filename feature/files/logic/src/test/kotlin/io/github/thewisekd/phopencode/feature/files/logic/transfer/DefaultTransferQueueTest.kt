@@ -62,7 +62,11 @@ class DefaultTransferQueueTest {
     fun `nothing reaches the port or the document before the scope runs`() = runTest {
         val transfers = FakeTransfers()
         val queue = queue(transfers)
-        val document = FakeDocument("a.txt", utf8("hello"))
+        val source = FakeDocument("a.txt", utf8("hello"))
+        val document = object : LocalDocument by source {
+            override val name: String get() = error("synchronous name lookup")
+            override val sizeBytes: Long get() = error("synchronous size lookup")
+        }
 
         val id = queue.upload(ROOT, "$ROOT/docs", document)
 
@@ -82,7 +86,7 @@ class DefaultTransferQueueTest {
             queue.jobs.value,
         )
         assertTrue(transfers.calls.isEmpty())
-        assertTrue(document.events.isEmpty())
+        assertTrue(source.events.isEmpty())
     }
 
     @Test
@@ -208,7 +212,11 @@ class DefaultTransferQueueTest {
         }
         runCurrent()
 
-        ids.forEach { assertEquals(TransferStatus.Failed(FilesFailure.PathRejected), queue.status(it)) }
+        ids.forEach {
+            assertEquals(TransferStatus.Failed(FilesFailure.PathRejected), queue.status(it))
+            assertEquals("… ${it.value}", queue.job(it).localName)
+            assertEquals(ROOT, queue.job(it).remotePath)
+        }
         assertTrue(transfers.calls.isEmpty())
     }
 
@@ -980,7 +988,10 @@ class DefaultTransferQueueTest {
         val queue = queue(transfers)
         val gate = CompletableDeferred<Unit>()
         var lookupCancelled = false
+        var accesses = 0
         val slow = object : LocalDocument by FakeDocument("slow", utf8("private")) {
+            override val name: String get() { accesses++; return "slow" }
+            override val sizeBytes: Long get() { accesses++; return 7L }
             override suspend fun prepareUpload() {
                 assertEquals(listOf("$ROOT/first" to false, "$ROOT/second" to false), transfers.uploads)
                 try {
@@ -1003,9 +1014,11 @@ class DefaultTransferQueueTest {
         assertTrue(transfers.calls.isEmpty())
         runCurrent()
         assertEquals(TransferStatus.Running, queue.status(ids[2]))
+        assertEquals(0, accesses)
         queue.cancelAll()
         runCurrent()
         assertTrue(lookupCancelled)
+        assertEquals(0, accesses)
         assertEquals(TransferStatus.Done, queue.status(ids[0]))
         assertEquals(TransferStatus.Done, queue.status(ids[1]))
         assertEquals(TransferStatus.Cancelled, queue.status(ids[2]))
@@ -1087,10 +1100,15 @@ class DefaultTransferQueueTest {
         val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), states)
         val gate = CompletableDeferred<Unit>()
         var lookups = 0
+        var stopped = false
         val document = object : LocalDocument by FakeDocument("from-a") {
             override suspend fun prepareUpload() {
                 lookups++
-                gate.await()
+                try {
+                    gate.await()
+                } finally {
+                    stopped = true
+                }
             }
         }
         queue.uploadAll(ROOT, ROOT, listOf(document, document))
@@ -1100,6 +1118,7 @@ class DefaultTransferQueueTest {
         val fresh = queue.upload(ROOT, ROOT, FakeDocument("from-b"))
         runCurrent()
         assertEquals(TransferStatus.Done, queue.status(fresh))
+        assertTrue(stopped, "the old query must be cancelled before its provider returns")
         gate.complete(Unit)
         runCurrent()
         assertEquals(1, lookups)
@@ -1121,13 +1140,18 @@ class DefaultTransferQueueTest {
             }
         }
         var queries = 0
-        val second = object : LocalDocument by FakeDocument("second", utf8("for-a")) {
+        val stale = FakeDocument("second", utf8("for-a"))
+        val second = object : LocalDocument by stale {
             override suspend fun prepareUpload() { queries++ }
             override val name: String get() { queries++; return "second" }
             override val sizeBytes: Long get() { queries++; return 1L }
         }
         presenter.onIntent(TransferIntent.Upload(listOf(first, second)))
         runCurrent()
+        val switched = states.value as ConnectionState.Connected
+        assertEquals(ServerProfileId("b"), switched.server.profileId)
+        assertEquals(2L, switched.generation)
+        assertTrue(stale.events.isEmpty())
         assertTrue(transfers.calls.isEmpty())
         assertEquals(0, queries)
         assertTrue(queue.jobs.value.isEmpty())
