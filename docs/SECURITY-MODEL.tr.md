@@ -8,6 +8,9 @@ telefonunu, sunucunu ya da ntfy konunu ele geçiren birinin neler yapabileceği.
 [INSTALL.tr.md](INSTALL.tr.md) dosyasında anlatılır; güvenlik açıkları
 [SECURITY.md](../SECURITY.md) dosyasında anlatıldığı gibi bildirilir.
 
+Yayımlanan en son APK **v0.2.0**'dır. **P16** ile işaretlenen değişiklikler daha sonra kaynak
+koda eklendi. Kaynak kod hâlâ aynı sürüm numarasını taşısa da bu değişiklikler o APK'da yoktur.
+
 ## Kısaca
 
 - Telefon yalnızca senin sunucunla ve yalnızca SSH üzerinden konuşur. opencode API'sine o SSH
@@ -19,7 +22,8 @@ telefonunu, sunucunu ya da ntfy konunu ele geçiren birinin neler yapabileceği.
   durdurur.
 - Parolalar, özel anahtarlar, anahtar parolaları ve ntfy ayarları telefonda, Android Keystore'da
   tutulan bir anahtarla şifrelenir; uygulamanın sakladığı hiçbir şey yedeğe girmez.
-- Bildirimler sunucundan ntfy üzerinden gelir ve yalnızca sabit metin taşır.
+- Ajan bildirimleri sunucundan ntfy üzerinden gelir ve yalnızca sabit metin taşır. Telefon
+  ayrıca bağlantı ve dosya aktarımı için yerel bildirimler gösterir.
 - Hiçbir türden analiz, çökme raporlama, reklam ya da izleme yoktur.
 
 ## Tehdit modeli
@@ -62,6 +66,8 @@ Her şey uygulamanın, diğer uygulamaların okuyamadığı özel depolama alan�
 | Onaylanmış sunucu anahtarları: adres, port, SHA-256 parmak izi | DataStore dosyası |
 | SSH anahtar listesi: ad, tür, parmak izi, açık anahtar | DataStore dosyası; özel anahtarlara yalnızca başvuru tutar, onların kendisini asla |
 | Sunucu başına son klasörler ve ayarlar (dil, tema, dosya boyutu sınırı) | DataStore dosyaları |
+| Kullanım kılavuzu tamamlandı ya da atlandı (`guideSeen`), ilk önizleme notu kabul edildi (`previewNoticeAccepted`) | DataStore'da tutulan iki değer; başlangıçta ikisi de `false` |
+| Bildirim izni istendi (`keepalive_notifications_asked`), bağlantı bilerek kesildi (`restore_disconnected`) | Yedeklenmeyen klasörde işaret dosyaları |
 
 **Gizli bilgiler.** Her gizli bilgi [Tink](https://developers.google.com/tink) ile AES-256-GCM
 kullanılarak şifrelenir. Tink anahtar kümesi de Android Keystore'da duran ve oradan hiç çıkmayan
@@ -75,11 +81,41 @@ anahtarların hiçbir yedeğe girmez.
 
 **İşinin kopyası yok.** Uygulama kodunu, oturumlarını ya da konuşmalarını diske kaydetmez;
 gösterirken onları sunucudan yükler. İndirdiğin bir dosya yalnızca sistem dosya seçicisinde
-seçtiğin yere gider.
+seçtiğin yere gider. Sohbetten kopyaladığın metin Android panosuna gider.
 
-**Silme.** **Ayarlar**'daki **Tüm verileri sil**, ntfy konusu dahil her sunucuyu, anahtarı,
-parolayı ve ayarı siler. Uygulamayı kaldırmak da aynısını yapar. İkisi de sunucularından bir şey
-kaldırmaz; bkz. [INSTALL.tr.md](INSTALL.tr.md#her-şeyi-kaldırma).
+**Ekran yakalama (P16).** `MainActivity`, penceresinde `FLAG_SECURE` kullanır. Android bu
+pencerenin ekran görüntüsünün ve kaydının alınmasını engeller, içeriğini son uygulamalar
+ekranında gizler. Bu koruma kopyalanan metni, bildirimleri ya da başkasının elindeki kilidi
+açık telefonu kapsamaz.
+
+### Yerel verileri silme
+
+**Ayarlar → Tüm verileri sil** işlemini onayladığında önce SSH bağlantısı kesilir. Ardından
+`deleteAllData()` gizli bilgileri (ntfy ayarları dahil), profilleri, onaylı sunucu anahtarlarını,
+SSH anahtar listesini, son klasörleri ve tercihleri siler. Kılavuz ve önizleme tercihleri de
+sıfırlanır. Uygulama tamamlanan indirmeleri, sistem panosunu, ntfy'daki abonelikleri ya da
+sunucularındaki verileri silmez. Önce sunucudaki bildirim servisini kaldır; bkz.
+[INSTALL.tr.md](INSTALL.tr.md#her-şeyi-kaldırma).
+
+**P16** ile v0.2.0'daki temizliğin kapsamı genişledi:
+
+- Önce gizli bilgiler silinir. Uygulama önbellekteki Tink şifreleme nesnesini bırakır; şifreli
+  anahtar kümesini, kalan `keyset*.tmp` dosyalarını ya da gizli kayıtları silmeden önce Android
+  Keystore'daki ana anahtarı silmeyi dener. Gizli bilgilerin klasörü okunamasa bile bu adım atlanmaz.
+- Beceri ve kayıt kataloğu önbelleklerini, uygulama önbelleğini ve bildirim izni işaretini siler.
+  Bağlantının kesildiğini gösteren işareti ancak depolama alanı başarıyla temizlenirse kaldırır.
+  Böylece silme hatasından sonra geri yüklenen ekran kalan bir profile kendiliğinden bağlanmaz.
+- Aktarımları iptal edip kuyruğu temizler. Storage Access Framework (SAF) üzerinden alınmış
+  kalıcı URI izinlerini bırakmadan önce temizliğin bitmesini bekler. Zaman aşımı hata sayılır.
+- Önizleme açık olmasa da çerezleri silip değişikliği diske yazar; WebView depolamasını, HTTP
+  önbelleğini, SSL kararlarını, kayıtlı HTTP kimlik bilgilerini ve form verilerini temizler.
+  Silme işleminin tamamlandığına dair yanıtı bekler. Eski WebView sürümlerinde yalnızca kayıtlı
+  köken kalmadığını doğrulayabilir, her dosyanın silindiğini değil.
+- Bir adım başarısız olursa mümkün olan diğer adımlar yine çalışır. Silme yarım kalabilir; hata
+  görürsen yeniden dene. Tercihler silindiyse uygulama kısmi hatada bile sistem diline dönmeyi
+  dener. Yalnızca tam başarıda gezinti sıfırlanır ve kullanım kılavuzu hemen açılır. Bu sırada
+  dokunduğun bildirimler kılavuz kapanıp sunucu listesine dönülene kadar bekler. Önizleme notu
+  önizlemeyi yeniden açtığında görünür.
 
 ## Ağ üzerinden gidenler
 
@@ -207,10 +243,11 @@ böyle çalışır. İki seçeneğin karşılaştırması
 - **Kimlik bilgisi yok.** WebView SSH anahtarlarını, parolalarını ya da ntfy ayarlarını hiç görmez.
   HTTP kimlik doğrulama istekleri, istemci sertifikası istekleri ve TLS hatası veren sayfalar iptal
   edilir. Form verileri ve parolalar kaydedilmez; otomatik doldurma servisine sayfa gösterilmez.
-- **Hiçbir şey kalmaz.** Sayfa, önizleme açıkken çerez ve web depolama kullanabilir. Önizleme
+- **Normal kapanışta.** Sayfa, önizleme açıkken çerez ve web depolama kullanabilir. Önizleme
   kapanınca çerezleri, web depolaması, HTTP önbelleği, geçmişi, form verileri ve kaydedilmiş HTTP
   kimlik doğrulaması silinir ve WebView yok edilir. Telefonu döndürmek sayfayı korur; ekrandan
-  çıkmak korumaz.
+  çıkmak korumaz. **P16** ile Android'in önceki süreci temizlikten önce sonlandırmış olma
+  ihtimaline karşı yeni bir önizleme yüklenmeden önce de tarama verileri temizlenir.
 - **Sürümlerde hata ayıklama yok.** WebView'da uzaktan hata ayıklama yalnızca uygulamanın hata
   ayıklama derlemesinde mümkündür.
 
@@ -219,10 +256,14 @@ böyle çalışır. İki seçeneğin karşılaştırması
 Önizleme kökeni (origin) `http://127.0.0.1:<köprü portu>` adresidir. Sayfanın yüklediği her şey
 buradan gelmek zorundadır:
 
-- **WebView'da reddedilir.** WebView'ın yaptığı her istek, dışarı çıkmadan denetlenir. Önizleme
+- **WebView'da reddedilir.** WebView'ın yakaladığı istekler dışarı çıkmadan denetlenir. Önizleme
   kökeninde olmayan, `data:`, `about:blank`, `about:srcdoc` ya da kökende üretilmiş bir `blob:` da
   olmayan istek boş bir 403 alır ve konsolda reddedilmiş olarak listelenir; telefon onu hiç
   getirmez. Telefonun loopback'indeki başka bir port da kökenin dışındadır.
+- **Service Worker'lar (P16).** Süreç genelindeki `ServiceWorkerController` dosya ve içerik
+  erişimini kapatır. Worker istekleri etkin önizlemeyle aynı köken denetiminden geçer. Köken
+  dışına çıkarlarsa ya da etkin köken yoksa boş bir 403 alırlar. İlgili önizleme kapanınca
+  worker'ların ağ erişimi engellenir. WebView bu denetimleri kuramazsa önizleme açılmaz.
 - **Eklenen bir `Content-Security-Policy`.** Köprü, ilettiği her cevaba ve kendi cevaplarına bir
   politika ekler. WebView yönlendirilen bir alt kaynağı yeniden denetlemez; kökenin dışına çıkan
   bir yönlendirmeyi durduran bu politikadır:
@@ -234,7 +275,13 @@ buradan gelmek zorundadır:
     `EventSource` ve anında yenilemenin WebSocket'i kökende kalır.
   - `form-action` yalnızca kökene izin verir.
 
-  Sayfanın kendi politikası varsa değiştirilmeden iletilir ve o da geçerlidir.
+  Sayfanın kendi politikası da geçerlidir. v0.2.0'da bu politika değiştirilmeden iletilir.
+- **Yanıt başlıkları (P16).** Arka planda rapor gönderimini, olası bağlantılar için önceden
+  istek yapılmasını ve saklanan verilerde istenmeyen değişiklikleri önlemek için köprü
+  `Reporting-Endpoints`, `Report-To`, `NEL`, `Link`, `Speculation-Rules`, `Clear-Site-Data` ve
+  `Content-Security-Policy-Report-Only` başlıklarını kaldırır. Sunucunun `Content-Security-Policy`
+  başlığından `report-uri` ve `report-to` yönergelerini çıkarır; diğer yönergeleri ve kendi
+  politikasını korur. Ayrıca `103 Early Hints` yanıtlarını iletmez.
 - **Sunucudaki adresler.** Geliştirme sunucusu, istekleri sunucudaki bir tarayıcıdan geliyormuş
   gibi `localhost`'a yazılmış görür; kendi `localhost` adresine yaptığı yönlendirmeler de önizleme
   kökenine geri çevrilir.
@@ -245,6 +292,10 @@ buradan gelmek zorundadır:
 `http` ya da `https` adresiyse uygulama tam adresi gösteren bir iletişim kutusu açar ve onu ancak
 sen onaylarsan tarayıcında açar. Kökenden çıkmaya çalışan bir çerçeve soru sorulmadan reddedilir;
 diğer her türlü adres (`file:`, `content:`, `intent:`, `javascript:` ve diğerleri) de reddedilir.
+
+**P16** ile önizlemede dış bağlantı açmak için kullanıcı hareketi gerekir. İkinci bir istek
+onay bekleyen adresi değiştiremez. Onaylanan Markdown bağlantıları da önizleme bağlantıları
+gibi Android'in `CATEGORY_BROWSABLE` kategorisini kullanır.
 
 ### Sunucundaki kötü niyetli bir sayfa
 
@@ -269,7 +320,6 @@ ele geçirilmiş bir sayfa şunları yapabilir:
   parolalarını, sohbetlerini ya da ayarlarını;
 - telefondaki dosyaları okumak, kamerayı, mikrofonu ya da konumu kullanmak, dosya indirmek ya da
   pencere açmak;
-- önizlemeyi kapattıktan sonra telefonda bir şey bırakmak;
 - uygulama üzerinden sunucunda komut çalıştırmak.
 
 Köprünün gizli değeri köprüyü sayfaya karşı değil, diğer uygulamalara karşı korur; sayfa zaten
@@ -287,6 +337,8 @@ sayfa, zaten ulaştığı yerlerin ötesine geçemezdi.
 
 ### Bilinen sınırlar
 
+- v0.2.0'da yukarıdaki P16 worker ve yanıt başlığı denetimleri yoktur. Tüm ağ trafiğini
+  engellemek için yalnızca sayfanın istek denetimlerine güvenme. Sadece güvendiğin projeleri aç.
 - WebView, Android SDK olmadan derlenemez ve sınanamaz. Köprü, gizli değer denetimi, eklenen
   politika ve adres kuralları her bilgisayarda çalışan testlerle sınanır; WebView'ın kendi
   davranışı, yani ayarları, reddedilen istekler ve kapanınca silinen veriler, yalnızca projenin
@@ -316,13 +368,34 @@ sayfa, zaten ulaştığı yerlerin ötesine geçemezdi.
 
 ## Bildirimler
 
+### Yerel Android bildirimleri
+
+Telefonda diğer uygulamalara açılmayan iki ön plan servisi çalışır. İkisi de ntfy'a bildirim
+göndermez. Android 13 ve üzerinde bildirim iznini reddetmek bu bildirimleri bildirim panelinden
+gizler ama servisleri durdurmaz.
+
+- `KeepAliveService` (`specialUse`) SSH bağlantısının arka planda açık kalmasına yardımcı olur.
+  Sessiz bildiriminde bağlantı durumu ve **Bağlantıyı kes** seçeneği görünür; sunucu adresi ya da
+  kullanıcı adı görünmez. Süreç sonlandığında Android kayıtlı etkinlik durumundan profil kimliğini
+  geri yükleyebilir. Bağlantıyı bilerek kesmediysen uygulama yeniden bağlanmayı dener; bağlanamazsa
+  sunucu listesine döner.
+- `TransferService` (`dataSync`) bekleyen aktarımlar varken çalışır. Özel bildiriminde dosya adı,
+  ilerleme ve iptal seçeneği görünebilir, klasör yolu görünmez. Android kilit ekranında bunun
+  yerine genel bir bildirim gösterebilir. Kuyrukta iş kalmadığında servis durur.
+
+### ntfy üzerinden ajan bildirimleri
+
 - **Sabit metin.** Servis dört sabit bildirimden birini ("Answer needed", "Permission needed",
   "Session finished", "Session failed") ve sabit bir deneme bildirimini gönderir. Oturumlarından
   hiçbir şey, örneğin başlıklar, dosya yolları, kod ya da yapay zekâ çıktısı, bir bildirime
   konmaz.
 - **Gizli bir konu.** Konu telefonda güvenli bir rastgele kaynaktan, en az 128 bit olarak üretilir;
-  hiçbir zaman loglanmaz ve tamamı gösterilmez. Uygulama onu ntfy uygulamasına bir abonelik
-  bağlantısıyla iletir.
+  Phopencode onu hiçbir zaman loglamaz ve tamamını göstermez. v0.2.0'da konu Android'in `ntfy://`
+  bağlantılarını açan uygulamasına iletilir. Başka bir uygulama da bu bağlantıları açmaya talip olabilir.
+- **Konuyu paylaşma (P16).** Uygulama paylaşmadan önce sorar ve yalnızca `io.heckel.ntfy` paketini
+  hedefler. Paket adı kurulu uygulamayı kimin imzaladığını doğrulamaz. Yalnızca uygulamaya
+  güveniyorsan onayla. Açılış başarısız olursa konuyu içermeyen herkese açık ntfy indirme
+  sayfasını önerir; başka bir uygulamayla yeniden denemez.
 - **Sunucudaki ayarlar.** Servisin ayar dosyası `~/.config/phopencode/notifyd.json`, opencode
   adresini ve parolasını, ntfy sunucusunu ve konusunu tutar. SFTP ile 0600 izniyle yazılır, asla
   komut satırında ya da bir ortam değişkeninde aktarılmaz; dosyayı başkaları okuyabiliyorsa servis

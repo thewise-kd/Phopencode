@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    No cleartext traffic and the system's certificates only, with one exception: the HTTP client
-    talks to `opencode serve` at http://127.0.0.1, and those connections run inside the SSH tunnel
-    (the tunnel's socket factory opens a direct-tcpip channel; no local port is listened on), so
-    SSH encrypts them. Nothing else, not even `localhost`, may be reached in clear text.
+    Trust system certificates only. Allow cleartext only for 127.0.0.1, not even localhost.
+    HTTP to opencode serve uses an SSH direct-tcpip channel with no local listener. The live
+    preview WebView uses a temporary loopback bridge on the phone while the preview is open.
+    The bridge checks a per-session secret before relaying requests through SSH.
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">

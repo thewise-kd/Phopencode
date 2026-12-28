@@ -24,9 +24,12 @@
 > dosyasındadır. İstersen [uygulamayı kaynak koddan da derleyebilirsin](#kaynak-koddan-derleme).
 
 > [!WARNING]
-> **Erken aşama:** Phopencode yeni ve erken aşamada bir uygulamadır (v0.1.0). Hatalarla ve eksik
+> **Erken aşama:** Phopencode yeni ve erken aşamada bir uygulamadır (v0.2.0). Hatalarla ve eksik
 > özelliklerle karşılaşabilirsin; davranışı sürümden sürüme değişebilir. Lütfen sorunları
 > [GitHub Issues](https://github.com/thewise-kd/Phopencode/issues) üzerinden bildir.
+>
+> **v0.1.0'dan mı geçiyorsun?** İmzalama anahtarı değişti. Uygulamayı kaldırmak kayıtlı
+> anahtarlarını ve ayarlarını siler. Önce [kurulum adımlarını](docs/INSTALL.tr.md#kur-sideload) oku.
 
 <!--
 Ekran görüntüleri: henüz yok. Hazır olduğunda buraya ekle, örneğin:
@@ -54,7 +57,7 @@ sağlar; bunun için sunucunun hiçbir portunu internete açman gerekmez.
 
 ## Özellikler
 
-Bu sürümde olanlar (tüm değişiklikler [CHANGELOG.md](CHANGELOG.md) dosyasında):
+v0.2.0'daki özellikler (tüm değişiklikler [CHANGELOG.md](CHANGELOG.md) dosyasında):
 
 **Bağlantı ve sunucular**
 
@@ -68,12 +71,17 @@ Bu sürümde olanlar (tüm değişiklikler [CHANGELOG.md](CHANGELOG.md) dosyası
   yalnızca hiçbiri çalışmıyorsa `127.0.0.1`'e bağlı yeni bir tane başlatır.
 - Kopan bağlantıyı yeniden kurar; SFTP üzerinden çalışan, son kullanılan klasörleri hatırlayan bir
   klasör seçici.
+- SSH bağlantısını arka planda açık tutar. Kapatmak için sessiz bağlantı bildiriminde **Bağlantıyı kes**'e
+  dokun. Android uygulama sürecini sonlandırırsa uygulamayı yeniden açtığında aynı sunucuya
+  bağlanmayı dener, bağlanamazsa sunucu listesine döner.
 
 **Oturumlar ve sohbet**
 
 - Arama, durum, token kullanımı ve maliyet gösteren oturum listesi; oluşturma (klasör, ajan, model,
   başlık), yeniden adlandırma, arşivleme ve silme.
 - Markdown ve renklendirilmiş kod bloklarıyla canlı akan sohbet.
+- **Kopyala** ile mesajını yazdığın gibi, tamamlanan yanıtı Markdown olarak kopyalayabilirsin.
+  Bir kısmını seçmek için yanıta uzun bas.
 - Düşünme (reasoning), araç çağrısı ve token/bağlam kullanımı kartları; çalışıyor, yeniden
   deneniyor ve bağlantı koptu durumları için bir durum şeridi.
 - Ajan çalışırken mesaj gönderme (yönlendirme ya da kuyruğa ekleme) ve ajanı durdurma.
@@ -115,8 +123,7 @@ Bu sürümde olanlar (tüm değişiklikler [CHANGELOG.md](CHANGELOG.md) dosyası
 - Herhangi bir oturumda yanıt bekleyen tüm soruları ve izin isteklerini listeleyen bekleyenler
   ekranı; bir bildirime dokunmak bu ekranı açar.
 
-**Canlı önizleme** (sonraki sürümde; [CHANGELOG.md](CHANGELOG.md) dosyasında *Unreleased*
-altında)
+**Canlı önizleme**
 
 - Sunucunda çalışan bir web uygulamasını, örneğin senin ya da opencode'un `127.0.0.1` üzerinde
   başlattığı bir geliştirme sunucusunu, SSH bağlantısı üzerinden telefonda canlı görme. Sohbetin
@@ -125,7 +132,7 @@ altında)
   görünür ama açılamaz.
 - Yeniden yükleme ya da aşağı çekip yenileme, anında yenileme (hot reload), sayfanın iletilerini
   ve hatalarını gösteren bir konsol paneli ve mobil/masaüstü görünüm düğmesi.
-- Sayfa, kendi kökeni dışından hiçbir şey yüklemeyen, dış bağlantıları açmadan önce soran ve
+- Sayfa, istekleri önizleme kökeniyle sınırlayan, dış bağlantıları açmadan önce soran ve
   önizleme kapanınca verisini silen yalıtılmış bir WebView'de çalışır. Uygulama geliştirme
   sunucusunu hiçbir zaman başlatmaz ya da durdurmaz.
 - İlk port listesinden önce bir kez gösterilen, güvenli önizleme için ipuçları veren kısa bir not.
@@ -136,8 +143,7 @@ altında)
   sistem teması.
 - Dosya boyutu sınırı ve tüm uygulama verisini silme ayarları; açık kaynak lisans bildirimleri.
 - Sunucunun nasıl kurulacağını ve uygulamanın nasıl kullanılacağını gösteren, ilk açılışta
-  çıkan ve ayarlardan yeniden açılabilen bir kullanım kılavuzu (sonraki sürümde;
-  [CHANGELOG.md](CHANGELOG.md) dosyasında *Unreleased* altında).
+  çıkan ve ayarlardan yeniden açılabilen bir kullanım kılavuzu.
 
 ### Dahil olmayanlar
 
@@ -168,7 +174,7 @@ sunucularını ya da sağlayıcı kimlik bilgilerini yönetme
   sıradan komutlar olarak çalışır; her argüman kabuk için tırnaklanır.
 - Bildirimleri kurarsan, onları sunucuda opencode'u izleyen bir servis gönderir; servis sabit
   metni HTTPS üzerinden ntfy'a iletir, telefondaki ntfy uygulaması da gösterir.
-- Canlı önizleme (sonraki sürüm), sunucuda dinleyen portları salt okuyarak listeler ve seçtiğin
+- Canlı önizleme, sunucuda dinleyen portları salt okuyarak listeler ve seçtiğin
   porta, sunucunun loopback adresinde yalnızca o porta sabitlenmiş bir tünelle ulaşır.
   Ekranı açıkken telefonun `127.0.0.1` adresinde, oturuma özel bir gizli değerle korunan geçici
   bir köprü sayfayı yalıtılmış bir WebView'e aktarır: "telefonda yerel port yok" kuralının tek
@@ -255,7 +261,7 @@ modüllerindedir.
   anahtarla Tink kullanılarak saklanır; profillerde parola tutulmaz. Uygulama verisi bulut
   yedeğine ve cihaz aktarımına dahil edilmez.
 - **Hiçbir şey dışarı açılmaz.** opencode yalnızca `127.0.0.1`'i dinler ve SSH tüneliyle erişilir;
-  telefon yerel port açmaz. Tek istisna canlı önizlemedir (sonraki sürüm): ekranı açıkken
+  telefon yerel port açmaz. Tek istisna canlı önizlemedir: ekranı açıkken
   telefonun `127.0.0.1` adresinde bir köprü dinler ve o önizlemenin rastgele gizli değerini
   taşımayan her bağlantıyı reddeder.
 - **Uygulama sunucunu ele geçirmez.** Hiçbir zaman `sudo` kullanmaz; zaten çalışan bir
@@ -264,7 +270,7 @@ modüllerindedir.
   bir komut ya da az önce başlatıp ayağa kalkamayan bir sunucu.
 - **Git varsayılan olarak güvenlidir.** Zorla push, `git reset --hard` ya da `git clean` yoktur;
   pull yalnızca fast-forward yapar; değişiklikleri atmak onay ister.
-- **Bildirimler gizli kalır.** Metinleri sabittir, ntfy konusu rastgeledir ve şifreli saklanır;
+- **ntfy bildirimlerinde metin sabittir.** ntfy konusu rastgeledir ve şifreli saklanır;
   servisin sunucudaki ayar dosyasını yalnızca senin kullanıcın okuyabilir.
 - **Analiz ya da izleme yok.** Loglarda parola, anahtar ya da dosya içeriği bulunmaz; sürüm
   derlemesi Android log çağrılarını tümüyle kaldırır.
