@@ -157,6 +157,7 @@ internal class FakeDocument(
 
     /** Thrown by a stream's close, after it is closed, when set. */
     var closeFailure: IOException? = null
+    var onClose: () -> Unit = {}
 
     var openStreams = 0
     val events = mutableListOf<String>()
@@ -169,6 +170,7 @@ internal class FakeDocument(
         return object : ByteArrayInputStream(bytes) {
             override fun close() {
                 events += "closeInput"
+                onClose()
                 openStreams--
                 super.close()
                 closeFailure?.let { throw it }
@@ -189,6 +191,7 @@ internal class FakeDocument(
 
             override fun close() {
                 events += "closeOutput"
+                onClose()
                 openStreams--
                 super.close()
                 closeFailure?.let { throw it }

@@ -9,6 +9,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
 import io.github.thewisekd.phopencode.feature.files.logic.contract.LocalDocument
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferDirection
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferId
+import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferJob
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferQueue
@@ -20,6 +21,9 @@ import io.github.thewisekd.phopencode.feature.files.logic.service.ServiceConnect
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -34,6 +38,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
@@ -874,8 +879,9 @@ class DefaultTransferQueueTest {
         )
         val other = object : TransferQueue {
             override val jobs: StateFlow<List<TransferJob>> = MutableStateFlow(jobs)
+            override val documentsInUse = MutableStateFlow(false)
 
-            override fun upload(directory: String, folder: String, document: LocalDocument) = TransferId(0)
+            override fun uploadAll(directory: String, folder: String, documents: List<LocalDocument>) = error("not used")
 
             override fun download(directory: String, path: String, document: LocalDocument) = TransferId(0)
 
@@ -919,6 +925,97 @@ class DefaultTransferQueueTest {
     }
 
     // Server profile and connection generation binding
+
+    @Test
+    fun `disconnect during final close preserves successful uploads and downloads`() = runTest {
+        val states = MutableStateFlow<ConnectionState>(connectedState(ServerProfileId("a"), 1))
+        val transfers = FakeTransfers()
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), states)
+        val source = FakeDocument("a.txt", utf8("data"), sizeBytes = null).apply {
+            onClose = { states.value = ConnectionState.Idle }
+        }
+        val upload = queue.upload(ROOT, ROOT, source)
+        runCurrent()
+        assertEquals(TransferStatus.Done, queue.status(upload))
+        assertEquals(4L, queue.job(upload).totalBytes)
+        assertContentEquals(utf8("data"), transfers.files["$ROOT/a.txt"])
+
+        states.value = connectedState(ServerProfileId("a"), 2)
+        val target = FakeDocument("target").apply { onClose = { states.value = ConnectionState.Idle } }
+        val download = queue.download(ROOT, "$ROOT/a.txt", target)
+        runCurrent()
+        assertEquals(TransferStatus.Done, queue.status(download))
+        assertEquals(4L, queue.job(download).bytesDone)
+        assertContentEquals(utf8("data"), target.content)
+    }
+
+    @Test
+    fun `cancel all retains document grants through queued cleanup even after clearing history`() = runTest {
+        val cleanup = TestCoroutineScheduler()
+        val transfers = FakeTransfers().apply { gate = CompletableDeferred() }
+        val queue = testQueue(transfers, backgroundScope, StandardTestDispatcher(cleanup))
+        queue.upload(ROOT, ROOT, FakeDocument("running", utf8("data")))
+        val target = FakeDocument("target")
+        queue.download(ROOT, "$ROOT/data", target)
+        runCurrent()
+        queue.cancelAll()
+        runCurrent()
+        queue.clearFinished()
+
+        assertTrue(queue.jobs.value.isEmpty())
+        assertTrue(queue.documentsInUse.value)
+        assertFalse(target.deleted)
+        cleanup.runCurrent()
+        assertTrue(target.deleted)
+        assertFalse(queue.documentsInUse.value)
+    }
+
+    @Test
+    fun `provider metadata lookup does not lock out cancellation`() = runTest {
+        val queue = queue(FakeTransfers())
+        val running = queue.upload(ROOT, ROOT, FakeDocument("one"))
+        val queued = queue.upload(ROOT, ROOT, FakeDocument("two"))
+        fun cancelFromAnotherThread(id: TransferId) {
+            val cancelled = FutureTask { queue.cancel(id) }
+            thread(isDaemon = true) { cancelled.run() }
+            cancelled.get(3, TimeUnit.SECONDS)
+        }
+        val document = object : LocalDocument by FakeDocument("three") {
+            override val name: String get() {
+                cancelFromAnotherThread(queued)
+                return "three"
+            }
+            override val sizeBytes: Long get() {
+                cancelFromAnotherThread(running)
+                return 0L
+            }
+        }
+        queue.upload(ROOT, ROOT, document)
+        runCurrent()
+        assertEquals(TransferStatus.Cancelled, queue.status(queued))
+        assertEquals(TransferStatus.Cancelled, queue.status(running))
+    }
+
+    @Test
+    fun `one picker selection never rebinds later documents after a switch during metadata lookup`() = runTest {
+        val states = MutableStateFlow<ConnectionState>(connectedState(ServerProfileId("a"), 1))
+        val transfers = FakeTransfers()
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), states)
+        val presenter = DefaultTransferPresenter(ROOT, ROOT, queue, backgroundScope)
+        val first = object : LocalDocument by FakeDocument("first") {
+            override val name: String get() {
+                states.value = connectedState(ServerProfileId("b"), 2)
+                return "first"
+            }
+        }
+        val second = FakeDocument("second", utf8("for-a"))
+        presenter.onIntent(TransferIntent.Upload(listOf(first, second)))
+        runCurrent()
+        assertTrue(transfers.calls.isEmpty())
+        assertTrue(second.events.isEmpty())
+        assertTrue(queue.jobs.value.isEmpty())
+        assertFalse(queue.documentsInUse.value)
+    }
 
     @Test
     fun `a replacement generation hides the old queue before the observer runs and cleans unstarted downloads`() = runTest {
@@ -1164,6 +1261,38 @@ class DefaultTransferQueueTest {
     }
 
     @Test
+    fun `after a successful stat the byte transfer still checks the enqueue pin`() = runTest {
+        val managerScope = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
+        val connection = ServiceConnection(managerScope)
+        connection.connect()
+        runCurrent()
+        connection.sessions.last().files.apply {
+            addDirectory(ROOT)
+            addFile("$ROOT/a.txt", utf8("from-a"))
+        }
+        val snapshot = MutableStateFlow(connection.manager.state.value)
+        val queue = DefaultTransferQueue(ConnectionFileService(connection.manager), backgroundScope, inline(), snapshot)
+        val target = FakeDocument("target")
+        val switching = object : LocalDocument by target {
+            override fun openOutput(): java.io.OutputStream {
+                connection.manager.connect(OTHER_PROFILE)
+                val active = connection.manager.state.value as ConnectionState.Connected
+                assertEquals(OTHER_PROFILE.id, active.server.profileId)
+                connection.sessions.last().files.apply {
+                    addDirectory(ROOT)
+                    addFile("$ROOT/a.txt", utf8("from-b"))
+                }
+                return target.openOutput()
+            }
+        }
+        val download = queue.download(ROOT, "$ROOT/a.txt", switching)
+        runCurrent()
+        assertEquals(TransferStatus.Failed(FilesFailure.NotConnected), queue.status(download))
+        assertEquals(listOf("openOutput", "closeOutput", "delete"), target.events)
+        assertEquals(listOf(connection.sessions.first()), connection.sftpOpens)
+    }
+
+    @Test
     fun `a stuck SFTP open is hidden on the new server before the old runner unwinds`() = runTest {
         val connection = ServiceConnection(backgroundScope)
         connection.connect()
@@ -1181,11 +1310,13 @@ class DefaultTransferQueueTest {
             connection.connect(OTHER_PROFILE)
             runCurrent()
             assertTrue(presenter.state.value.jobs.isEmpty())
+            assertTrue(queue.documentsInUse.value)
         } finally {
             gate.complete(Unit)
             runCurrent()
         }
         assertEquals(listOf("delete"), document.events)
+        assertFalse(queue.documentsInUse.value)
     }
 
     @Test

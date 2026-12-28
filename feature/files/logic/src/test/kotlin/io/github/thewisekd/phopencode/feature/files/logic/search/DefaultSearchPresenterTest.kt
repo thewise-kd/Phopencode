@@ -426,12 +426,15 @@ class DefaultSearchPresenterTest {
         runCurrent()
 
         search.failure = null
-        search.tool = ContentSearchTool.Ripgrep
+        search.tool = ContentSearchTool.Grep
+        search.hits = listOf(hit("retry.kt"))
         presenter.onIntent(SearchIntent.Retry)
         runCurrent()
 
+        assertEquals(2, search.calls.size)
         assertEquals("content $ROOT x ${LIMIT + 1}", search.calls.last())
-        assertEquals(ContentSearchTool.Ripgrep, presenter.state.value.tool)
+        assertEquals(ContentSearchTool.Grep, presenter.state.value.tool)
+        assertEquals(listOf(SearchResult.Content(hit("retry.kt"))), presenter.state.value.results)
         assertNull(presenter.state.value.error)
     }
 

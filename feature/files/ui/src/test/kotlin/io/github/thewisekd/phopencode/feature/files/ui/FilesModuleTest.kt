@@ -34,6 +34,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferState
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreePresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeState
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerContent
+import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerState
 import io.github.thewisekd.phopencode.feature.files.logic.service.ConnectionFileService
@@ -65,7 +66,7 @@ import kotlin.test.assertTrue
 private const val ROOT = "/srv/çalışma alanı"
 
 /** An implementation that fails every call; the idle manager below never makes one. */
-private inline fun <reified T : Any> unused(): T =
+internal inline fun <reified T : Any> unused(): T =
     Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, _ ->
         error("Not used: ${method.name}")
     } as T
@@ -160,10 +161,10 @@ class FilesModuleTest {
         assertEquals(EditorBlock.TooLarge, blocked.state.value.blocked)
 
         settings.value = AppSettings(fileSizeLimitBytes = 3)
-        val opened = viewer()
+        warned.onIntent(ViewerIntent.Refresh)
         val editable = editor()
         testScheduler.runCurrent()
-        assertEquals(ViewerContent.Text("abc"), opened.state.value.content)
+        assertEquals(ViewerContent.Text("abc"), warned.state.value.content)
         assertEquals("abc", editable.state.value.text)
     }
 

@@ -13,6 +13,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerMode
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerState
 import java.io.IOException
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -20,6 +21,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -666,13 +669,16 @@ class DefaultViewerPresenterTest {
     private fun TestScope.configuredPresenter(
         limitFlow: Flow<Long>,
         path: String = PATH,
+        availableHeap: Long = 2L shl 30,
+        scope: CoroutineScope = backgroundScope,
     ) = DefaultViewerPresenter(
         directory = ROOT,
         path = path,
         line = null,
         files = file,
-        scope = backgroundScope,
+        scope = scope,
         fileSizeLimitBytes = limitFlow,
+        availableHeapBytes = { availableHeap },
     )
 
     @Test
@@ -729,6 +735,35 @@ class DefaultViewerPresenterTest {
         presenter.onIntent(ViewerIntent.Refresh)
         runCurrent()
         assertEquals(ViewerContent.TooLarge(500L, 400L, canOpenAnyway = false), presenter.state.value.content)
+        settings.setFileSizeLimit(600L)
+        presenter.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.Text("c".repeat(500)), presenter.state.value.content)
+    }
+
+    @Test
+    fun `viewer heap budget limits direct and open anyway reads even with a high setting`() = runTest {
+        val mib = 1L shl 20
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(100 * mib)
+        val limits = settings.observe().map { it.fileSizeLimitBytes }
+        file.statSize = 90 * mib
+        val blocked = configuredPresenter(limits, availableHeap = 128 * mib)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(90 * mib, 8 * mib, false), blocked.state.value.content)
+        assertTrue(file.reads.isEmpty())
+        file.statSize = 5 * mib
+        configuredPresenter(limits, availableHeap = 128 * mib)
+        runCurrent()
+        assertEquals(listOf("read $ROOT $PATH ${8 * mib}"), file.reads)
+        settings.setFileSizeLimit(2 * mib)
+        val warned = configuredPresenter(limits, availableHeap = 128 * mib)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(5 * mib, 2 * mib, true), warned.state.value.content)
+        warned.onIntent(ViewerIntent.OpenAnyway)
+        runCurrent()
+        assertEquals(2, file.reads.size)
+        assertEquals("read $ROOT $PATH ${8 * mib}", file.reads.last())
     }
 
     @Test
@@ -752,6 +787,9 @@ class DefaultViewerPresenterTest {
         val warned = configuredPresenter(limitFlow)
         runCurrent()
         assertEquals(ViewerContent.TooLarge(30 * mib, 25 * mib, canOpenAnyway = true), warned.state.value.content)
+        warned.onIntent(ViewerIntent.OpenAnyway)
+        runCurrent()
+        assertEquals(listOf("read $ROOT $PATH ${100 * mib}"), file.reads)
 
         // 105 MiB exceeds the 100 MiB cap and cannot be opened.
         file.calls.clear()
@@ -768,9 +806,15 @@ class DefaultViewerPresenterTest {
             collected++
             throw IOException("storage offline")
         }
-        val presenter = configuredPresenter(failing)
+        // Like Main.immediate, start launch inline but dispatch the continuation after yield.
+        val pending = ArrayDeque<Runnable>()
+        val immediate = object : CoroutineDispatcher() {
+            override fun isDispatchNeeded(context: CoroutineContext) = false
+            override fun dispatch(context: CoroutineContext, block: Runnable) { pending.addLast(block) }
+        }
+        configuredPresenter(failing, scope = CoroutineScope(backgroundScope.coroutineContext + immediate))
         assertEquals(0, collected, "settings flow is never collected in the constructor")
-        runCurrent()
+        while (pending.isNotEmpty()) pending.removeFirst().run()
         assertEquals(1, collected)
         assertEquals(listOf("read $ROOT $PATH ${DefaultViewerPresenter.DEFAULT_WARN_BYTES}"), file.reads)
 

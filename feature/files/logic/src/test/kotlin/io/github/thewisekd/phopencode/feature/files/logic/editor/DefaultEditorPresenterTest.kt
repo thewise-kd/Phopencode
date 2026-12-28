@@ -43,6 +43,7 @@ private class FakeFileContent(bytes: ByteArray?, var modifiedSeconds: Long = 1_0
 
     var statFailure: FilesFailure? = null
     var readFailure: FilesFailure? = null
+    var readLimit: Long? = null
     var writeFailure: FilesFailure? = null
 
     /** Size reported by stat, when set; otherwise the real size. */
@@ -84,6 +85,7 @@ private class FakeFileContent(bytes: ByteArray?, var modifiedSeconds: Long = 1_0
 
     override suspend fun read(directory: String, path: String, maxBytes: Long): ByteArray {
         calls += "read"
+        readLimit = maxBytes
         assertEquals(ROOT, directory)
         assertEquals(FILE, path)
         readFailure?.let { throw FilesException(it) }
@@ -1019,12 +1021,14 @@ class DefaultEditorPresenterTest {
     private fun TestScope.configuredEditor(
         files: FakeFileContent,
         limitFlow: Flow<Long>,
+        availableHeap: Long = 2L shl 30,
     ): DefaultEditorPresenter = DefaultEditorPresenter(
         directory = ROOT,
         path = FILE,
         files = files,
         scope = backgroundScope,
         fileSizeLimitBytes = limitFlow,
+        availableHeapBytes = { availableHeap },
     )
 
     @Test
@@ -1053,6 +1057,23 @@ class DefaultEditorPresenterTest {
         runCurrent()
         assertNull(reopened.state.value.blocked)
         assertEquals("b".repeat(500), reopened.state.value.text)
+        assertEquals(600L, largeFiles.readLimit)
+    }
+
+    @Test
+    fun `a high editor limit is bounded by the available heap at stat and read`() = runTest {
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(100L shl 20)
+        val limits = settings.observe().map { it.fileSizeLimitBytes }
+        val files = FakeFileContent(utf8("ok")).apply { reportedSize = 90L shl 20 }
+        val blocked = configuredEditor(files, limits, availableHeap = 128L shl 20)
+        runCurrent()
+        assertEquals(EditorBlock.TooLarge, blocked.state.value.blocked)
+        assertNull(files.readLimit)
+        files.reportedSize = 2L
+        configuredEditor(files, limits, availableHeap = 128L shl 20)
+        runCurrent()
+        assertEquals(8L shl 20, files.readLimit)
     }
 
     @Test
@@ -1068,10 +1089,15 @@ class DefaultEditorPresenterTest {
         runCurrent()
         assertEquals(1, collected)
         assertEquals("ok\n", presenter.state.value.text)
+        assertEquals(DefaultEditorPresenter.DEFAULT_MAX_BYTES, files.readLimit)
 
         // Non-positive stored limit falls back to DEFAULT_MAX_BYTES (1 MiB): a 2 MiB file is blocked.
         val settings = FakeSettingsRepository()
         settings.setFileSizeLimit(0L)
+        val small = FakeFileContent(utf8("ok"))
+        configuredEditor(small, settings.observe().map { it.fileSizeLimitBytes })
+        runCurrent()
+        assertEquals(DefaultEditorPresenter.DEFAULT_MAX_BYTES, small.readLimit)
         val overDefault = FakeFileContent(utf8("x")).apply { reportedSize = 2L shl 20 }
         val blocked = configuredEditor(overDefault, settings.observe().map { it.fileSizeLimitBytes })
         runCurrent()

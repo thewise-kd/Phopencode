@@ -75,6 +75,7 @@ class DefaultEditorPresenter(
     private val scope: CoroutineScope,
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
     private val fileSizeLimitBytes: Flow<Long>? = null,
+    private val availableHeapBytes: () -> Long = FileSizeLimits::availableHeapBytes,
 ) : EditorPresenter {
     /**
      * What the server had when the file was loaded or last saved.
@@ -222,7 +223,7 @@ class DefaultEditorPresenter(
     }
 
     private suspend fun fetch(): Loaded {
-        val limit = currentMaxBytes()
+        val limit = minOf(currentMaxBytes(), FileSizeLimits.readBudget(availableHeapBytes()))
         val entry: FileEntry
         val bytes: ByteArray
         try {

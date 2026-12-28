@@ -432,6 +432,11 @@ class ConnectionFileServiceTest {
         // Matching profile and generation succeeds.
         pinned.upload(ROOT, "a.txt", ByteArrayInputStream(byteArrayOf(1)), overwrite = false) {}
         assertEquals(1, scripted.opened.size)
+        connection.sessions.last().files.addFile("$ROOT/a.txt", byteArrayOf(1, 2, 3))
+        val livePin = ConnectionFileService(connection.manager).boundTo(first.server.profileId, first.generation)
+        val sink = ByteArrayOutputStream()
+        assertEquals(3L, livePin.download(ROOT, "a.txt", sink) {})
+        assertContentEquals(byteArrayOf(1, 2, 3), sink.toByteArray())
 
         // Same profile, newer generation: fails as NotConnected before opening SFTP.
         connection.manager.reconnect()
@@ -451,13 +456,15 @@ class ConnectionFileServiceTest {
         // Another server profile: fails as NotConnected before opening SFTP.
         connection.connect(OTHER_PROFILE)
         runCurrent()
+        val other = assertIs<ConnectionState.Connected>(connection.manager.state.value)
+        val wrongProfile = scripted.adapter.boundTo(first.server.profileId, other.generation)
         assertEquals(
             FilesFailure.NotConnected,
-            failure { pinned.stat(ROOT, "a.txt") },
+            failure { wrongProfile.stat(ROOT, "a.txt") },
         )
         assertEquals(
             FilesFailure.NotConnected,
-            failure { pinned.download(ROOT, "a.txt", ByteArrayOutputStream()) {} },
+            failure { wrongProfile.download(ROOT, "a.txt", ByteArrayOutputStream()) {} },
         )
         assertEquals(1, scripted.opened.size, "no SFTP opened for another server")
     }

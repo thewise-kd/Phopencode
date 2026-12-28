@@ -66,6 +66,7 @@ class DefaultViewerPresenter(
     private val warnBytes: Long = DEFAULT_WARN_BYTES,
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
     private val fileSizeLimitBytes: Flow<Long>? = null,
+    private val availableHeapBytes: () -> Long = FileSizeLimits::availableHeapBytes,
 ) : ViewerPresenter {
     private data class Limits(val warnBytes: Long, val maxBytes: Long)
 
@@ -214,6 +215,12 @@ class DefaultViewerPresenter(
     }
 
     private suspend fun currentLimits(): Limits {
+        val configured = configuredLimits()
+        val max = minOf(configured.maxBytes, FileSizeLimits.readBudget(availableHeapBytes()))
+        return Limits(minOf(configured.warnBytes, max), max)
+    }
+
+    private suspend fun configuredLimits(): Limits {
         val configured = fileSizeLimitBytes ?: return Limits(warnBytes, maxBytes)
         val limit = try {
             configured.first()

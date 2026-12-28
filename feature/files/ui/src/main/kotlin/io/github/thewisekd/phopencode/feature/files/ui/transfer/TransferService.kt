@@ -13,8 +13,8 @@ import io.github.thewisekd.phopencode.feature.files.logic.transfer.cancelAll
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.koin.mp.KoinPlatform
 
@@ -57,11 +57,11 @@ class TransferService : Service() {
         if (!goForeground(summary)) {
             // Refused: stop at once, since running on would leave the foreground-start deadline
             // pending. Grants go back now only if no job needs them.
-            if (summary == null) releaseTransferGrants(contentResolver)
+            if (summary == null && !queue.documentsInUse.value) releaseTransferGrants(contentResolver)
             stopSelf()
             return START_NOT_STICKY
         }
-        if (summary == null) stopIdle() else follow()
+        if (summary == null && !queue.documentsInUse.value) stopIdle() else follow()
         return START_NOT_STICKY
     }
 
@@ -85,14 +85,17 @@ class TransferService : Service() {
         val following = MainScope()
         scope = following
         following.launch {
-            queue.jobs.map(::summarize).distinctUntilChanged().collect { summary ->
-                if (summary == null) {
-                    stopIdle()
-                } else {
-                    getSystemService(NotificationManager::class.java)
-                        .notify(NOTIFICATION_ID, transferNotification(this@TransferService, summary))
+            // A hidden runner or queued deletion can outlive the last visible job. While waiting,
+            // replace its notification with the generic foreground notification (no stale name).
+            combine(queue.jobs, queue.documentsInUse) { jobs, busy -> summarize(jobs) to busy }
+                .distinctUntilChanged().collect { (summary, busy) ->
+                    if (summary == null && !busy && !queue.documentsInUse.value) {
+                        stopIdle()
+                    } else {
+                        getSystemService(NotificationManager::class.java)
+                            .notify(NOTIFICATION_ID, transferNotification(this@TransferService, summary))
+                    }
                 }
-            }
         }
     }
 

@@ -147,8 +147,15 @@ interface TransferQueue {
     /** Every job not yet cleared, oldest first. */
     val jobs: StateFlow<List<TransferJob>>
 
+    /** Includes metadata lookup, hidden transfers and pending cleanup. Keep URI grants while true. */
+    val documentsInUse: StateFlow<Boolean>
+
+    /** All documents from one picker result must share a single enqueue connection. */
+    fun uploadAll(directory: String, folder: String, documents: List<LocalDocument>): List<TransferId>
+
     /** Queues uploading [document] into [folder] under its own name. */
-    fun upload(directory: String, folder: String, document: LocalDocument): TransferId
+    fun upload(directory: String, folder: String, document: LocalDocument): TransferId =
+        uploadAll(directory, folder, listOf(document)).single()
 
     /** Queues downloading [path] into [document]. */
     fun download(directory: String, path: String, document: LocalDocument): TransferId
