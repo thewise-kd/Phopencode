@@ -35,6 +35,7 @@ import io.github.thewisekd.phopencode.keepalive.NotificationAsks
 import io.github.thewisekd.phopencode.navigation.AppNavHost
 import io.github.thewisekd.phopencode.navigation.GuideReset
 import io.github.thewisekd.phopencode.navigation.OpenGuideOnFirstLaunch
+import io.github.thewisekd.phopencode.navigation.matchingDeepLink
 import io.github.thewisekd.phopencode.navigation.openDeepLink
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -132,7 +133,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.data != null && (navController?.deletingAppData() == true || guideReset.pending.value)) {
-            guideReset.deferredLink = intent.data
+            if (navController?.matchingDeepLink(intent) != null) guideReset.deferredLink = intent.data
             return
         }
         setIntent(intent)

@@ -246,6 +246,7 @@ class MainActivityTest {
             scenario.onActivity {
                 val nav = assertNotNull(it.navController)
                 assertTrue(assertNotNull(nav.currentDestination).hasRoute<ConnectRoute.Keys>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
                 val initial = it.intent
                 InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
                 it.intent = initial
@@ -281,9 +282,73 @@ class MainActivityTest {
             compose.waitForIdle()
             compose.onNodeWithText("Not all data could be deleted. Delete again to finish.").performScrollTo().assertIsDisplayed()
             assertFalse(reset.pending.value)
+            compose.onNodeWithTag("settings:prefs:licenses").performScrollTo().performClick()
+            compose.waitForIdle()
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<SettingsRoute.Licenses>())
+                nav.popBackStack()
+            }
+            compose.waitForIdle()
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
             compose.waitForIdle()
             scenario.onActivity { assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<NotifyRoute.Pending>()) }
+        }
+    }
+
+    @Test
+    fun `a wipe reset bypasses a stalled guide read and a late value cannot reopen the guide`() {
+        val reset = GlobalContext.get().get<GuideReset>()
+        val settings = ThemeSettingsFake(null)
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            reset.pending.value = true
+            compose.onNodeWithTag(placeholderTag(SettingsRoute.Guide)).assertIsDisplayed()
+            assertFalse(reset.pending.value)
+            scenario.onActivity { assertNotNull(it.navController).popBackStack() }
+            compose.waitForIdle()
+            runBlocking { settings.deleteAllData() }
+            compose.waitForIdle()
+            scenario.onActivity { assertEquals(1, assertNotNull(it.navController).stack().size) }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `valid notification survives an unmatched intent during a wipe and opens only after the guide`() {
+        val reset = GlobalContext.get().get<GuideReset>()
+        val gate = CompletableDeferred<Unit>()
+        val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) { gate.await() }
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
+            compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitForIdle()
+            scenario.onActivity {
+                val initial = it.intent
+                val instrumentation = InstrumentationRegistry.getInstrumentation()
+                instrumentation.callActivityOnNewIntent(it, view(DeepLinks.PENDING))
+                instrumentation.callActivityOnNewIntent(it, view("phopencode://unknown"))
+                it.intent = initial
+            }
+            gate.complete(Unit)
+            compose.waitForIdle()
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<SettingsRoute.Guide>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
+                nav.popBackStack()
+            }
+            compose.waitForIdle()
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
+                nav.popBackStack()
+            }
+            compose.waitForIdle()
+            scenario.onActivity { assertEquals(1, assertNotNull(it.navController).stack().size) }
         }
     }
 

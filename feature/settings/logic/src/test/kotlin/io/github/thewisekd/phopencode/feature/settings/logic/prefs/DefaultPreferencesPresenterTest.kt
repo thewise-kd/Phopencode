@@ -541,14 +541,16 @@ class DefaultPreferencesPresenterTest {
 
     @Test
     fun `cleanup failure after settings reset restores system language but still offers retry`() = runTest {
-        val settings = FakeSettings(AppSettings(fileSizeLimitBytes = 5 * mib))
+        val settings = FakeSettings(AppSettings(language = AppLanguage.TURKISH, fileSizeLimitBytes = 5 * mib))
         val (presenter, events) = loaded(settings)
+        assertEquals(AppLanguage.TURKISH, presenter.state.value.language)
         presenter.onIntent(PreferencesIntent.EditFileSizeLimit("bad"))
         settings.deleteReturnGate = CompletableDeferred<Unit>().apply { completeExceptionally(SettingsClearedException(IOException("web"))) }
         presenter.onIntent(PreferencesIntent.RequestDelete)
         presenter.onIntent(PreferencesIntent.ConfirmDelete)
         runCurrent()
         assertEquals("apply(SYSTEM)", calls.last())
+        assertEquals(AppLanguage.SYSTEM, presenter.state.value.language)
         assertEquals(PreferencesError.DeleteFailed, presenter.state.value.error)
         assertNull(presenter.state.value.fileSizeProblem)
         assertEquals((AppSettings.DEFAULT_FILE_SIZE_LIMIT_BYTES / mib).toString(), presenter.state.value.fileSizeLimitText)

@@ -71,11 +71,15 @@ fun AppNavHost(
  * Opening a screen that is already on top does not add a second copy of it.
  */
 fun NavController.openDeepLink(intent: Intent): Boolean {
-    val uri = intent.data ?: return false
-    val request = NavDeepLinkRequest.Builder.fromUri(uri).build()
-    if (!graph.hasDeepLink(request)) return false
+    val request = matchingDeepLink(intent) ?: return false
     navigate(request, navOptions { launchSingleTop = true })
     return true
+}
+
+/** Deferred links must pass the same graph check before replacing a previously accepted URI. */
+internal fun NavController.matchingDeepLink(intent: Intent): NavDeepLinkRequest? {
+    val uri = intent.data ?: return null
+    return NavDeepLinkRequest.Builder.fromUri(uri).build().takeIf { graph.hasDeepLink(it) }
 }
 
 /** Survives a locale-driven recreation between the completed wipe and the navigation event. */
@@ -104,26 +108,30 @@ fun OpenGuideOnFirstLaunch(navController: NavHostController, settings: SettingsR
     // URI is needed, and only in memory through a possible locale-driven recreation.
     LaunchedEffect(navController, reset) {
         if (reset == null) return@LaunchedEffect
-        navController.currentBackStackEntryFlow.collect { entry ->
+        navController.currentBackStackEntryFlow.collect {
             val uri = reset.deferredLink ?: return@collect
-            if (reset.pending.value || entry.destination.hasRoute<SettingsRoute.Preferences>() ||
-                entry.destination.hasRoute<SettingsRoute.Guide>()) return@collect
+            if (reset.pending.value || !navController.showsServerListAlone()) return@collect
             reset.deferredLink = null
             navController.openDeepLink(Intent(Intent.ACTION_VIEW, uri))
         }
     }
-    LaunchedEffect(navController, settings, reset) {
-        if (!decided) {
+    if (!decided) {
+        LaunchedEffect(navController, settings, reset) {
+            if (reset?.pending?.value == true) return@LaunchedEffect
             val seen = guideSeen(settings)
+            if (decided || reset?.pending?.value == true) return@LaunchedEffect
             if (!seen && navController.showsServerListAlone()) {
                 navController.navigate(SettingsRoute.Guide) { launchSingleTop = true }
-                reset?.pending?.value = false
             }
             decided = true
         }
+    }
+    // A successful wipe is authoritative even if the launch read has not returned.
+    LaunchedEffect(navController, reset) {
         val requests = reset?.pending ?: return@LaunchedEffect
         requests.collect { pending ->
             if (!pending) return@collect
+            decided = true
             // DataDeleted takes Preferences off the stack. Opening earlier would lose the guide
             // in the same pop, or cover the error screen on an incomplete deletion.
             navController.currentBackStackEntryFlow.first { navController.showsServerListAlone() }
