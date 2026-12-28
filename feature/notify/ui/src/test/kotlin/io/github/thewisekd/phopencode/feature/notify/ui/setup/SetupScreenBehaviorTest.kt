@@ -17,6 +17,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import io.github.thewisekd.phopencode.core.navigation.NotifyRoute
@@ -258,6 +259,7 @@ class SetupScreenBehaviorTest {
     @Test
     fun `each retry repeats its own step`() {
         val retries = mapOf(
+            SetupStep.Load to SetupIntent.RefreshStatus,
             SetupStep.SaveServer to SetupIntent.SaveServer,
             SetupStep.CheckStatus to SetupIntent.RefreshStatus,
             SetupStep.Remove to SetupIntent.Remove,
@@ -273,15 +275,67 @@ class SetupScreenBehaviorTest {
     }
 
     @Test
-    fun `nothing to retry without a connection or for a failed load`() {
-        val update = showChanging(loadedState)
-        for (error in listOf(
-            SetupError(SetupStep.Install, NotifyFailure.NotConnected),
-            SetupError(SetupStep.Load, NotifyFailure.StorageFailed),
-        )) {
-            update(loadedState.copy(error = error))
-            compose.onNodeWithText("Try again").assertDoesNotExist()
-        }
+    fun `nothing to retry without a connection`() {
+        compose.showSetup(loadedState.copy(error = SetupError(SetupStep.Install, NotifyFailure.NotConnected)))
+
+        compose.onNodeWithText("Try again").assertDoesNotExist()
+    }
+
+    @Test
+    fun `a load failure offers Retry sending RefreshStatus and disables actions that need the topic`() {
+        val custom = NtfyServer.parse("https://ntfy.example.com")!!
+        val loadFailed = SetupState(
+            loading = false,
+            server = custom,
+            serverText = "https://ntfy.example.org",
+            subscriptionLink = null,
+            error = SetupError(SetupStep.Load, NotifyFailure.StorageFailed),
+        )
+        val sent = mutableListOf<SetupIntent>()
+        val update = showChanging(loadFailed) { sent += it }
+
+        val retry = compose.onNodeWithText("Try again").performScrollTo()
+        retry.assertIsDisplayed()
+        retry.performClick()
+        assertEquals(listOf<SetupIntent>(SetupIntent.RefreshStatus), sent)
+
+        val topicControls = listOf(
+            SETUP_OPEN_TAG,
+            SETUP_INSTALL_TAG,
+            SETUP_TEST_TAG,
+            SETUP_SERVER_SAVE_TAG,
+            SETUP_SERVER_RESET_TAG,
+        )
+        topicControls.forEach { tagged(it).assertIsNotEnabled() }
+
+        tagged(SETUP_REFRESH_TAG).assertIsEnabled().performClick()
+        assertEquals(listOf<SetupIntent>(SetupIntent.RefreshStatus, SetupIntent.RefreshStatus), sent)
+
+        // Submitting from the keyboard does not send SaveServer while no topic is loaded.
+        tagged(SETUP_SERVER_FIELD_TAG).performImeAction()
+        assertEquals(listOf<SetupIntent>(SetupIntent.RefreshStatus, SetupIntent.RefreshStatus), sent)
+
+        // Dismissing the error still keeps topic-dependent controls disabled until a topic loads.
+        update(loadFailed.copy(error = null))
+        topicControls.forEach { tagged(it).assertIsNotEnabled() }
+        tagged(SETUP_REFRESH_TAG).assertIsEnabled()
+
+        // Once the topic loads, every control becomes enabled again.
+        update(loadFailed.copy(subscriptionLink = custom.subscriptionLink(topic), error = null))
+        topicControls.forEach { tagged(it).assertIsEnabled() }
+    }
+
+    @Test
+    fun `a load failure hides Retry while busy`() {
+        compose.showSetup(
+            SetupState(
+                loading = false,
+                operation = SetupStep.CheckStatus,
+                error = SetupError(SetupStep.Load, NotifyFailure.StorageFailed),
+            ),
+        )
+
+        compose.onNodeWithText("Try again").assertDoesNotExist()
     }
 
     @Test

@@ -1,5 +1,7 @@
 package io.github.thewisekd.phopencode.core.git.command
 
+import io.github.thewisekd.phopencode.core.git.parse.BranchKind
+import io.github.thewisekd.phopencode.core.git.parse.BranchParser
 import java.nio.file.Path
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.createDirectories
@@ -7,6 +9,7 @@ import kotlin.io.path.writeText
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.io.TempDir
@@ -140,5 +143,40 @@ class GitOutputStabilityTest {
         assertEquals("*", fields[1])
         assertEquals(40, fields[2].length)
         assertEquals(6, fields.size)
+    }
+
+    @Test
+    fun `the branch parser parses branchList output cleanly in a detached HEAD repository`() {
+        sandbox.git(repo, "config", "color.ui", "always")
+        sandbox.git(repo, "config", "column.ui", "always")
+        sandbox.git(repo, "branch", "özellik/çalış")
+        sandbox.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        sandbox.git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        sandbox.git(repo, "checkout", "-q", "--detach", "HEAD")
+
+        val format = BranchParser.FORMAT.removePrefix("--format=")
+        fun listed(scope: BranchScope) = runBlocking {
+            val result = sandbox.runner.run(GitCommands.branchList(repo.absolutePathString(), format = format, scope = scope))
+            assertTrue(result.succeeded, result.stderrText())
+            BranchParser.parse(result.stdout)
+        }
+
+        val all = listed(BranchScope.All)
+        assertTrue(all.none { it.isCurrent }, all.toString())
+        assertEquals(setOf("main", "özellik/çalış"), all.filter { it.kind == BranchKind.LOCAL }.map { it.name }.toSet())
+        assertEquals(setOf("origin/main", "origin/HEAD"), all.filter { it.kind == BranchKind.REMOTE }.map { it.name }.toSet())
+
+        val local = listed(BranchScope.Local)
+        assertTrue(local.all { it.kind == BranchKind.LOCAL && !it.isCurrent })
+        assertEquals(setOf("main", "özellik/çalış"), local.map { it.name }.toSet())
+
+        val remote = listed(BranchScope.Remote)
+        assertTrue(remote.all { it.kind == BranchKind.REMOTE && !it.isCurrent })
+        assertEquals(setOf("origin/main", "origin/HEAD"), remote.map { it.name }.toSet())
+
+        sandbox.git(repo, "checkout", "-q", "main")
+        val onMain = listed(BranchScope.All).associateBy { it.refName }
+        assertTrue(onMain.getValue("refs/heads/main").isCurrent)
+        assertFalse(onMain.getValue("refs/heads/özellik/çalış").isCurrent)
     }
 }

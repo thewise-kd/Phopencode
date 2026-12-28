@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.core.git.command
 
+import io.github.thewisekd.phopencode.core.git.parse.BranchParser
 import io.github.thewisekd.phopencode.core.ssh.api.ExecRequest
 import io.github.thewisekd.phopencode.core.ssh.quote.ShellQuote
 import java.nio.file.Path
@@ -263,15 +264,25 @@ class GitCommandLineTest {
 
     @Test
     fun `branch and repository queries`() {
-        val base = listOf("branch", "--list", "--no-color", "--no-column", "--format=%(refname)")
-        assertEquals(base, deliver(GitCommands.branchList(hostileDir, format = "%(refname)")).gitArgs)
+        val base = listOf("for-each-ref", "--format=%(refname)")
+        assertEquals(base + "refs/heads", deliver(GitCommands.branchList(hostileDir, format = "%(refname)")).gitArgs)
         assertEquals(
-            base + "-r",
+            base + "refs/remotes",
             deliver(GitCommands.branchList(hostileDir, format = "%(refname)", scope = BranchScope.Remote)).gitArgs,
         )
         assertEquals(
-            base + "-a",
+            base + listOf("refs/heads", "refs/remotes"),
             deliver(GitCommands.branchList(hostileDir, format = "%(refname)", scope = BranchScope.All)).gitArgs,
+        )
+        assertEquals(
+            BranchParser.ARGUMENTS,
+            deliver(
+                GitCommands.branchList(
+                    hostileDir,
+                    format = BranchParser.FORMAT.removePrefix("--format="),
+                    scope = BranchScope.All,
+                ),
+            ).gitArgs,
         )
         assertEquals(listOf("rev-parse", "--show-toplevel"), deliver(GitCommands.revParseToplevel(hostileDir)).gitArgs)
         assertEquals(listOf("remote"), deliver(GitCommands.remoteList(hostileDir)).gitArgs)
@@ -366,8 +377,8 @@ class GitCommandLineTest {
         assertFalse("rm" in subcommands)
         assertEquals(
             setOf(
-                "status", "diff", "log", "show", "branch", "remote", "rev-parse", "add", "reset", "checkout-index",
-                "commit", "switch", "fetch", "merge", "push", "version",
+                "status", "diff", "log", "show", "for-each-ref", "branch", "remote", "rev-parse", "add", "reset",
+                "checkout-index", "commit", "switch", "fetch", "merge", "push", "version",
             ),
             subcommands.toSet(),
         )

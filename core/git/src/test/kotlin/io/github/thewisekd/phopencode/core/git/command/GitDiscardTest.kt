@@ -1,7 +1,11 @@
 package io.github.thewisekd.phopencode.core.git.command
 
+import io.github.thewisekd.phopencode.core.ssh.api.ExecRequest
+import io.github.thewisekd.phopencode.core.ssh.api.ExecResult
+import io.github.thewisekd.phopencode.core.ssh.api.RemoteExec
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.createDirectories
 import kotlin.io.path.deleteExisting
@@ -16,6 +20,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.io.TempDir
 
 /**
@@ -107,6 +112,75 @@ class GitDiscardTest {
         assertTrue(Files.isDirectory(repo.resolve("b.txt")))
     }
 
+    @Test
+    fun `a tracked file replaced by an unreadable directory is refused and the directory stays`() {
+        val folder = folderInPlaceOfFile("precious.txt")
+        Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("---------"))
+        try {
+            assertEquals(WorktreeDiscard.Refused, discard("b.txt"))
+        } finally {
+            Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"))
+        }
+        assertTrue(Files.isDirectory(folder))
+        assertEquals("precious\n", folder.resolve("precious.txt").readText())
+    }
+
+    @Test
+    fun `a tracked file replaced by an empty non-searchable directory is refused and stays a directory`() {
+        repo.resolve("b.txt").deleteExisting()
+        val folder = repo.resolve("b.txt").createDirectories()
+        Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rw-------"))
+        try {
+            assertEquals(WorktreeDiscard.Refused, discard("b.txt"))
+        } finally {
+            Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"))
+        }
+        assertTrue(Files.isDirectory(folder))
+    }
+
+    /** Change src after status so the prefix probe, rather than status, has to catch the problem. */
+    private fun assertRefusedAtPrefix(beforePrefix: () -> Unit) {
+        val intercepted = object : RemoteExec by sandbox.exec {
+            override suspend fun run(request: ExecRequest, maxOutputBytes: Long): ExecResult {
+                assertFalse("'checkout-index'" in request.command)
+                if ("'--show-prefix'" in request.command) beforePrefix()
+                return sandbox.exec.run(request, maxOutputBytes)
+            }
+        }
+        assertEquals(
+            WorktreeDiscard.Refused,
+            runBlocking { GitRunner(intercepted).discardWorktree(repo.absolutePathString(), listOf("src/a.txt")) },
+        )
+    }
+
+    @Test
+    fun `an ancestor probe hitting a non-repo symlink fails closed with real git`() {
+        val outside = tmp.resolve("outside-non-repo").createDirectories()
+        outside.resolve("keep.txt").writeText("keep\n")
+        removeSrc()
+        assertRefusedAtPrefix {
+            Files.createSymbolicLink(repo.resolve("src"), outside)
+        }
+        assertTrue(repo.resolve("src").isSymbolicLink())
+        assertFalse(outside.resolve("a.txt").exists())
+        assertEquals("keep\n", outside.resolve("keep.txt").readText())
+    }
+
+    @Test
+    fun `an ancestor probe hitting an unreadable directory fails closed with real git`() {
+        val srcDir = repo.resolve("src")
+        repo.resolve("src/a.txt").writeText("edit\n")
+        try {
+            assertRefusedAtPrefix {
+                Files.setPosixFilePermissions(srcDir, PosixFilePermissions.fromString("---------"))
+                assumeFalse(Files.isExecutable(srcDir), "Privileged user can still enter the directory")
+            }
+        } finally {
+            Files.setPosixFilePermissions(srcDir, PosixFilePermissions.fromString("rwx------"))
+        }
+        assertEquals("edit\n", repo.resolve("src/a.txt").readText())
+    }
+
     /** Removes the tracked folder `src` with its file, so `src/a.txt` is reported deleted. */
     private fun removeSrc() {
         repo.resolve("src/a.txt").deleteExisting()
@@ -141,6 +215,14 @@ class GitDiscardTest {
         assertTrue(repo.resolve("src").isSymbolicLink())
         assertEquals("keep\n", outside.resolve("keep.txt").readText())
         assertFalse(outside.resolve("a.txt").exists())
+    }
+
+    @Test
+    fun `a dangling ancestor symlink is refused even though entering it reports ENOENT`() {
+        removeSrc()
+        Files.createSymbolicLink(repo.resolve("src"), tmp.resolve("missing"))
+        assertEquals(WorktreeDiscard.Refused, discard("src/a.txt"))
+        assertTrue(repo.resolve("src").isSymbolicLink())
     }
 
     @Test
@@ -202,6 +284,20 @@ class GitDiscardTest {
     fun `ancestors are the folders above a path`() {
         assertEquals(listOf("a", "a/b"), DiscardCheck.ancestors("a/b/c.txt"))
         assertEquals(emptyList(), DiscardCheck.ancestors("top.txt"))
+    }
+
+    @Test
+    fun `a deleted folder with quotes and non-ASCII characters is restored with a trailing root slash`() {
+        val folder = "çalışma '%s\n"
+        val file = "$folder/file.txt"
+        repo.resolve(folder).createDirectories()
+        sandbox.commitFile(repo, file, "saved\n")
+        repo.resolve(file).deleteExisting()
+        repo.resolve(folder).deleteExisting()
+
+        val result = runBlocking { sandbox.runner.discardWorktree("${repo.absolutePathString()}/", listOf(file)) }
+        assertEquals(WorktreeDiscard.Discarded, result)
+        assertEquals("saved\n", repo.resolve(file).readText())
     }
 
     @Test

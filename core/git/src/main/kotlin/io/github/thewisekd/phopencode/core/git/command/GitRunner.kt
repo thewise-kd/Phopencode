@@ -45,12 +45,14 @@ class GitRunner(private val exec: RemoteExec) {
      * every path as a tracked, non-submodule file whose work tree copy is modified, deleted or
      * changed type to a file or symlink, and nothing untracked or ignored at or under any of them.
      * Otherwise the result is [WorktreeDiscard.Refused] and nothing changes. Git reports a nested
-     * repository standing where a tracked file was as a plain deletion and lists it nowhere, so for
-     * each deleted path `git -C <path> version` must fail, proving nothing that can be entered is
-     * there. Every ancestor folder of a path must not be reported by `status` (an untracked or
-     * ignored file or link where the folder was) and, where it exists, `git -C <ancestor> rev-parse
-     * --show-prefix` must print exactly its own path, which a symlink or a nested repository does
-     * not. Only then `checkout-index -f -u` writes the files. So a folder that replaced a tracked file, with
+     * repository or unreadable folder standing where a tracked file was as a plain deletion and
+     * lists it nowhere, so for each deleted path `git -C <path> version` must fail specifically
+     * with `ENOENT` (missing); any other outcome fails closed. Every ancestor folder of a path must
+     * not be reported by `status` (an untracked or ignored file or link where the folder was) and
+     * `git -C <ancestor> rev-parse --show-prefix` must print exactly its own path. Only ancestors
+     * of deleted files alone may be missing (`ENOENT`). This rejects a symlink outside any
+     * repository, a nested repository, an inaccessible directory or any other failure. Only then
+     * `checkout-index -f -u` writes the files. So a folder that replaced a tracked file, with
      * anything in it, is never removed, and an unchanged or unknown path is refused.
      *
      * Known limit: a path replaced by a folder between the two steps would still be overwritten.
@@ -69,17 +71,21 @@ class GitRunner(private val exec: RemoteExec) {
         val check = run(GitCommands.discardCheck(directory, paths, timeout))
         if (!check.succeeded) return WorktreeDiscard.Failed(check)
         val deleted = DiscardCheck.deletedPaths(paths, check.stdout) ?: return WorktreeDiscard.Refused
-        // Git reports a nested repository that stands where a tracked file was as a plain deletion
-        // and lists it nowhere, so each "deleted" path is probed: entering it must fail.
+        // A directory hiding behind a plain deletion must never reach checkout-index -f.
         for (path in deleted) {
-            if (run(GitCommands.directoryProbe(directory, path, timeout)).succeeded) return WorktreeDiscard.Refused
+            val probe = run(GitCommands.directoryProbe(directory, path, timeout), CHECK_OUTPUT_BYTES)
+            if (!isMissingDirectory(probe, GitCommands.childDirectory(directory, path))) return WorktreeDiscard.Refused
         }
-        // Every ancestor folder that exists must be a real folder of this work tree: entered, it
-        // reports exactly its own path as prefix. A symlink (to anywhere) or a nested repository
-        // reports something else; a missing folder fails and is created by checkout-index.
-        for (ancestor in paths.flatMap(DiscardCheck::ancestors).distinct()) {
-            val prefix = run(GitCommands.directoryPrefix(directory, ancestor, timeout))
-            if (prefix.succeeded && String(prefix.stdout, Charsets.UTF_8) != "$ancestor/\n") return WorktreeDiscard.Refused
+        // checkout-index can recreate missing folders, but a missing parent of a modified file
+        // contradicts status, even if a second file below that parent was deleted.
+        val required = paths.filterNot { it in deleted }.flatMapTo(mutableSetOf(), DiscardCheck::ancestors)
+        val ancestors = deleted.flatMapTo(required.toMutableSet(), DiscardCheck::ancestors)
+        for (ancestor in ancestors) {
+            val prefix = run(GitCommands.directoryPrefix(directory, ancestor, timeout), CHECK_OUTPUT_BYTES)
+            if (prefix.succeeded && prefix.exitSignal == null && prefix.stdout.contentEquals("$ancestor/\n".toByteArray())) continue
+            if (ancestor in required || !isMissingDirectory(prefix, GitCommands.childDirectory(directory, ancestor))) {
+                return WorktreeDiscard.Refused
+            }
         }
         val discard = run(GitCommands.discardWorktree(directory, paths.distinct(), timeout))
         return if (discard.succeeded) WorktreeDiscard.Discarded else WorktreeDiscard.Failed(discard)
@@ -142,11 +148,31 @@ class GitRunner(private val exec: RemoteExec) {
         return records
     }
 
+    /**
+     * True only when `git -C <target>` exited 128 because `<target>` does not exist (`ENOENT`),
+     * with empty stdout. Matching the exact target path in `LC_ALL=C` stderr prevents an unreadable
+     * directory, a non-repository symlink, a non-directory, a hostile filename, or any other error
+     * from passing as missing.
+     */
+    private fun isMissingDirectory(result: GitResult, target: String): Boolean {
+        if (result.exitCode != EXIT_FATAL || result.exitSignal != null || result.stdout.isNotEmpty()) return false
+        // A login shell may print a notice first. Compare raw bytes so invalid UTF-8 in a
+        // different path cannot be decoded as a replacement character in the expected path.
+        val expected = "fatal: cannot change to '$target': No such file or directory\n".toByteArray()
+        val stderr = result.stderr
+        val start = stderr.size - expected.size
+        if (start < 0 || (start > 0 && stderr[start - 1] != '\n'.code.toByte())) return false
+        return stderr.copyOfRange(start, stderr.size).contentEquals(expected)
+    }
+
     private companion object {
         const val NUL: Byte = 0
 
         /** `diff --no-index` exits 1 when the files differ. */
         const val EXIT_DIFFERS = 1
+
+        /** Git's exit status on `die()` / `die_errno()`, including a failed `-C` `chdir`. */
+        const val EXIT_FATAL = 128
 
         /** The checks print one status record or two short lines. */
         const val CHECK_OUTPUT_BYTES: Long = 64L * 1024

@@ -192,7 +192,12 @@ object GitCommands {
         return command(directory, "show", readOnly = true, timeout = timeout, options = options, paths = paths)
     }
 
-    /** `branch --list` with one line per branch in [format] (`for-each-ref` placeholders). */
+    /**
+     * `for-each-ref --format=…` over `refs/heads`, `refs/remotes`, or both, matching
+     * [io.github.thewisekd.phopencode.core.git.parse.BranchParser.ARGUMENTS]. Because it lists
+     * refs directly rather than running `branch --list`, a detached `HEAD` repository emits only
+     * real branch refs (none marked current) instead of a synthetic `(HEAD detached at …)` line.
+     */
     fun branchList(
         directory: String,
         format: String,
@@ -200,14 +205,17 @@ object GitCommands {
         timeout: Duration? = LOCAL_TIMEOUT,
     ): GitCommand {
         val options = buildList {
-            addAll(listOf("--list", "--no-color", "--no-column", formatOption(format)))
+            add(formatOption(format))
             when (scope) {
-                BranchScope.Local -> Unit
-                BranchScope.Remote -> add("-r")
-                BranchScope.All -> add("-a")
+                BranchScope.Local -> add("refs/heads")
+                BranchScope.Remote -> add("refs/remotes")
+                BranchScope.All -> {
+                    add("refs/heads")
+                    add("refs/remotes")
+                }
             }
         }
-        return command(directory, "branch", readOnly = true, timeout = timeout, options = options, separator = false)
+        return command(directory, "for-each-ref", readOnly = true, timeout = timeout, options = options, separator = false)
     }
 
     /** `remote`: the names of the configured remotes, one per line. */
@@ -234,14 +242,18 @@ object GitCommands {
     internal fun discardWorktree(directory: String, paths: List<String>, timeout: Duration? = LOCAL_TIMEOUT): GitCommand =
         command(directory, "checkout-index", timeout = timeout, options = listOf("-f", "-u"), paths = nonEmpty(paths))
 
+    /** The `-C` target path shared by [directoryProbe], [directoryPrefix] and their error checks. */
+    internal fun childDirectory(directory: String, path: String): String =
+        directory.trimEnd('/') + "/" + path
+
     /**
-     * `git -C <directory>/<path> version`: succeeds exactly when [path] is a folder (or a link to
-     * one) that git can enter, and fails when nothing or a file is there. Part of the check in
-     * [GitRunner.discardWorktree].
+     * `git -C <directory>/<path> version`: fails with `ENOENT` when nothing exists at [path], and
+     * succeeds or fails with another error (such as `Permission denied` on an unreadable folder)
+     * otherwise. Part of the check in [GitRunner.discardWorktree].
      */
     internal fun directoryProbe(directory: String, path: String, timeout: Duration? = LOCAL_TIMEOUT): GitCommand {
         require(GitNames.isValidPath(path)) { "Invalid path" }
-        return command(directory.trimEnd('/') + "/" + path, "version", readOnly = true, timeout = timeout, separator = false)
+        return command(childDirectory(directory, path), "version", readOnly = true, timeout = timeout, separator = false)
     }
 
     /**
@@ -261,13 +273,14 @@ object GitCommands {
 
     /**
      * `git -C <directory>/<path> rev-parse --show-prefix`: inside this work tree's real folder
-     * [path], prints `path/`; a symlink or a nested repository prints something else. Part of the
-     * check in [GitRunner.discardWorktree].
+     * [path], prints `path/`; a missing folder fails with `ENOENT`, while a symlink, a nested
+     * repository or an unreadable folder prints something else or fails with another error. Part of
+     * the check in [GitRunner.discardWorktree].
      */
     internal fun directoryPrefix(directory: String, path: String, timeout: Duration? = LOCAL_TIMEOUT): GitCommand {
         require(GitNames.isValidPath(path)) { "Invalid path" }
         return command(
-            directory.trimEnd('/') + "/" + path, "rev-parse", readOnly = true, timeout = timeout,
+            childDirectory(directory, path), "rev-parse", readOnly = true, timeout = timeout,
             options = listOf("--show-prefix"), separator = false,
         )
     }
