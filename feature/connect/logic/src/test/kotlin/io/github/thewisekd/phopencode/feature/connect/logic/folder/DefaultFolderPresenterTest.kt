@@ -635,6 +635,7 @@ class DefaultFolderPresenterTest {
         env.connection.connect(OTHER_PROFILE)
         runCurrent()
 
+        assertEquals(OTHER_PROFILE_ID, env.activeServer.id.value)
         assertNull(presenter.state.value.error)
         assertEquals("/home/tester", presenter.state.value.path)
         assertEquals(listOf("notes", "projects"), presenter.names)
@@ -652,7 +653,7 @@ class DefaultFolderPresenterTest {
         assertNull(presenter.state.value.error)
         assertEquals(listOf("data", "srv"), presenter.names)
         assertEquals(listOf("/srv/app"), presenter.state.value.recent)
-        presenter.onIntent(FolderIntent.RemoveRecent("/srv/app"))
+        presenter.onIntent(FolderIntent.RemoveRecent("/srv/app", PROFILE_ID))
         runCurrent()
         assertTrue(presenter.state.value.recent.isEmpty())
         presenter.onIntent(FolderIntent.Select("/data"))
@@ -661,6 +662,59 @@ class DefaultFolderPresenterTest {
         assertEquals(listOf<FolderEvent>(FolderEvent.Selected("/data")), env.events)
         assertEquals(listOf("/data"), env.recent.list(PROFILE_ID))
         assertEquals(listOf("/srv/app"), env.recent.list(OTHER_PROFILE_ID))
+    }
+
+    @Test
+    fun `reopening the picker after an explicit clear cannot restore the still connected server`() = runTest {
+        val env = env()
+        env.recent.add(PROFILE_ID, "/srv/app")
+        env.activeServer.set(null)
+
+        val presenter = env.presenter()
+        runCurrent()
+        assertNull(env.activeServer.id.value)
+        assertEquals(FolderError.NotConnected, presenter.state.value.error)
+        assertTrue(presenter.state.value.recent.isEmpty())
+        assertTrue(env.connection.log.opened.isEmpty())
+        presenter.onIntent(FolderIntent.Select("/data"))
+        runCurrent()
+        assertEquals(listOf("/srv/app"), env.recent.list(PROFILE_ID))
+        assertTrue(env.events.isEmpty())
+    }
+
+    @Test
+    fun `a removal from the restored server cannot edit a matching row on the next server`() = runTest {
+        val env = env(active = false)
+        val paths = listOf("/srv/app")
+        env.recent.add(PROFILE_ID, paths.single())
+        env.recent.add(OTHER_PROFILE_ID, paths.single())
+        val release = CompletableDeferred<Unit>()
+        val store = object : RecentFoldersStore by env.recent {
+            override fun observe(profile: ServerProfileId): Flow<List<String>> = flow {
+                if (profile == OTHER_PROFILE_ID) release.await()
+                emit(env.recent.list(profile))
+            }
+        }
+        val presenter = env.presenter(store = store)
+        runCurrent()
+        val displayed = presenter.state.value
+        assertEquals(PROFILE_ID, displayed.recentProfile)
+        val stale = FolderIntent.RemoveRecent(displayed.recent.single(), displayed.recentProfile)
+
+        env.activeServer.set(OTHER_PROFILE_ID)
+        presenter.onIntent(stale)
+        runCurrent()
+        assertTrue(presenter.state.value.recent.isEmpty())
+        assertEquals(paths, env.recent.list(OTHER_PROFILE_ID))
+
+        release.complete(Unit)
+        runCurrent()
+        assertEquals(OTHER_PROFILE_ID, presenter.state.value.recentProfile)
+        assertEquals(paths, presenter.state.value.recent)
+        presenter.onIntent(stale)
+        runCurrent()
+        assertEquals(paths, env.recent.list(PROFILE_ID))
+        assertEquals(paths, env.recent.list(OTHER_PROFILE_ID))
     }
 
     @Test
@@ -1235,7 +1289,7 @@ class DefaultFolderPresenterTest {
         val presenter = env.presenter()
         runCurrent()
 
-        presenter.onIntent(FolderIntent.RemoveRecent("/srv/app"))
+        presenter.onIntent(FolderIntent.RemoveRecent("/srv/app", PROFILE_ID))
         runCurrent()
 
         assertEquals(listOf("/data"), env.recent.list(PROFILE_ID))
@@ -1250,7 +1304,7 @@ class DefaultFolderPresenterTest {
         runCurrent()
         env.recent.unavailable = true
 
-        presenter.onIntent(FolderIntent.RemoveRecent("/srv/app"))
+        presenter.onIntent(FolderIntent.RemoveRecent("/srv/app", PROFILE_ID))
         runCurrent()
 
         assertEquals(FolderError.StorageFailed, presenter.state.value.error)

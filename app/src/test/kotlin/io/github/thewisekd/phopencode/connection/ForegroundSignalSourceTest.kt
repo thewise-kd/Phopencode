@@ -2,6 +2,7 @@ package io.github.thewisekd.phopencode.connection
 
 import android.app.Activity
 import android.app.Application
+import android.os.Handler
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import io.github.thewisekd.phopencode.StopKoinRule
@@ -83,6 +84,20 @@ class ForegroundSignalSourceTest {
         // The relaunch finishes with no visible activity. The replacement starts only on return.
         shadowOf(Looper.getMainLooper()).idle()
         source.onActivityStarted(changingActivity())
+
+        assertEquals(2, foregrounds())
+    }
+
+    @Test
+    fun `a return already queued behind a stopped relaunch signals a new foreground`() {
+        val activity = changingActivity()
+        val returning = changingActivity()
+        source.onActivityStarted(activity)
+        activity.changing = true
+        val main = Handler(Looper.getMainLooper())
+        main.post { source.onActivityStopped(activity) }
+        main.post { source.onActivityStarted(returning) }
+        shadowOf(Looper.getMainLooper()).idle()
 
         assertEquals(2, foregrounds())
     }

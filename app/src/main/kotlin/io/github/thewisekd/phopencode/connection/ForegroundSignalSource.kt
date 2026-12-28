@@ -48,7 +48,9 @@ class ForegroundSignalSource(private val signals: ConnectionSignals) : Applicati
         started--
         if (started == 0 && activity.isChangingConfigurations) {
             recreating = true
-            main.post(endRelaunch)
+            // A return transaction may already be queued. Only a start in this transaction
+            // continues the visible activity, so reset before even an already queued return.
+            main.postAtFrontOfQueue(endRelaunch)
         }
     }
 

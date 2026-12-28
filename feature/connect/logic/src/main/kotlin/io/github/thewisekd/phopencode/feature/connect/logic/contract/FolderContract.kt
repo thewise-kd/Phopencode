@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.feature.connect.logic.contract
 
 import io.github.thewisekd.phopencode.core.model.FileEntry
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
 
 enum class FolderError {
     /** No connection stands, so the server cannot be browsed. */
@@ -26,6 +27,7 @@ enum class FolderError {
  * @property entries The children of [path] that can be opened as folders, without the hidden ones
  *   (a name that starts with `.`) unless [showHidden] (P9.31).
  * @property recent The active server's recent folders, newest first.
+ * @property recentProfile The profile that supplied [recent], so an old row cannot edit a different server.
  * @property errorDetail With [FolderError.Failed] from a failed listing, the failure's class chain,
  *   for example `SshException.Sftp(Failed) <- java.io.EOFException`: class names only, never a
  *   message, path or host. With [FolderError.NotConnected] while the connection state is an
@@ -65,6 +67,7 @@ data class FolderState(
     val showHidden: Boolean = false,
     val hiddenCount: Int = 0,
     internal val listing: List<FileEntry> = emptyList(),
+    val recentProfile: ServerProfileId? = null,
 ) {
     /** [path] has a parent folder. */
     val canGoUp: Boolean get() = path != null && path.trimEnd('/').isNotEmpty()
@@ -88,7 +91,7 @@ sealed interface FolderIntent {
     /** Picks [path] as the project folder and puts it first among the recent folders. */
     data class Select(val path: String) : FolderIntent
 
-    data class RemoveRecent(val path: String) : FolderIntent
+    data class RemoveRecent(val path: String, val profile: ServerProfileId?) : FolderIntent
 
     /** Lists the current folder again, for example after an error. */
     data object Retry : FolderIntent

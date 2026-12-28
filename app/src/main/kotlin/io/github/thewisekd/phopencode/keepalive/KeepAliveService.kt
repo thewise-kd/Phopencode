@@ -84,7 +84,7 @@ class KeepAliveService : Service() {
                 stopPending = false
                 // Into the foreground first, whatever the state: startForegroundService owes it.
                 val status = keepAliveStatus(connection.state.value) ?: KeepAliveStatus.Connecting
-                if (goForeground(status)) follow() else stopSelf(startId)
+                if (goForeground(status)) follow() else stop(startId)
             }
         }
         return START_NOT_STICKY

@@ -413,6 +413,22 @@ class KeepAliveServiceTest {
     }
 
     @Test
+    fun `a refused repeat foreground start stops notification updates before destruction`() {
+        val controller = started()
+        val service = shadowOf(controller.get())
+        service.setThrowInStartForeground(SecurityException("promotion refused"))
+
+        controller.withIntent(startIntent()).startCommand(0, 2)
+        connection.state.value = RECONNECTING
+        idle()
+
+        assertTrue(service.isStoppedBySelf)
+        assertTrue(service.isForegroundStopped)
+        assertEquals(0, connection.state.subscriptionCount.value)
+        assertNull(shown())
+    }
+
+    @Test
     fun `a refused foreground start does not crash, is not retried, and leaves the connection alone`() {
         listOf(
             IllegalStateException("not allowed from the background"),

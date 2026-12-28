@@ -104,7 +104,7 @@ fun FolderScreen(
                 }
             }
             LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
-                recentFolders(state.recent, onIntent)
+                recentFolders(state, onIntent)
                 when {
                     state.loading -> item(key = "loading") { LoadingFolders() }
                     state.entries.isNotEmpty() -> folders(state.entries, onIntent)
@@ -312,10 +312,10 @@ private fun SectionHeading(@StringRes text: Int) {
 }
 
 /** The active server's recent folders, newest first; nothing at all when there are none. */
-private fun LazyListScope.recentFolders(recent: List<String>, onIntent: (FolderIntent) -> Unit) {
-    if (recent.isEmpty()) return
+private fun LazyListScope.recentFolders(state: FolderState, onIntent: (FolderIntent) -> Unit) {
+    if (state.recent.isEmpty()) return
     item(key = "recent-heading") { SectionHeading(R.string.connect_folder_recent) }
-    items(recent, key = { "recent:$it" }) { path ->
+    items(state.recent, key = { "recent:$it" }) { path ->
         ListItem(
             modifier = Modifier.clickable(
                 onClickLabel = stringResource(R.string.connect_folder_recent_select),
@@ -325,7 +325,7 @@ private fun LazyListScope.recentFolders(recent: List<String>, onIntent: (FolderI
                 Text(text = path, maxLines = 1, overflow = TextOverflow.StartEllipsis)
             },
             trailingContent = {
-                IconButton(onClick = { onIntent(FolderIntent.RemoveRecent(path)) }) {
+                IconButton(onClick = { onIntent(FolderIntent.RemoveRecent(path, state.recentProfile)) }) {
                     Icon(
                         imageVector = FolderIcons.Remove,
                         contentDescription = stringResource(R.string.connect_folder_recent_remove, path),

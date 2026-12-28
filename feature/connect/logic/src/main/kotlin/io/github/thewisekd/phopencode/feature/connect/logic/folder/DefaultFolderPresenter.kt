@@ -21,7 +21,6 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
@@ -32,12 +31,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.update
@@ -145,10 +141,6 @@ class DefaultFolderPresenter(
 
     private val lock = Any()
 
-    /** Once the user has chosen a server, clearing it must not revive an old connection. */
-    @Volatile
-    private var mayRestore = activeServer.id.value == null
-
     /** Guarded by [lock]: the open client, or null. */
     private var client: OwnedSftp? = null
 
@@ -209,7 +201,7 @@ class DefaultFolderPresenter(
                 if (current != FolderPaths.ROOT) browse(FolderPaths.parent(current))
             }
             is FolderIntent.Select -> select(intent.path)
-            is FolderIntent.RemoveRecent -> removeRecent(intent.path)
+            is FolderIntent.RemoveRecent -> removeRecent(intent)
             FolderIntent.Retry -> {
                 // Browsing errors give way to the new listing; a storage failure is not about it.
                 mutableState.update { state ->
@@ -471,18 +463,13 @@ class DefaultFolderPresenter(
 
     /**
      * Process restore connects without the progress screen that normally sets [ActiveServer].
-     * Until an explicit choice, use the standing connection's profile for both SFTP and history.
+     * Initialize the shared selection from the standing connection only on a fresh process.
      */
-    private fun activeProfile(
-        explicit: ServerProfileId? = activeServer.id.value,
-        state: ConnectionState = connection.state.value,
-    ): ServerProfileId? {
-        if (explicit != null) {
-            mayRestore = false
-            return explicit
-        }
-        if (!mayRestore) return null
-        return (state as? ConnectionState.Connected)?.server?.profileId
+    private fun activeProfile(): ServerProfileId? {
+        activeServer.id.value?.let { return it }
+        val connected = connection.state.value as? ConnectionState.Connected ?: return null
+        activeServer.restoreIfUnset(connected.server.profileId)
+        return activeServer.id.value
     }
 
     /**
@@ -521,13 +508,15 @@ class DefaultFolderPresenter(
         CoroutineScope(closer).launch { closeQuietly(old) }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun followRecent() {
-        activeServer.id
-            .combine(connection.state, ::activeProfile)
-            .distinctUntilChanged()
-            .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else recentOf(id) }
-            .collect { recent -> mutableState.update { it.copy(recent = recent) } }
+        activeServer.id.collectLatest { id ->
+            // Invalidate the old rows even if the next store read suspends indefinitely.
+            mutableState.update { it.copy(recent = emptyList(), recentProfile = null) }
+            if (id == null) return@collectLatest
+            recentOf(id).collect { recent ->
+                mutableState.update { it.copy(recent = recent, recentProfile = id) }
+            }
+        }
     }
 
     private fun recentOf(id: ServerProfileId): Flow<List<String>> =
@@ -577,10 +566,12 @@ class DefaultFolderPresenter(
         }
     }
 
-    /** As in [select], the profile is the one active when the user asks. */
-    private fun removeRecent(path: String) {
-        val id = activeProfile() ?: return
-        scope.launch { storing { recentFolders.remove(id, path) } }
+    /** A delayed tap on an old row must never remove the same path from another server. */
+    private fun removeRecent(intent: FolderIntent.RemoveRecent) {
+        val owner = intent.profile ?: return
+        val displayed = mutableState.value
+        if (owner != activeServer.id.value || owner != displayed.recentProfile || intent.path !in displayed.recent) return
+        scope.launch { storing { recentFolders.remove(owner, intent.path) } }
     }
 
     /** Runs [block]; a failure shows [FolderError.StorageFailed]. Cancellation passes through. */
