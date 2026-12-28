@@ -19,10 +19,21 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.lang.EmptyLanguage
+import io.github.rosemoe.sora.lang.analysis.AnalyzeManager
+import io.github.rosemoe.sora.lang.analysis.IncrementalAnalyzeManager.LineTokenizeResult
+import io.github.rosemoe.sora.lang.styling.Span
+import io.github.rosemoe.sora.lang.styling.SpanFactory
+import io.github.rosemoe.sora.langs.textmate.MyState
+import io.github.rosemoe.sora.langs.textmate.TextMateAnalyzer
 import io.github.rosemoe.sora.langs.textmate.TextMateColorScheme
+import io.github.rosemoe.sora.langs.textmate.TextMateLanguage
+import io.github.rosemoe.sora.langs.textmate.registry.GrammarRegistry
+import io.github.rosemoe.sora.langs.textmate.registry.ThemeRegistry
 import io.github.rosemoe.sora.widget.CodeEditor
+import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.eclipse.tm4e.core.grammar.IGrammar
 
 /**
  * The 1-based line the code view last opened at, on the code view's node: the requested line
@@ -36,6 +47,7 @@ internal const val CODE_VIEW_TAG = "codeview"
 
 private const val HALF_LUMINANCE = 0.5f
 private const val TEXT_SIZE_SP = 14f
+private const val MAX_TOKENIZED_LINE_LENGTH = 4096
 
 /** Rows left visible above a requested line, so it does not sit on the top edge. */
 private const val CONTEXT_ROWS_ABOVE = 2
@@ -48,7 +60,7 @@ private const val CONTEXT_ROWS_ABOVE = 2
  *   A grammar is read from the assets the first time any editor needs it, off the main
  *   thread, and kept for the life of the process; until it is ready the text shows plain.
  *   When [language] changes, the old highlighting goes at once and the text shows plain
- *   until the new grammar is ready.
+ *   until the new grammar is ready. Very long lines remain intact but uncolored.
  * - **Read-only (default):** the text cannot change, but it can still be selected and
  *   copied, and the keyboard does not open.
  * - **Edit mode** (`readOnly = false`): every change made in the editor calls
@@ -194,7 +206,7 @@ internal fun CodeViewBody(
             }
             // Only a load for the current language counts; one that finished for an earlier language is stale.
             if (readyLanguage == language && !state.highlighted) {
-                loader.createLanguage(language)?.let(editor::setEditorLanguage)
+                loader.boundedLanguage(language)?.let(editor::setEditorLanguage)
                 state.highlighted = true
             }
         },
@@ -203,6 +215,34 @@ internal fun CodeViewBody(
             if (opened != null) this[CodeViewOpenedLine] = opened
         },
     )
+}
+
+private fun TextMateLoader.boundedLanguage(language: CodeLanguage): TextMateLanguage? {
+    val registry = grammarRegistry(language) ?: return null
+    val scope = TextMateGrammars.of(language)?.main?.scopeName ?: return null
+    val grammar = registry.findGrammar(scope) ?: return null
+    return BoundedLanguage(grammar, registry, themes)
+}
+
+/** Guard the analyzer itself so pastes and incremental edits get the same limit as file loads. */
+private class BoundedLanguage(grammar: IGrammar, registry: GrammarRegistry, themes: ThemeRegistry) :
+    TextMateLanguage(grammar, registry.findLanguageConfiguration(grammar.scopeName), registry, themes, false) {
+    // Sora constructs its own analyzer eagerly. Unregister it from the theme before replacing it.
+    private val analyzer = super.getAnalyzeManager().let { original ->
+        if (original !is TextMateAnalyzer) return@let original
+        original.destroy()
+        object : TextMateAnalyzer(this, grammar, languageConfiguration, themes) {
+            override fun tokenizeLine(line: CharSequence, state: MyState?, lineIndex: Int): LineTokenizeResult<MyState, Span> {
+                if (line.length <= MAX_TOKENIZED_LINE_LENGTH) return super.tokenizeLine(line, state, lineIndex)
+                // A skipped line can close any open comment or string. Restart the grammar on the
+                // next line rather than letting a stale rule stack color the remainder of the file.
+                val plain = SpanFactory.obtainNoExt(0, EditorColorScheme.TEXT_NORMAL.toLong())
+                return LineTokenizeResult(MyState(null, null, -1, null), null, listOf(plain))
+            }
+        }
+    }
+
+    override fun getAnalyzeManager(): AnalyzeManager = analyzer
 }
 
 /**

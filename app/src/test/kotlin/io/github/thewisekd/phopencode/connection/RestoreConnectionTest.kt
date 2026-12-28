@@ -42,6 +42,22 @@ class RestoreConnectionTest {
     }
 
     @Test
+    fun `a delayed idle emission cannot restore the disconnect marker after a wipe`() = runTest {
+        val env = Env(this, connectedTo(RESTORE_PROFILE))
+        runCurrent()
+        env.manager.disconnect()
+        env.restore.clearDisconnectRecord()
+        runCurrent()
+        assertEquals(false, env.record.disconnected())
+
+        env.manager.state.value = connectedTo(OTHER_RESTORE_PROFILE)
+        runCurrent()
+        env.manager.disconnect()
+        runCurrent()
+        assertTrue(env.record.disconnected())
+    }
+
+    @Test
     fun `the first activity of a process with a saved profile connects it once`() = runTest {
         val env = Env(this)
 

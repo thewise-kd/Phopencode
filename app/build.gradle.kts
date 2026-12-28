@@ -48,6 +48,7 @@ android {
 }
 
 dependencies {
+    implementation(libs.androidx.webkit)
     implementation(project(":core:navigation"))
     implementation(project(":core:storage"))
     // P4.16: the app wires the SSH connector and the connection manager into Koin.
@@ -65,8 +66,10 @@ dependencies {
     implementation(project(":feature:notify:ui"))
     implementation(project(":feature:preview:ui"))
     implementation(project(":feature:settings:ui"))
+    // The app's data wipe clears the same queue and catalogs as the feature UI modules.
+    implementation(project(":feature:catalog:logic"))
+    implementation(project(":feature:files:logic"))
     androidTestImplementation(project(":feature:connect:logic"))
     androidTestImplementation(project(":feature:sessions:logic"))
-    androidTestImplementation(project(":feature:files:logic"))
     androidTestImplementation(project(":feature:git:logic"))
 }

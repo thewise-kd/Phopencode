@@ -3,10 +3,12 @@ package io.github.thewisekd.phopencode
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,21 +19,30 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.DEFAULT_ARGS_KEY
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewmodel.MutableCreationExtras
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import io.github.thewisekd.phopencode.connection.LeaveFailedRestore
 import io.github.thewisekd.phopencode.connection.RestoreConnection
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
+import io.github.thewisekd.phopencode.core.navigation.DeepLinks
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
+import io.github.thewisekd.phopencode.feature.settings.ui.prefs.ProvideAppLanguage
 import io.github.thewisekd.phopencode.keepalive.AskForKeepAliveNotifications
 import io.github.thewisekd.phopencode.keepalive.KeepAliveConnection
 import io.github.thewisekd.phopencode.keepalive.NotificationAsks
 import io.github.thewisekd.phopencode.navigation.AppNavHost
+import io.github.thewisekd.phopencode.navigation.DeferredNotification
+import io.github.thewisekd.phopencode.navigation.DeliverDeferredNotification
+import io.github.thewisekd.phopencode.navigation.GuideReset
 import io.github.thewisekd.phopencode.navigation.OpenGuideOnFirstLaunch
+import io.github.thewisekd.phopencode.navigation.matchingDeepLink
 import io.github.thewisekd.phopencode.navigation.openDeepLink
+import io.github.thewisekd.phopencode.navigation.wipeInProgress
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
@@ -41,8 +52,8 @@ import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 
 /**
- * The only activity. It follows the system language: it sets no locale of its own, so
- * the per-app language Android keeps for `locales_config.xml` applies as well.
+ * The only activity. [ProvideAppLanguage] applies the stored preference below API 33; on newer
+ * phones Android owns the app locale. The whole window is protected from screen capture.
  *
  * The theme follows the stored [ThemePreference] (see [rememberDarkTheme]); a change recomposes
  * the content in place, without recreating the activity. The system bar icons follow the same
@@ -65,6 +76,11 @@ import org.koin.android.ext.android.inject
  */
 class MainActivity : ComponentActivity() {
     private val settings: SettingsRepository by inject()
+    private val guideReset: GuideReset by inject()
+    // Restore the tap from this task's saved state only, never from external intent extras.
+    private val notification by viewModels<DeferredNotification>(extrasProducer = {
+        MutableCreationExtras(defaultViewModelCreationExtras).apply { this[DEFAULT_ARGS_KEY] = Bundle.EMPTY }
+    })
     private val keepAliveConnection: KeepAliveConnection by inject()
     private val notificationAsks: NotificationAsks by inject()
     private val restore: RestoreConnection by inject()
@@ -77,6 +93,7 @@ class MainActivity : ComponentActivity() {
         private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) intent?.let(::startsOwnTask)
@@ -89,7 +106,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            val navController = rememberNavController().also { this.navController = it }
+            val navController = rememberNavController()
             val darkTheme = rememberDarkTheme(settings)
             DisposableEffect(darkTheme) {
                 enableEdgeToEdge(
@@ -99,13 +116,17 @@ class MainActivity : ComponentActivity() {
                 onDispose {}
             }
             AskForKeepAliveNotifications(keepAliveConnection, notificationAsks)
-            PhopencodeTheme(darkTheme = darkTheme) {
-                AppNavHost(
-                    modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
-                    navController = navController,
-                )
-                OpenGuideOnFirstLaunch(navController, settings)
-                LeaveFailedRestore(restore, navController)
+            ProvideAppLanguage(settings) {
+                this.navController = navController
+                PhopencodeTheme(darkTheme = darkTheme) {
+                    AppNavHost(
+                        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                        navController = navController,
+                    )
+                    DeliverDeferredNotification(navController, guideReset, notification)
+                    OpenGuideOnFirstLaunch(navController, settings, guideReset)
+                    LeaveFailedRestore(restore, navController)
+                }
             }
         }
     }
@@ -122,8 +143,21 @@ class MainActivity : ComponentActivity() {
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        val nav = navController
+        val beforeMount = nav == null
+        val recovering = guideReset.pending.value || nav?.wipeInProgress() == true
+        if (intent.data != null && (beforeMount || notification.queued.value || recovering)) {
+            // Keep the launch intent intact: Navigation can restart a new task or ignore a link
+            // entirely when restoring a nonempty stack. Resolve early taps once it mounts instead.
+            val matches = if (beforeMount) intent.dataString == DeepLinks.PENDING else nav.matchingDeepLink(intent) != null
+            if (matches && !notification.queued.value) {
+                notification.resolveOnMount = beforeMount && !recovering
+                notification.queued.value = true
+            }
+            return
+        }
         setIntent(intent)
-        navController?.openDeepLink(intent)
+        nav?.openDeepLink(intent)
     }
 
     private companion object {

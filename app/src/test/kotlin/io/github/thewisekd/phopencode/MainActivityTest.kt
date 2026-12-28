@@ -4,9 +4,13 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.view.WindowManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.core.view.WindowCompat
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -17,13 +21,20 @@ import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
 import io.github.thewisekd.phopencode.core.navigation.DeepLinks
 import io.github.thewisekd.phopencode.core.navigation.NotifyRoute
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
+import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
+import io.github.thewisekd.phopencode.di.WipingSettingsRepository
+import io.github.thewisekd.phopencode.navigation.GuideReset
 import io.github.thewisekd.phopencode.navigation.placeholderTag
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.loadKoinModules
@@ -166,6 +177,350 @@ class MainActivityTest {
     }
 
     @Test
+    fun `the window protects all screens against capture including after recreation`() {
+        storeGuide(seen = true)
+        launch { scenario ->
+            repeat(2) { index ->
+                if (index == 1) scenario.recreate()
+                scenario.onActivity { activity ->
+                    assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                }
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [26], qualifiers = "en")
+    fun `stored language changes visible resources on a plain activity and system removes the override`() {
+        val settings = storeGuide(seen = true)
+        launch { scenario ->
+            compose.onNodeWithText("Servers").assertIsDisplayed()
+            runBlocking { settings.setLanguage(AppLanguage.TURKISH) }
+            compose.onNodeWithText("Sunucular").assertIsDisplayed()
+            scenario.recreate()
+            compose.onNodeWithText("Sunucular").assertIsDisplayed()
+            runBlocking { settings.setLanguage(AppLanguage.SYSTEM) }
+            compose.onNodeWithText("Servers").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    @Config(sdk = [26], qualifiers = "en")
+    fun `pending locale keeps the app usable and a failed observer retries`() {
+        val stored = ThemeSettingsFake(AppSettings(guideSeen = true, language = AppLanguage.TURKISH))
+        val ready = CompletableDeferred<Unit>()
+        var fail = true
+        val flaky = object : SettingsRepository by stored {
+            override fun observe(): Flow<AppSettings> = flow {
+                ready.await()
+                if (fail) {
+                    emit(AppSettings(guideSeen = true, language = AppLanguage.TURKISH))
+                    error("temporary read failure")
+                }
+                emitAll(stored.observe())
+            }
+        }
+        loadKoinModules(module { single<SettingsRepository> { flaky } })
+        launch {
+            compose.onNodeWithText("Servers").assertIsDisplayed()
+            ready.complete(Unit)
+            compose.onNodeWithText("Sunucular").assertIsDisplayed()
+            fail = false
+            runBlocking { stored.setLanguage(AppLanguage.ENGLISH) }
+            compose.mainClock.advanceTimeBy(2_000)
+            compose.onNodeWithText("Servers").assertIsDisplayed()
+            runBlocking { stored.setLanguage(AppLanguage.TURKISH) }
+            compose.onNodeWithText("Sunucular").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun `a stalled initial read keeps the restored stack and accepts new deep links`() {
+        val settings = ThemeSettingsFake(null)
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            scenario.onActivity { assertNotNull(it.navController).navigate(ConnectRoute.Keys) }
+            compose.waitForIdle()
+            repeat(2) { scenario.recreate(); compose.waitForIdle() }
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertEquals(2, nav.stack().size)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<ConnectRoute.Keys>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
+                val initial = it.intent
+                InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
+                it.intent = initial
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.Keys>())
+            }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `system back during deletion keeps preferences and its failure visible`() {
+        val reset = GlobalContext.get().get<GuideReset>()
+        val gate = CompletableDeferred<Unit>()
+        val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) {
+            gate.await()
+            throw java.io.IOException("cache")
+        }
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
+            compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitForIdle()
+            scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            scenario.onActivity {
+                val initial = it.intent
+                InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
+                it.intent = initial
+            }
+            compose.waitForIdle()
+            gate.complete(Unit)
+            compose.waitForIdle()
+            compose.onNodeWithText("Not all data could be deleted. Delete again to finish.").performScrollTo().assertIsDisplayed()
+            assertFalse(reset.pending.value)
+            compose.onNodeWithTag("settings:prefs:licenses").performScrollTo().performClick()
+            compose.waitForIdle()
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<SettingsRoute.Licenses>())
+                nav.popBackStack()
+            }
+            compose.waitForIdle()
+            scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            compose.waitForIdle()
+            scenario.onActivity { assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<NotifyRoute.Pending>()) }
+        }
+    }
+
+    @Test
+    fun `a wipe reset bypasses a stalled guide read and a late value cannot reopen the guide`() {
+        val reset = GlobalContext.get().get<GuideReset>()
+        val settings = ThemeSettingsFake(null)
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            reset.pending.value = true
+            compose.onNodeWithTag(placeholderTag(SettingsRoute.Guide)).assertIsDisplayed()
+            assertFalse(reset.pending.value)
+            scenario.onActivity { assertNotNull(it.navController).popBackStack() }
+            compose.waitForIdle()
+            runBlocking { settings.deleteAllData() }
+            compose.waitForIdle()
+            scenario.onActivity { assertEquals(1, assertNotNull(it.navController).stack().size) }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `a fresh notification task discards a link abandoned by the previous task`() {
+        withWipeGuide { /* Close the owner without dismissing the guide. */ }
+        ActivityScenario.launch<MainActivity>(view(DeepLinks.PENDING)).use { scenario ->
+            compose.waitForIdle()
+            popPendingToServers(scenario)
+            scenario.onActivity { assertNotNull(it.navController).navigate(ConnectRoute.Keys) }
+            compose.waitForIdle()
+            deliver(scenario, DeepLinks.PENDING)
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.Keys>())
+            }
+        }
+    }
+
+    @Test
+    fun `launch extras cannot supply a saved pending tap`() {
+        storeGuide(seen = true)
+        val intent = view("phopencode://unknown").putExtra("pendingNotification", true)
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            compose.waitForIdle()
+            assertServersAlone(scenario)
+        }
+    }
+
+    @Test
+    fun `a tap opens immediately over the ordinary first launch guide`() {
+        storeGuide(seen = false)
+        launch { scenario ->
+            deliver(scenario, DeepLinks.PENDING)
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<SettingsRoute.Guide>())
+            }
+        }
+    }
+
+    @Test
+    fun `a fresh launcher can handle the pending guide but not another activity's queued tap`() =
+        checkGuideHandoff(tapOnGuide = false)
+
+    @Test
+    fun `the launcher taking the recovery guide defers its own first tap until dismissal`() =
+        checkGuideHandoff(tapOnGuide = true)
+
+    private fun checkGuideHandoff(tapOnGuide: Boolean) {
+        storeGuide(seen = true)
+        val reset = GlobalContext.get().get<GuideReset>()
+        val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ActivityScenario.launch<MainActivity>(intent).use { owner ->
+            compose.waitForIdle()
+            owner.onActivity { assertNotNull(it.navController).navigate(ConnectRoute.Keys) }
+            compose.waitForIdle()
+            reset.pending.value = true
+            deliver(owner, DeepLinks.PENDING)
+            assertTrue(reset.pending.value)
+            launch { other ->
+                if (tapOnGuide) {
+                    other.recreate()
+                    compose.waitForIdle()
+                    deliver(other, DeepLinks.PENDING)
+                }
+                dismissGuide(other)
+                if (tapOnGuide) popPendingToServers(other) else assertServersAlone(other)
+            }
+            owner.onActivity { assertNotNull(it.navController).popBackStack() }
+            compose.waitForIdle()
+            popPendingToServers(owner)
+        }
+    }
+
+    @Test
+    fun `a tap wakes delivery even if the reset is claimed in the same main thread turn`() {
+        storeGuide(seen = true)
+        val reset = GlobalContext.get().get<GuideReset>()
+        launch { scenario ->
+            scenario.onActivity {
+                reset.pending.value = true
+                InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
+                reset.pending.value = false
+            }
+            compose.waitForIdle()
+            popPendingToServers(scenario)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `another live activity cannot clear or consume the wipe guide owner's notification`() {
+        withWipeGuide { owner ->
+            val intent = view(DeepLinks.PENDING).addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            ActivityScenario.launch<MainActivity>(intent).use { other ->
+                compose.waitForIdle()
+                popPendingToServers(other)
+            }
+            dismissGuide(owner)
+            popPendingToServers(owner)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `a single notification during a wipe survives guide recreation`() {
+        withWipeGuide { scenario ->
+            scenario.recreate()
+            compose.waitForIdle()
+            dismissGuide(scenario)
+            popPendingToServers(scenario)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `notification taps during a wipe and its guide open Pending only once after the guide`() {
+        withWipeGuide { scenario ->
+            deliver(scenario, DeepLinks.PENDING)
+            dismissGuide(scenario)
+            popPendingToServers(scenario)
+        }
+    }
+
+    private fun deliver(scenario: ActivityScenario<MainActivity>, uri: String) {
+        scenario.onActivity {
+            val initial = it.intent
+            InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(uri))
+            it.intent = initial
+        }
+        compose.waitForIdle()
+    }
+
+    private fun withWipeGuide(block: (ActivityScenario<MainActivity>) -> Unit) {
+        val reset = GlobalContext.get().get<GuideReset>()
+        val gate = CompletableDeferred<Unit>()
+        val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) { gate.await() }
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
+            compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitForIdle()
+            for (uri in listOf(DeepLinks.PENDING, "phopencode://unknown")) {
+                deliver(scenario, uri)
+                scenario.onActivity {
+                    assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<SettingsRoute.Preferences>())
+                }
+            }
+            gate.complete(Unit)
+            compose.waitForIdle()
+            compose.onNodeWithTag(placeholderTag(SettingsRoute.Guide)).assertIsDisplayed()
+            assertFalse(reset.pending.value)
+            block(scenario)
+        }
+    }
+
+    private fun dismissGuide(scenario: ActivityScenario<MainActivity>) {
+        scenario.onActivity {
+            val nav = assertNotNull(it.navController)
+            assertTrue(assertNotNull(nav.currentDestination).hasRoute<SettingsRoute.Guide>())
+            assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
+            nav.popBackStack()
+        }
+        compose.waitForIdle()
+    }
+
+    private fun popPendingToServers(scenario: ActivityScenario<MainActivity>) {
+        scenario.onActivity {
+            val nav = assertNotNull(it.navController)
+            assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+            assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
+            nav.popBackStack()
+        }
+        compose.waitForIdle()
+        assertServersAlone(scenario)
+    }
+
+    private fun assertServersAlone(scenario: ActivityScenario<MainActivity>) {
+        scenario.onActivity {
+            val nav = assertNotNull(it.navController)
+            assertTrue(assertNotNull(nav.currentDestination).hasRoute<ConnectRoute.ServerList>())
+            assertEquals(1, nav.stack().size)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `wipe opens the guide once when preferences returns to the server list`() {
+        val reset = GlobalContext.get().get<GuideReset>()
+        val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) {}
+        loadKoinModules(module { single<SettingsRepository> { settings } })
+        launch { scenario ->
+            scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
+            compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
+            compose.onNodeWithText("Delete").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag(placeholderTag(SettingsRoute.Guide)).assertIsDisplayed()
+            scenario.onActivity { assertNotNull(it.navController).popBackStack() }
+            compose.waitForIdle()
+            scenario.recreate()
+            compose.onNodeWithTag(placeholderTag(ConnectRoute.ServerList)).assertIsDisplayed()
+        }
+    }
+
+    @Test
     fun `a seen guide does not open`() {
         storeGuide(seen = true)
 
@@ -277,6 +632,26 @@ class MainActivityTest {
     fun `a launcher intent changes nothing`() {
         val launcher = assertNotNull(context.packageManager.getLaunchIntentForPackage(context.packageName))
         deliverOverKeys(launcher) { before, after, _ -> assertEquals(before, after) }
+    }
+
+    @Test
+    fun `a notification reopens Pending after the sole browser destination was popped`() {
+        storeGuide(seen = true)
+        val browser = view(DeepLinks.PENDING).setFlags(0)
+        ActivityScenario.launch<MainActivity>(browser).use { scenario ->
+            compose.waitForIdle()
+            scenario.onActivity {
+                val nav = assertNotNull(it.navController)
+                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+                nav.popBackStack()
+                assertTrue(nav.stack().isEmpty())
+            }
+            compose.waitForIdle()
+            deliver(scenario, DeepLinks.PENDING)
+            scenario.onActivity {
+                assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<NotifyRoute.Pending>())
+            }
+        }
     }
 
     @Test

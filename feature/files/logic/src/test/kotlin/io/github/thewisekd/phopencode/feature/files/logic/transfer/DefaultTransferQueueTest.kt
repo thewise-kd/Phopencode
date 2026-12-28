@@ -37,6 +37,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
@@ -57,6 +58,33 @@ class DefaultTransferQueueTest {
     private fun DefaultTransferQueue.status(id: TransferId): TransferStatus = job(id).status
 
     // Queue
+
+    @Test
+    fun `wipe waits for pending removals and running streams before forgetting all jobs`() = runTest {
+        val transfers = FakeTransfers()
+        val cleanup = TestCoroutineScheduler()
+        val queue = testQueue(transfers, backgroundScope, StandardTestDispatcher(cleanup))
+        queue.upload(ROOT, ROOT, FakeDocument("done"))
+        runCurrent()
+        val running = FakeDocument("running")
+        val waiting = FakeDocument("waiting")
+        transfers.files["$ROOT/running"] = utf8("some data")
+        transfers.gate = CompletableDeferred()
+        queue.download(ROOT, "$ROOT/running", running)
+        queue.download(ROOT, "$ROOT/waiting", waiting)
+        runCurrent()
+        assertEquals(1, running.openStreams)
+        val wipe = launch { queue.clearAll() }
+        runCurrent()
+        assertTrue(running.deleted)
+        assertEquals(0, running.openStreams)
+        assertFalse(wipe.isCompleted)
+        cleanup.runCurrent()
+        wipe.join()
+        assertTrue(waiting.deleted)
+        assertFalse(queue.documentsInUse.value)
+        assertTrue(queue.jobs.value.isEmpty())
+    }
 
     @Test
     fun `nothing reaches the port or the document before the scope runs`() = runTest {

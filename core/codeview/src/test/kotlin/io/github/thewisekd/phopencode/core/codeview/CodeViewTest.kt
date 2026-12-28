@@ -12,6 +12,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.test.core.app.ApplicationProvider
+import io.github.rosemoe.sora.langs.textmate.TextMateAnalyzer
 import io.github.rosemoe.sora.langs.textmate.TextMateColorScheme
 import io.github.rosemoe.sora.langs.textmate.TextMateLanguage
 import io.github.rosemoe.sora.widget.CodeEditor
@@ -116,6 +117,46 @@ class CodeViewTest {
         compose.runOnIdle { assertFalse(editor().isEditable) }
         readOnly = false
         compose.runOnIdle { assertTrue(editor().isEditable) }
+    }
+
+    @Test
+    fun `TextMate skips a minified line without touching it or disabling the next line`() {
+        val minified = "val x = 1;".repeat(1000)
+        val text = "$minified\r\nfun main() {}"
+        compose.setCodeViewContent {
+            CodeViewBody(text = text, language = CodeLanguage.Kotlin, onEditor = { editor = it })
+        }
+        compose.waitUntil(WAIT_MS) { compose.runOnIdle { editor().editorLanguage is TextMateLanguage } }
+        compose.runOnIdle {
+            assertEquals(text, editor().text.toString())
+            val analyzer = editor().editorLanguage.analyzeManager as TextMateAnalyzer
+            val unreadable = object : CharSequence by minified {
+                override fun toString(): String = error("the full line reached TextMate")
+            }
+            val skipped = analyzer.tokenizeLine(unreadable, analyzer.initialState, 0)
+            assertEquals(0, skipped.spans.single().column)
+            val next = analyzer.tokenizeLine("fun main() {}", skipped.state, 1)
+            assertTrue(next.spans.size > 1, "the short line lost highlighting")
+        }
+    }
+
+    @Test
+    fun `a block comment closed on a skipped line does not color the rest of the file`() {
+        val endComment = "x".repeat(5000) + "*/"
+        val code = "fun main() {}"
+        compose.setCodeViewContent {
+            CodeViewBody(text = "/*\n$endComment\n$code", language = CodeLanguage.Kotlin, onEditor = { editor = it })
+        }
+        compose.waitUntil(WAIT_MS) { compose.runOnIdle { editor().editorLanguage is TextMateLanguage } }
+        compose.runOnIdle {
+            val analyzer = editor().editorLanguage.analyzeManager as TextMateAnalyzer
+            val comment = analyzer.tokenizeLine("/*", analyzer.initialState, 0)
+            val skipped = analyzer.tokenizeLine(endComment, comment.state, 1)
+            val next = analyzer.tokenizeLine(code, skipped.state, 2)
+            val fresh = analyzer.tokenizeLine(code, analyzer.initialState, 0)
+            assertTrue(fresh.spans.size > 1)
+            assertEquals(fresh.spans.map { it.column to it.style }, next.spans.map { it.column to it.style })
+        }
     }
 
     @Test

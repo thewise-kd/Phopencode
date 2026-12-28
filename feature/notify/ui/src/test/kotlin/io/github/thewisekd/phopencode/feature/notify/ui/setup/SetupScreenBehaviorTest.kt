@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.notify.ui.setup
 
+import android.content.Intent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,6 +80,11 @@ class SetupScreenBehaviorTest {
 
     // The ntfy app and the link
 
+    private fun confirmSubscription() {
+        tagged(SETUP_OPEN_TAG).performClick()
+        inDialog("Share topic").performClick()
+    }
+
     @Test
     fun `the topic never reaches the screen, whatever the state`() {
         val update = showChanging(loadedState)
@@ -96,14 +102,38 @@ class SetupScreenBehaviorTest {
     }
 
     @Test
-    fun `subscribing opens the link with the system`() {
+    fun `only explicit confirmation shares the topic with the named package`() {
         val harness = compose.showSetup(loadedState)
 
         tagged(SETUP_OPEN_TAG).performClick()
+        assertTopicHidden()
+        assertTrue(harness.uris.launches.isEmpty())
+        assertTrue(harness.uris.opened.isEmpty())
+        inDialog("Cancel").performClick()
+        compose.onNode(isDialog()).assertDoesNotExist()
+        assertTrue(harness.uris.launches.isEmpty())
+        assertTrue(harness.uris.opened.isEmpty())
 
-        assertEquals(listOf(link), harness.uris.opened)
+        confirmSubscription()
+        compose.onNode(isDialog()).assertDoesNotExist()
+        val launch = harness.uris.launches.single()
+        assertEquals(Intent.ACTION_VIEW, launch.action)
+        assertEquals("io.heckel.ntfy", launch.`package`)
+        assertTrue(launch.dataString == link)
+        assertTrue(harness.uris.opened.isEmpty())
         compose.onNodeWithTag(SETUP_APP_MISSING_TAG).assertDoesNotExist()
         assertTrue(harness.intents.isEmpty())
+    }
+
+    @Test
+    fun `a changed subscription invalidates the pending confirmation`() {
+        val update = showChanging(loadedState)
+        tagged(SETUP_OPEN_TAG).performClick()
+        inDialog("Share topic").assertExists()
+
+        val server = NtfyServer.parse("https://ntfy.example.org")!!
+        update(loadedState.copy(server = server, subscriptionLink = server.subscriptionLink(topic)))
+        compose.onNode(isDialog()).assertDoesNotExist()
     }
 
     @Test
@@ -111,24 +141,46 @@ class SetupScreenBehaviorTest {
         val uris = FakeUriHandler(missing = true)
         compose.showSetup(loadedState, uris)
 
-        tagged(SETUP_OPEN_TAG).performClick()
+        confirmSubscription()
         tagged(SETUP_APP_MISSING_TAG).assertIsDisplayed()
         assertTopicHidden()
+        assertEquals("io.heckel.ntfy", uris.launches.single().`package`)
+        assertTrue(uris.opened.isEmpty())
+
+        tagged(SETUP_GET_APP_TAG).performClick()
+        tagged(SETUP_APP_MISSING_TAG).assertIsDisplayed()
+        val web = uris.launches.last()
+        assertEquals(Intent.ACTION_VIEW, web.action)
+        assertEquals(EXPECTED_APP_PAGE, web.dataString)
+        assertTrue(web.hasCategory(Intent.CATEGORY_BROWSABLE))
+        assertEquals(null, web.`package`)
 
         uris.missing = false
-        tagged(SETUP_GET_APP_TAG).performClick()
-        assertEquals(listOf(EXPECTED_APP_PAGE), uris.opened)
-
-        tagged(SETUP_OPEN_TAG).performClick()
+        confirmSubscription()
         compose.onNodeWithTag(SETUP_APP_MISSING_TAG).assertDoesNotExist()
-        assertEquals(listOf(EXPECTED_APP_PAGE, link), uris.opened)
+        assertTrue(uris.opened.isEmpty())
+        assertEquals(3, uris.launches.size)
+        assertEquals("io.heckel.ntfy", uris.launches.last().`package`)
+    }
+
+    @Test
+    fun `a refused ntfy launch never exposes the URI through a fallback or error`() {
+        val uris = FakeUriHandler().apply { denied = true }
+        compose.showSetup(loadedState, uris)
+
+        confirmSubscription()
+
+        tagged(SETUP_APP_MISSING_TAG).assertIsDisplayed()
+        assertTopicHidden()
+        assertEquals("io.heckel.ntfy", uris.launches.single().`package`)
+        assertTrue(uris.opened.isEmpty())
     }
 
     @Test
     fun `the missing app note can be dismissed`() {
         compose.showSetup(loadedState, FakeUriHandler(missing = true))
 
-        tagged(SETUP_OPEN_TAG).performClick()
+        confirmSubscription()
         compose.onNodeWithContentDescription("Dismiss error").performScrollTo().performClick()
 
         compose.onNodeWithTag(SETUP_APP_MISSING_TAG).assertDoesNotExist()

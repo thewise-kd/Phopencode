@@ -1,7 +1,9 @@
 package io.github.thewisekd.phopencode.feature.settings.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -21,9 +23,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
+import io.github.thewisekd.phopencode.feature.settings.logic.contract.DataDeletion
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.GuideEvent
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.GuidePresenter
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesEvent
+import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesIntent
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesPresenter
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.Presenter
 import io.github.thewisekd.phopencode.feature.settings.ui.guide.GuideScreen
@@ -33,6 +37,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
 import org.koin.core.parameter.parametersOf
 import org.koin.mp.KoinPlatform
+
+private const val DELETING = "settings.deleting"
+
+/** Navigation must not cover the preferences collector during a confirmed deletion. */
+fun NavController.deletingAppData(): Boolean = currentBackStackEntry?.savedStateHandle?.get<Boolean>(DELETING) == true
 
 /**
  * The settings screens, one destination per [SettingsRoute]. The app's NavHost calls this; a new
@@ -65,7 +74,15 @@ fun NavGraphBuilder.settingsGraph(navController: NavController) {
             }
         }
         val state by preferences.state.collectAsStateWithLifecycle()
-        PreferencesScreen(route, state, preferences::onIntent)
+        // Keep the event collector and retry banner on the stack through a confirmed wipe.
+        BackHandler(enabled = state.deletion == DataDeletion.Deleting) { }
+        SideEffect { entry.savedStateHandle[DELETING] = preferences.state.value.deletion == DataDeletion.Deleting }
+        PreferencesScreen(route, state, { intent ->
+            preferences.onIntent(intent)
+            if (intent == PreferencesIntent.ConfirmDelete) {
+                entry.savedStateHandle[DELETING] = preferences.state.value.deletion == DataDeletion.Deleting
+            }
+        })
     }
     composable<SettingsRoute.Licenses> { entry ->
         LicensesScreen(entry.toRoute<SettingsRoute.Licenses>(), onClose = { navController.popBackStack() })

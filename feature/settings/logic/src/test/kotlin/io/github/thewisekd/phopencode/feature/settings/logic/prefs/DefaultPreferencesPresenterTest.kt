@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.feature.settings.logic.prefs
 import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
+import io.github.thewisekd.phopencode.core.storage_api.SettingsClearedException
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.DataDeletion
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.Disconnector
@@ -20,6 +21,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -462,6 +464,102 @@ class DefaultPreferencesPresenterTest {
 
         assertEquals("1", presenter.state.value.fileSizeLimitText)
         assertNull(presenter.state.value.fileSizeProblem)
+    }
+
+    @Test
+    fun `leaving preferences during a confirmed wipe does not interrupt deletion or locale reset`() = runTest {
+        val settings = FakeSettings(AppSettings(language = AppLanguage.ENGLISH))
+        val gate = CompletableDeferred<Unit>()
+        settings.deleteGate = gate
+        val owner = kotlinx.coroutines.CoroutineScope(coroutineContext + kotlinx.coroutines.Job())
+        val presenter = DefaultPreferencesPresenter(settings, locales, disconnector, owner)
+        runCurrent()
+        presenter.onIntent(PreferencesIntent.RequestDelete)
+        presenter.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        owner.cancel()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(AppSettings(), settings.stored.value)
+        assertEquals(listOf("disconnect", "deleteAllData", "apply(SYSTEM)"), calls)
+    }
+
+    @Test
+    fun `while cleanup runs navigation is blocked and a newer language choice wins across presenters`() = runTest {
+        val settings = FakeSettings(AppSettings(language = AppLanguage.ENGLISH))
+        val (first, events) = loaded(settings)
+        val gate = CompletableDeferred<Unit>()
+        settings.deleteReturnGate = gate
+        first.onIntent(PreferencesIntent.RequestDelete)
+        first.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        first.onIntent(PreferencesIntent.Close)
+        first.onIntent(PreferencesIntent.OpenGuide)
+        first.onIntent(PreferencesIntent.OpenLicenses)
+        val (second, _) = loaded(settings)
+        second.onIntent(PreferencesIntent.SetLanguage(AppLanguage.TURKISH))
+        runCurrent()
+        assertTrue(events.isEmpty())
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(AppLanguage.TURKISH, settings.stored.value.language)
+        assertEquals("apply(TURKISH)", calls.last())
+        assertEquals(listOf<PreferencesEvent>(PreferencesEvent.DataDeleted), events)
+    }
+
+    @Test
+    fun `a queued language overtaken by another presenter cannot overwrite the newer choice`() = runTest {
+        val settings = FakeSettings()
+        val (first, _) = loaded(settings)
+        val (second, _) = loaded(settings)
+        val gate = CompletableDeferred<Unit>()
+        settings.callGates["setTheme(DARK)"] = gate
+        first.onIntent(PreferencesIntent.SetTheme(ThemePreference.DARK))
+        first.onIntent(PreferencesIntent.SetLanguage(AppLanguage.TURKISH))
+        runCurrent()
+        second.onIntent(PreferencesIntent.SetLanguage(AppLanguage.ENGLISH))
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(AppLanguage.ENGLISH, settings.stored.value.language)
+        assertEquals("apply(ENGLISH)", calls.last())
+    }
+
+    @Test
+    fun `a failed settings erase cannot infer erasure from read fallback defaults`() = runTest {
+        val settings = FakeSettings(AppSettings(language = AppLanguage.TURKISH))
+        val (presenter, _) = loaded(settings)
+        settings.deleteFailure = IOException("still stored")
+        settings.stored.value = AppSettings()
+        presenter.onIntent(PreferencesIntent.RequestDelete)
+        presenter.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        assertEquals(listOf("disconnect", "deleteAllData"), calls)
+        assertEquals(1, settings.observed)
+        assertEquals(PreferencesError.DeleteFailed, presenter.state.value.error)
+    }
+
+    @Test
+    fun `cleanup failure after settings reset restores system language but still offers retry`() = runTest {
+        val settings = FakeSettings(AppSettings(language = AppLanguage.TURKISH, fileSizeLimitBytes = 5 * mib))
+        val (presenter, events) = loaded(settings)
+        assertEquals(AppLanguage.TURKISH, presenter.state.value.language)
+        presenter.onIntent(PreferencesIntent.EditFileSizeLimit("bad"))
+        settings.deleteReturnGate = CompletableDeferred<Unit>().apply { completeExceptionally(SettingsClearedException(IOException("web"))) }
+        presenter.onIntent(PreferencesIntent.RequestDelete)
+        presenter.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        assertEquals("apply(SYSTEM)", calls.last())
+        assertEquals(AppLanguage.SYSTEM, presenter.state.value.language)
+        assertEquals(PreferencesError.DeleteFailed, presenter.state.value.error)
+        assertNull(presenter.state.value.fileSizeProblem)
+        assertEquals((AppSettings.DEFAULT_FILE_SIZE_LIMIT_BYTES / mib).toString(), presenter.state.value.fileSizeLimitText)
+        assertTrue(events.isEmpty())
+        settings.deleteReturnGate = null
+        presenter.onIntent(PreferencesIntent.RequestDelete)
+        presenter.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        assertEquals(listOf<PreferencesEvent>(PreferencesEvent.DataDeleted), events)
     }
 
     @Test

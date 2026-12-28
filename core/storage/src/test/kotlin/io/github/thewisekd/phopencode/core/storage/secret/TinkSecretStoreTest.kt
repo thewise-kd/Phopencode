@@ -251,6 +251,72 @@ class TinkSecretStoreTest {
     }
 
     @Test
+    fun cryptographicErasureComesFirstAndSurvivesUnlinkFailures() = runBlocking<Unit> {
+        val key = object : MasterKey by masterKey {
+            override fun delete() {
+                assertTrue(File(root, "keyset").exists())
+                assertTrue(File(root, "keyset123.tmp").exists())
+                assertTrue(newStore().entryFile(ref).exists())
+                masterKey.delete()
+            }
+        }
+        val store = TinkSecretStore(root, key)
+        store.putText(ref, "value")
+        val ciphertext = store.entryFile(ref).readBytes()
+        val orphan = store.keysetFile.copyTo(File(root, "keyset123.tmp"))
+        val unrelated = File(root, "other.tmp").apply { createNewFile() }
+        // Non-empty directories fail unlink even when the test runs as root.
+        for (path in listOf(File(root, "keyset-broken.tmp"), store.entryFile(otherRef))) {
+            path.mkdir()
+            File(path, "child").createNewFile()
+        }
+
+        val failure = assertThrows(IOException::class.java) { runBlocking { store.deleteAll() } }
+
+        assertTrue(failure.suppressed.isNotEmpty())
+        assertFalse(masterKey.exists)
+        assertFalse(store.keysetFile.exists())
+        assertFalse(orphan.exists())
+        assertFalse(store.entryFile(ref).exists())
+        assertTrue(unrelated.exists())
+        store.entryFile(ref).writeBytes(ciphertext)
+        assertEquals(SecretReadResult.Unreadable, store.read(ref))
+    }
+
+    @Test
+    fun masterKeyFailureStillClearsThePrimitiveAndFilesAndCanBeRetried() = runBlocking<Unit> {
+        val store = newStore()
+        store.putText(ref, "value")
+        val ciphertext = store.entryFile(ref).readBytes()
+        val orphan = store.keysetFile.copyTo(File(root, "keyset1.tmp"))
+        masterKey.failing = true
+        assertThrows(IOException::class.java) { runBlocking { store.deleteAll() } }
+        assertFalse(orphan.exists())
+        assertFalse(store.keysetFile.exists())
+        assertFalse(store.entryFile(ref).exists())
+        store.entryFile(ref).parentFile!!.mkdirs()
+        store.entryFile(ref).writeBytes(ciphertext)
+        assertEquals(SecretReadResult.Unreadable, store.read(ref))
+        masterKey.failing = false
+        store.deleteAll()
+        assertFalse(masterKey.exists)
+    }
+
+    @Test
+    fun deletingDoesNotFollowDirectoryLinks() = runBlocking<Unit> {
+        val outside = File(dir, "outside").apply { mkdir() }
+        val target = File(outside, "keyset").apply { createNewFile() }
+        root.mkdir()
+        Files.createSymbolicLink(File(root, "entries").toPath(), outside.toPath())
+        newStore().deleteAll()
+        assertTrue(target.exists())
+        root.delete()
+        Files.createSymbolicLink(root.toPath(), outside.toPath())
+        newStore().deleteAll()
+        assertTrue(target.exists())
+    }
+
+    @Test
     fun readingCreatesNoKeyAndNoFile() = runBlocking<Unit> {
         val store = newStore()
         assertEquals(SecretReadResult.NotFound, store.read(ref))

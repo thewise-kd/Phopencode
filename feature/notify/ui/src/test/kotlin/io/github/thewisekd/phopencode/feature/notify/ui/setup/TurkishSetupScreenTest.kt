@@ -88,6 +88,12 @@ class TurkishSetupScreenTest {
         compose.showSetup(loadedState, FakeUriHandler(missing = true))
 
         compose.onNodeWithText("ntfy'da abone ol").performScrollTo().performClick()
+        compose.onNodeWithText("Özel konunuz paylaşılsın mı?").assertIsDisplayed()
+        compose.onNodeWithText(
+            "io.heckel.ntfy paket adıyla kurulu uygulama bildirimlerinizi okuyabilecek. " +
+                "Bunun resmî ntfy uygulaması olduğunu doğrulayamıyoruz. Yalnızca uygulamaya güveniyorsanız devam edin.",
+        ).assertExists()
+        compose.onNodeWithText("Konuyu paylaş").performClick()
 
         shown(
             "ntfy uygulaması kurulu olmadığı için bağlantı açılamadı. ntfy'ı kurun, ardından " +

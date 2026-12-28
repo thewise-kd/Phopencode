@@ -1,6 +1,8 @@
 package io.github.thewisekd.phopencode.connection
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -12,12 +14,15 @@ import io.github.thewisekd.phopencode.MainActivity
 import io.github.thewisekd.phopencode.StopKoinRule
 import io.github.thewisekd.phopencode.ThemeSettingsFake
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
+import io.github.thewisekd.phopencode.core.navigation.DeepLinks
+import io.github.thewisekd.phopencode.core.navigation.NotifyRoute
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionError
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
+import io.github.thewisekd.phopencode.navigation.GuideReset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,6 +33,7 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.koin.core.context.GlobalContext
 import org.koin.core.context.loadKoinModules
 import org.koin.dsl.module
 import org.robolectric.Robolectric
@@ -131,6 +137,74 @@ class MainActivityRestoreTest {
 
     private val ActivityController<MainActivity>.nav: NavHostController
         get() = assertNotNull(get().navController)
+
+    private fun tapPending() = Intent(Intent.ACTION_VIEW, Uri.parse(DeepLinks.PENDING))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    private fun tapBeforeMount(saved: Bundle?): ActivityController<MainActivity> {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).also(controllers::add)
+        controller.create(saved).start()
+        if (saved != null) controller.restoreInstanceState(saved)
+        controller.postCreate(saved)
+        assertNull(controller.get().navController)
+        controller.newIntent(tapPending()).resume().visible()
+        idle()
+        return controller
+    }
+
+    @Test
+    fun `the first tap on a recovery guide survives process death and is consumed once`() {
+        val controller = create(null)
+        GlobalContext.get().get<GuideReset>().pending.value = true
+        idle()
+        controller.newIntent(tapPending())
+        idle()
+        assertTrue(assertNotNull(controller.nav.currentDestination).hasRoute<SettingsRoute.Guide>())
+        val saved = stop(controller)
+        endProcess(controller)
+        checkGuideThenPending(create(saved))
+    }
+
+    @Test
+    fun `a tap before mounting the restored recovery guide waits for its dismissal`() {
+        val controller = create(null)
+        GlobalContext.get().get<GuideReset>().pending.value = true
+        idle()
+        val saved = stop(controller)
+        endProcess(controller)
+        checkGuideThenPending(tapBeforeMount(saved))
+    }
+
+    private fun checkGuideThenPending(controller: ActivityController<MainActivity>) {
+        assertTrue(assertNotNull(controller.nav.currentDestination).hasRoute<SettingsRoute.Guide>())
+        controller.nav.popBackStack()
+        idle()
+        assertTrue(assertNotNull(controller.nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+        controller.nav.popBackStack()
+        idle()
+        assertServerListAlone(controller)
+    }
+
+    @Test
+    fun `a tap before mount opens over restored Keys`() {
+        val controller = create(null)
+        controller.nav.navigate(ConnectRoute.Keys)
+        idle()
+        val saved = stop(controller)
+        endProcess(controller)
+        val restored = tapBeforeMount(saved)
+        assertTrue(assertNotNull(restored.nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+        assertTrue(assertNotNull(restored.nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.Keys>())
+    }
+
+    @Test
+    fun `a tap before initial mount opens Pending once without restarting the task`() {
+        val controller = tapBeforeMount(null)
+        assertTrue(assertNotNull(controller.nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+        controller.nav.popBackStack()
+        idle()
+        assertServerListAlone(controller)
+    }
 
     @Test
     fun `a recreation after the process ended connects the saved profile once`() {

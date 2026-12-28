@@ -1,5 +1,7 @@
 package io.github.thewisekd.phopencode.core.markdown
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -36,8 +38,8 @@ abstract class MarkdownLinkContract {
 
     protected abstract val strings: LinkStrings
 
-    private fun show(markdown: String, handler: RecordingUriHandler = RecordingUriHandler()): RecordingUriHandler {
-        compose.setMarkdownContent(uriHandler = handler) { MarkdownView(markdown) }
+    private fun show(markdown: String, handler: RecordingLauncher = RecordingLauncher()): RecordingLauncher {
+        compose.setMarkdownContent(launcher = handler) { MarkdownView(markdown) }
         compose.waitUntil(5_000) {
             compose.onAllNodesWithText(LABEL, substring = true, useUnmergedTree = true)
                 .fetchSemanticsNodes().isNotEmpty()
@@ -79,8 +81,25 @@ abstract class MarkdownLinkContract {
         compose.tapLink(LABEL)
         compose.onNodeWithText(strings.open).performClick()
 
-        compose.runOnIdle { assertEquals(listOf(TARGET), handler.opened) }
+        compose.runOnIdle {
+            val intent = handler.intents.single()
+            assertEquals(TARGET, intent.dataString)
+            assertEquals(Intent.ACTION_VIEW, intent.action)
+            assertTrue(intent.hasCategory(Intent.CATEGORY_BROWSABLE))
+        }
         assertNoDialog()
+    }
+
+    @Test
+    fun `a long URL cannot open even when the prefix is valid`() {
+        val url = "https://example.com/" + "x".repeat(4096)
+        val handler = show("See [$LABEL]($url).")
+        compose.tapLink(LABEL)
+
+        compose.onNodeWithText(strings.blockedMessage).assertExists()
+        compose.onNodeWithText(strings.open).assertDoesNotExist()
+        compose.onNodeWithText(url).assertDoesNotExist()
+        assertTrue(handler.intents.isEmpty())
     }
 
     @Test
@@ -135,7 +154,7 @@ abstract class MarkdownLinkContract {
 
     @Test
     fun `when nothing can open the link the user is told`() {
-        val handler = show("See [$LABEL]($TARGET).", RecordingUriHandler(IllegalArgumentException("no app")))
+        val handler = show("See [$LABEL]($TARGET).", RecordingLauncher(ActivityNotFoundException()))
 
         compose.tapLink(LABEL)
         compose.onNodeWithText(strings.open).performClick()

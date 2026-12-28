@@ -1,5 +1,8 @@
 package io.github.thewisekd.phopencode.core.markdown
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
@@ -14,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
@@ -21,12 +25,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 
+private const val MAX_URL_LENGTH = 4096
+
+// Each character of the blocked preview can expand to six characters (\uXXXX).
+private const val MAX_BLOCKED_PREVIEW = 512
+
 /** What the link dialog shows, if anything. */
 internal sealed interface LinkRequest {
     /** An http or https [target] that opens only if the user confirms. */
     data class Confirm(val target: String) : LinkRequest
 
-    /** A target that never opens; [shown] is its escaped, visible form. */
+    /** A target that never opens; [shown] is a bounded, escaped preview. */
     data class Blocked(val shown: String) : LinkRequest
 
     /** The user confirmed, but nothing on the device could open the target. */
@@ -37,21 +46,34 @@ internal sealed interface LinkRequest {
  * Holds the link dialog's state. [handler] stands in for the system's [UriHandler] under
  * the Markdown: a tapped link only raises a dialog. Nothing opens until [confirm].
  */
-internal class LinkConfirmation(private val opener: UriHandler) {
+internal class LinkConfirmation(private val context: Context) {
     var request: LinkRequest? by mutableStateOf(null)
         private set
 
     val handler: UriHandler = object : UriHandler {
         override fun openUri(uri: String) {
-            request = LinkPolicy.openableTarget(uri)?.let(LinkRequest::Confirm)
-                ?: LinkRequest.Blocked(LinkPolicy.visibleForm(uri))
+            // Check before parsing and again after percent encoding. Never open a prefix.
+            val target = if (uri.length <= MAX_URL_LENGTH && Charsets.UTF_8.newEncoder().canEncode(uri)) {
+                LinkPolicy.openableTarget(uri)
+            } else null
+            request = if (target != null && target.length <= MAX_URL_LENGTH) {
+                LinkRequest.Confirm(target)
+            } else {
+                val preview = LinkPolicy.visibleForm(uri.take(MAX_BLOCKED_PREVIEW))
+                LinkRequest.Blocked(if (uri.length > MAX_BLOCKED_PREVIEW) "$preview…" else preview)
+            }
         }
     }
 
     fun confirm(target: String) {
+        if ((request as? LinkRequest.Confirm)?.target != target) return
         request = null
         try {
-            opener.openUri(target)
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(target))
+                    .addCategory(Intent.CATEGORY_BROWSABLE)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
         } catch (_: RuntimeException) {
             // No browser, or the system refused. The target is user data: it is not logged.
             request = LinkRequest.Failed
@@ -64,8 +86,10 @@ internal class LinkConfirmation(private val opener: UriHandler) {
 }
 
 @Composable
-internal fun rememberLinkConfirmation(opener: UriHandler): LinkConfirmation =
-    remember(opener) { LinkConfirmation(opener) }
+internal fun rememberLinkConfirmation(): LinkConfirmation {
+    val context = LocalContext.current
+    return remember(context) { LinkConfirmation(context) }
+}
 
 /** The dialog for the current [LinkConfirmation.request]; shows nothing when there is none. */
 @Composable

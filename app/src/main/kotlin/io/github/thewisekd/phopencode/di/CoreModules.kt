@@ -17,6 +17,7 @@ import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyIndex
 import io.github.thewisekd.phopencode.feature.files.ui.TransferQueueScope
+import io.github.thewisekd.phopencode.navigation.GuideReset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,11 +47,17 @@ val appScopeModule: Module = module {
  * secret store does not coordinate with another one on its directory.
  */
 val storageModule: Module = module {
+    single { GuideReset() }
     single<SecretStore> { androidSecretStore(androidContext()) }
     single { StorageRepositories(androidContext(), get<SecretStore>()) }
     single<ProfileRepository> { get<StorageRepositories>().profiles }
     single<KnownHostsStore> { get<StorageRepositories>().knownHosts }
-    single<SettingsRepository> { get<StorageRepositories>().settings }
+    single<SettingsRepository> {
+        val koin = getKoin()
+        val context = androidContext()
+        // Resolve feature singletons only at wipe time, never while building the storage graph.
+        WipingSettingsRepository(get<StorageRepositories>().settings, get()) { cleared -> koin.clearAppData(context, cleared) }
+    }
     single<SshKeyIndex> { get<StorageRepositories>().keyIndex }
     single<RecentFoldersStore> { get<StorageRepositories>().recentFolders }
 }

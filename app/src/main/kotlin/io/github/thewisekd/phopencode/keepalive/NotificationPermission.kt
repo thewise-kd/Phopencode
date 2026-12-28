@@ -15,9 +15,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
-import kotlinx.coroutines.flow.first
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 
 /**
  * Whether to ask now for the permission to post the keep-alive notification: only on API 33 and
@@ -43,11 +43,12 @@ interface NotificationAsks {
 class FileNotificationAsks(context: Context) : NotificationAsks {
     private val file = File(context.noBackupFilesDir, FILE_NAME)
 
-    @Volatile
     private var asked: Boolean? = null
 
+    @Synchronized
     override fun askedBefore(): Boolean = asked ?: file.exists().also { asked = it }
 
+    @Synchronized
     override fun recordAsked() {
         asked = true
         try {
@@ -57,6 +58,13 @@ class FileNotificationAsks(context: Context) : NotificationAsks {
         } catch (failed: SecurityException) {
             // The same.
         }
+    }
+
+    @Synchronized
+    internal fun clear() {
+        asked = null
+        Files.deleteIfExists(file.toPath())
+        asked = false
     }
 
     internal companion object {
@@ -87,15 +95,17 @@ internal fun AskForKeepAliveNotifications(connection: KeepAliveConnection, asks:
     }
     LaunchedEffect(connection, asks, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            if (asks.askedBefore()) return@repeatOnLifecycle
-            connection.state.first { state ->
-                asksForNotifications(Build.VERSION.SDK_INT, canNotify(context), asks.askedBefore(), state)
-            }
-            asks.recordAsked()
-            try {
-                launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } catch (missing: ActivityNotFoundException) {
-                // No one to ask: the service runs without its notification.
+            // Stay subscribed: deleting all data resets the marker without restarting the activity.
+            connection.state.collect {
+                if (!asksForNotifications(Build.VERSION.SDK_INT, canNotify(context), asks.askedBefore(), connection.state.value)) {
+                    return@collect
+                }
+                asks.recordAsked()
+                try {
+                    launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (missing: ActivityNotFoundException) {
+                    // No one to ask: the service runs without its notification.
+                }
             }
         }
     }

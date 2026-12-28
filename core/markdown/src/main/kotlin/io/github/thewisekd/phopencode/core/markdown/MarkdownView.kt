@@ -19,8 +19,10 @@ import com.mikepenz.markdown.model.rememberMarkdownState
 /** The tag on the root of [MarkdownView], for tests in this module. */
 internal const val MARKDOWN_VIEW_TAG = "markdown"
 
-/** The tag on the plain-text fallback shown if the Markdown cannot be parsed. */
+/** The tag on the plain-text fallback for oversized or unparseable Markdown. */
 internal const val MARKDOWN_FALLBACK_TAG = "markdown:fallback"
+
+private const val MAX_MARKDOWN_LENGTH = 64 * 1024
 
 /**
  * Renders [markdown] (GitHub flavor) with Material 3 styles: headings, emphasis, lists,
@@ -33,8 +35,10 @@ internal const val MARKDOWN_FALLBACK_TAG = "markdown:fallback"
  * - **Code:** a fenced block whose language is one of the declared names (Kotlin, Java,
  *   JavaScript, TypeScript, Python, shell, Go, Rust, Swift, C, C++, C#, Dart, PHP, Ruby,
  *   Perl, CoffeeScript, and common short names such as `kt`, `py` or `sh`) is
- *   syntax-highlighted in the current light or dark theme. Any other language, or none,
- *   renders as plain monospaced code.
+ *   syntax-highlighted in the current light or dark theme. Large blocks and unknown
+ *   languages render as plain monospaced code.
+ * - **Size:** oversized replies show a bounded plain-text preview. A truncated link must
+ *   never become an actionable URL.
  * - **Links:** tapping a link never opens it directly. An http or https link opens in the
  *   system only after the user confirms a dialog that shows its full target; any other
  *   scheme, or a relative link, is refused with a dialog that shows the target. Images are
@@ -54,7 +58,13 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
  */
 @Composable
 internal fun MarkdownBody(markdown: String, modifier: Modifier, parseImmediately: Boolean) {
-    val links = rememberLinkConfirmation(LocalUriHandler.current)
+    if (markdown.length > MAX_MARKDOWN_LENGTH) {
+        val end = MAX_MARKDOWN_LENGTH - 1
+        val cut = if (markdown[end - 1].isHighSurrogate()) end - 1 else end
+        Text(text = markdown.take(cut) + "…", modifier = modifier.testTag(MARKDOWN_FALLBACK_TAG))
+        return
+    }
+    val links = rememberLinkConfirmation()
     val darkTheme = MaterialTheme.colorScheme.surface.luminance() < HALF_LUMINANCE
     val components = remember(darkTheme, parseImmediately) { codeComponents(darkTheme, parseImmediately) }
     val state = rememberMarkdownState(markdown, retainState = true, immediate = parseImmediately)

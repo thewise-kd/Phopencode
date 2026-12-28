@@ -32,6 +32,9 @@ import kotlinx.coroutines.withContext
 interface SecretStoreHarness {
     val store: SecretStore
 
+    /** Both Tink harnesses park only the files: deleteAll can still erase the master key first. */
+    val hasIndependentMasterKey: Boolean get() = true
+
     /** Leaves an entry under [ref] that exists and can never be decrypted. */
     suspend fun givenUnreadable(ref: SecretRef)
 
@@ -118,7 +121,7 @@ fun secretStoreContract(newHarness: suspend () -> SecretStoreHarness): List<Cont
         expectEqual(SecretReadResult.NotFound, harness.store.read(SECRET), "readable entry")
         expectEqual(SecretReadResult.NotFound, harness.store.read(OTHER_SECRET), "unreadable entry")
     }
-    case("every function throws IOException when storage cannot be reached") {
+    case("put, read and delete throw IOException and preserve the entry when storage cannot be reached") {
         val harness = newHarness()
         val store = harness.store
         SecretValue.ofText("kept").use { store.put(SECRET, it) }
@@ -126,9 +129,21 @@ fun secretStoreContract(newHarness: suspend () -> SecretStoreHarness): List<Cont
         expectThrows<IOException>("put") { SecretValue.ofText("x").use { store.put(SECRET, it) } }
         expectThrows<IOException>("read") { store.read(SECRET) }
         expectThrows<IOException>("delete") { store.delete(SECRET) }
-        expectThrows<IOException>("deleteAll") { store.deleteAll() }
         harness.setReachable(true)
         expectEqual("kept", store.text(SECRET), "entry after the failed calls")
+    }
+    case("deleteAll reports inaccessible storage but still erases an independent master key") {
+        val harness = newHarness()
+        val store = harness.store
+        SecretValue.ofText("original").use { store.put(SECRET, it) }
+        harness.setReachable(false)
+        expectThrows<IOException>("deleteAll") { store.deleteAll() }
+        harness.setReachable(true)
+        if (harness.hasIndependentMasterKey) {
+            expectEqual(SecretReadResult.Unreadable, store.read(SECRET), "restored ciphertext after key erasure")
+        } else {
+            expectEqual("original", store.text(SECRET), "entry after failed deleteAll without a separate key")
+        }
     }
 }
 

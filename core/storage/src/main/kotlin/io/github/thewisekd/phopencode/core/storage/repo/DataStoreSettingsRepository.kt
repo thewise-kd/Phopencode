@@ -13,6 +13,7 @@ import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
+import io.github.thewisekd.phopencode.core.storage_api.SettingsClearedException
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import java.io.File
 import java.io.IOException
@@ -22,6 +23,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 
@@ -69,15 +72,17 @@ internal class DataStoreSettingsRepository(
      * again after [READ_RETRY_DELAY], so the observer still gets later changes. Other errors and
      * cancellation end the flow.
      */
-    override fun observe(): Flow<AppSettings> = store.data
-        .map { it.toSettings() }
-        .retryWhen { cause, _ ->
+    override fun observe(): Flow<AppSettings> = flow {
+        // Only a first read needs fallback defaults. A transient failure must not replace a
+        // language (or other preference) already known to this collector.
+        var loaded = false
+        emitAll(store.data.map { it.toSettings().also { loaded = true } }.retryWhen { cause, _ ->
             if (cause !is IOException) return@retryWhen false
-            emit(AppSettings())
+            if (!loaded) emit(AppSettings())
             delay(READ_RETRY_DELAY)
             true
-        }
-        .distinctUntilChanged()
+        })
+    }.distinctUntilChanged()
 
     override suspend fun setLanguage(language: AppLanguage) {
         store.edit { it[LANGUAGE] = language.name }
@@ -104,13 +109,17 @@ internal class DataStoreSettingsRepository(
      * failure. A failure that is not an [IOException] is wrapped in one, as the contract promises.
      */
     override suspend fun deleteAllData() {
+        var settingsCleared = false
         val parts: List<suspend () -> Unit> = listOf(
             { secrets.deleteAll() },
             { profiles.clear() },
             { knownHosts.clear() },
             { keyIndex.clear() },
             { recentFolders.clear() },
-            { store.edit { it.clear() } },
+            {
+                store.edit { it.clear() }
+                settingsCleared = true
+            },
         )
         var failure: Exception? = null
         for (part in parts) {
@@ -122,7 +131,10 @@ internal class DataStoreSettingsRepository(
                 failure?.addSuppressed(e) ?: run { failure = e }
             }
         }
-        failure?.let { throw it as? IOException ?: IOException("Could not delete all data", it) }
+        failure?.let {
+            val error = it as? IOException ?: IOException("Could not delete all data", it)
+            throw if (settingsCleared) SettingsClearedException(error) else error
+        }
     }
 }
 

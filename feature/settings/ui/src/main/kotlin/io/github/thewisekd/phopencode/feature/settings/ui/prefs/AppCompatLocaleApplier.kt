@@ -2,13 +2,32 @@ package io.github.thewisekd.phopencode.feature.settings.ui.prefs
 
 import android.app.LocaleManager
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import android.os.LocaleList
+import android.view.ContextThemeWrapper
+import android.view.View
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.os.LocaleListCompat
 import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
+import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.LocaleApplier
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
 import org.koin.mp.KoinPlatform
 
 /**
@@ -24,12 +43,7 @@ import org.koin.mp.KoinPlatform
  *   framework then changes the configuration of every activity of the app, and an activity that does
  *   not handle `locale` itself is recreated in the new language at once.
  *
- * What the user sees:
- * - API 33 and later: the framework's [LocaleManager] applies the choice instantly.
- * - Below API 33: the choice is stored by AppCompat ([AppCompatDelegate.getApplicationLocales]
- *   returns it), but the app's plain `ComponentActivity` does not pick it up, so the screen stays in
- *   the old language until an app-level change (an AppCompat activity, or a locale-wrapped base
- *   context). This is a known limitation, accepted for P10.9; nothing here works around it.
+ * Below API 33, [ProvideAppLanguage] applies that same stored choice to the activity's screens.
  *
  * @param context Any context of the app; by default the Android context the app gave Koin at startup.
  *   Null when there is none yet, which leaves only the AppCompat route.
@@ -39,8 +53,6 @@ class AppCompatLocaleApplier(
 ) : LocaleApplier {
     override fun apply(language: AppLanguage) {
         val locales = language.toLocales()
-        // Below API 33 this only stores the choice: the plain ComponentActivity does not pick it up
-        // until an app-level change (accepted limitation of P10.9). API 33+ is applied just below.
         AppCompatDelegate.setApplicationLocales(locales)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context()?.let { setFrameworkLocales(it, locales) }
@@ -53,6 +65,47 @@ class AppCompatLocaleApplier(
         val wanted = LocaleList.forLanguageTags(locales.toLanguageTags())
         if (manager.applicationLocales != wanted) manager.applicationLocales = wanted
     }
+}
+
+/**
+ * A ComponentActivity does not apply AppCompat locales. On 26–32 scope the override to the UI,
+ * retaining the activity in the context chain and never mutating system resources. Reading the
+ * stored value also works on a fresh process, before the user opens preferences again.
+ */
+@Composable
+fun ProvideAppLanguage(settings: SettingsRepository, content: @Composable () -> Unit) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        content()
+        return
+    }
+    // Mount the graph on the first composition even if storage never answers. Delaying just the
+    // host can lose saved navigation state and singleTop intents during activity restoration.
+    val language by produceState(AppLanguage.SYSTEM, settings) {
+        flow { emitAll(settings.observe()) }
+            .retryWhen { failure, _ ->
+                if (failure !is Exception || failure is CancellationException) return@retryWhen false
+                delay(1_000)
+                true
+            }
+            .collect { value = it.language }
+    }
+    val base = LocalContext.current
+    val system = LocalConfiguration.current
+    val context = remember(base, system, language) {
+        val locale = language.toLocales()[0]
+        if (locale == null) base else ContextThemeWrapper(base, 0).apply {
+            applyOverrideConfiguration(Configuration().apply { setLocale(locale) })
+        }
+    }
+    val configuration = if (context === base) system else context.resources.configuration
+    val rtl = configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+    CompositionLocalProvider(
+        LocalContext provides context,
+        LocalResources provides context.resources,
+        LocalConfiguration provides configuration,
+        LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
+        content = content,
+    )
 }
 
 /** The app's own locales for [this]: empty for the system language. */
