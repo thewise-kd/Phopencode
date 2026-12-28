@@ -73,6 +73,19 @@ class KeyParity(TempRepoCase):
         )
         self.assert_clean()
 
+    def test_literal_percentage_dimensions_and_ranges(self):
+        for en, tr in (
+            ('Size: 50% x 100%', 'Boyut: %50 x %100'),
+            ('Size: 50% X 100%', 'Boyut: 50% X 100%'),
+            ('Size: 12.5%x80%', 'Boyut: %12,5 × %80'),
+            ('Battery: 20% - 80%', 'Pil: %20 - %80'),
+            ('Battery: 20% - 80%', 'Pil: 20% - 80%'),
+            ('Progress (100% (download complete))', 'İlerleme (%100 (indirme tamamlandı))'),
+        ):
+            with self.subTest(en=en, tr=tr):
+                self.write_pair(resources(string('chat_form_item', en)), resources(string('chat_form_item', tr)))
+                self.assert_clean()
+
     def test_mixed_format_attributes_keep_real_arguments_and_percent_escapes(self):
         for en, tr, matches in (
             ('Count: %d', 'Sayı: %d', True),
@@ -89,6 +102,14 @@ class KeyParity(TempRepoCase):
             ('2025% (dUSD', '2025', False),
             ('2025% (dUSD', '2025% (d USD', True),
             ('2025% (dUSD (net)', '2025 (net)', False),
+            ('Change (2025% (dUSD net)', 'Değişim (2025)', False),
+            ('Change (2025% (dUSD net)', 'Değişim (2025%1$ (dUSD net)', True),
+            ('CPU0% dMHz', 'CPU0', False),
+            ('CPU0% dMHz', 'CPU0%1$ dMHz', True),
+            ('CPU0% xMHz', 'CPU0%1$ xMHz', True),
+            ('50% x 100%%', '50%1$ x 100%%', True),
+            ('50% x 100%2$d', '50%1$ x 100%2$d', True),
+            ('20%-3% %1$d', '20%% %1$d', True),
             ('Latency: % dms', 'Gecikme: % d ms', True),
             ('Latency: % dms', 'Gecikme', False),
             ('Latency', 'Gecikme: % dms', False),
@@ -145,6 +166,16 @@ class KeyParity(TempRepoCase):
                 self.assert_clean()
                 self.write_pair(resources(string('chat_form_item', 'Value')), implicit)
                 self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
+    def test_matching_invalid_formats_still_fail(self):
+        for token in ('% 10s', '% .2s', '%1$ s', '%1$+ x', '%1$ .2x', '%1$.2d'):
+            with self.subTest(token=token):
+                both = resources(string('chat_form_item', f'Value: {token}'))
+                self.write_pair(both, both)
+                self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        both = resources(string('chat_form_item', '%1$ 2x %2$ .2f'))
+        self.write_pair(both, both)
+        self.assert_clean()
 
     def test_format_parity_checks_index_conversion_and_count(self):
         for en, tr in (('%1$s', ''), ('', '%d'), ('%1$s', '%2$s'), ('%d', '%s'),
