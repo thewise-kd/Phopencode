@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.CancellationSignal
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -13,6 +14,9 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.LocalDocument
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * Turns a document picked in the system picker into a [LocalDocument]. Reads nothing: it is called
@@ -76,11 +80,11 @@ private val TRUNCATING_MODES = listOf("wt", "rwt")
 
 private class Metadata(val name: String?, val size: Long?)
 
-private fun ContentResolver.metadata(uri: Uri): Metadata {
+private fun ContentResolver.metadata(uri: Uri, signal: CancellationSignal): Metadata {
     var name: String? = null
     var size: Long? = null
     try {
-        query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { row ->
+        query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null, signal)?.use { row ->
             if (row.moveToFirst()) {
                 val nameColumn = row.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeColumn = row.getColumnIndex(OpenableColumns.SIZE)
@@ -106,7 +110,18 @@ private class UriDocument(
     private val uri: Uri,
     private val fallbackName: String,
 ) : LocalDocument {
-    private val metadata by lazy { resolver.metadata(uri) }
+    private val signal = CancellationSignal()
+    private val metadata by lazy { resolver.metadata(uri, signal) }
+
+    // Provider IPC can block, including cancellation itself. Abandon the wait immediately even
+    // if the provider ignores its signal. Only the queue runner may open or transfer bytes.
+    override suspend fun prepareUpload(): Unit = suspendCancellableCoroutine { continuation ->
+        val io = Dispatchers.IO.asExecutor()
+        continuation.invokeOnCancellation { io.execute { signal.cancel() } }
+        io.execute {
+            if (continuation.isActive) continuation.resumeWith(runCatching { metadata; Unit })
+        }
+    }
 
     override val name: String
         get() = documentName(metadata.name, fallbackName)

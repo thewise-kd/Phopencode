@@ -192,10 +192,11 @@ class DefaultViewerPresenter(
             return
         }
         val unchanged = synchronized(lock) {
-            val blocked = model.state.content as? ViewerContent.TooLarge
-            val moreMemory = blocked != null && !blocked.canOpenAnyway && blocked.limitBytes < limits.maxBytes &&
-                blocked.limitBytes < FileSizeLimits.readBudget(availableHeapBytes())
-            val same = provablySame(model.entry, entry) && model.limits == limits && !moreMemory
+            val warning = model.state.content as? ViewerContent.TooLarge
+            val changedCeiling = warning != null && minOf(limits.maxBytes, FileSizeLimits.readBudget(availableHeapBytes())).let { max ->
+                if (warning.canOpenAnyway) max < warning.sizeBytes else max != warning.limitBytes
+            }
+            val same = provablySame(model.entry, entry) && model.limits == limits && !changedCeiling
             if (same) commit(model.copy(busy = false))
             same
         }

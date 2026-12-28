@@ -45,7 +45,10 @@ data class TransferState(
  * document). Implementations hold no open stream between calls.
  */
 interface LocalDocument {
-    /** The display name: an upload's remote file name, and what a download row shows. */
+    /** Resolve any blocking metadata before an upload. Cancellation must abandon a pending query. */
+    suspend fun prepareUpload() = Unit
+
+    /** The display name used as the remote file name after [prepareUpload]. */
     val name: String
 
     /** Null when the provider does not tell. */
@@ -101,8 +104,8 @@ sealed interface TransferStatus {
 
 /**
  * @property directory The project's folder the job works in.
- * @property remotePath The file on the server: the upload's target or the download's source.
- * @property localName The local document's name.
+ * @property remotePath The upload's folder until its name is known, then the target; a download's source.
+ * @property localName The upload's display name (a placeholder until resolved), or the download's source name.
  * @property totalBytes Null until known.
  * @property serverProfileId The server profile this job was queued on; null when queued without a
  *   connection binding.

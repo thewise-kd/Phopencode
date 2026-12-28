@@ -761,17 +761,37 @@ class DefaultViewerPresenterTest {
         runCurrent()
         val text = ViewerContent.Text(file.content.decodeToString())
         assertEquals(text, viewer.state.value.content)
-        for (available in listOf(127 * mib, 64 * mib)) {
+        for (available in listOf(127 * mib, 64 * mib, 160 * mib)) {
             heap = available
             viewer.onIntent(ViewerIntent.Refresh)
             runCurrent()
             assertEquals(text, viewer.state.value.content)
         }
         assertEquals(listOf("read $ROOT $PATH ${8 * mib}"), file.reads)
+        heap = 64 * mib
         file.statSize = 7 * mib
         viewer.onIntent(ViewerIntent.Refresh)
         runCurrent()
         assertEquals(ViewerContent.TooLarge(7 * mib, 4 * mib, false), viewer.state.value.content)
+    }
+
+    @Test
+    fun `refresh withdraws open anyway when the budget falls and restores it on recovery`() = runTest {
+        val mib = 1L shl 20
+        var heap = 64 * mib
+        file.statSize = 2 * mib
+        val viewer = DefaultViewerPresenter(ROOT, PATH, null, file, backgroundScope, availableHeapBytes = { heap })
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(2 * mib, mib, true), viewer.state.value.content)
+        heap = 16 * mib
+        viewer.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(2 * mib, mib, false), viewer.state.value.content)
+        heap = 64 * mib
+        viewer.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(2 * mib, mib, true), viewer.state.value.content)
+        assertTrue(file.reads.isEmpty())
     }
 
     @Test

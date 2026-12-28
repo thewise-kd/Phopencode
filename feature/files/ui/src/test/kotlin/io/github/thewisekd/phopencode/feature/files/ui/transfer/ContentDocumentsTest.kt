@@ -17,11 +17,18 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 private const val AUTHORITY = "phopencode.test.documents"
 
@@ -37,6 +44,7 @@ class TestDocumentsProvider : ContentProvider() {
         sortOrder: String?,
     ): Cursor {
         queries++
+        onQuery?.invoke()
         val columns = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
         val cursor = MatrixCursor(columns)
         val entry = names[uri.lastPathSegment] ?: return cursor
@@ -68,6 +76,7 @@ class TestDocumentsProvider : ContentProvider() {
     companion object {
         lateinit var directory: File
         var queries = 0
+        var onQuery: (() -> Unit)? = null
 
         /** Modes refused with IllegalArgumentException and with FileNotFoundException. */
         val rejectedModes = mutableSetOf<String>()
@@ -106,13 +115,41 @@ class ContentDocumentsTest {
     private fun uri(segment: String): Uri = Uri.parse("content://$AUTHORITY/doc/$segment")
 
     @Test
+    fun `cancelling upload metadata stops waiting even if the provider ignores cancellation`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val caller = Thread.currentThread()
+        TestDocumentsProvider.onQuery = {
+            check(Thread.currentThread() !== caller)
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            returned.countDown()
+        }
+        try {
+            val document = documents.open(uri("slow"), fallbackName = "upload", forWriting = false)
+            val job = launch(start = CoroutineStart.UNDISPATCHED) { document.prepareUpload() }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            withTimeout(5_000) { job.cancelAndJoin() }
+            assertTrue(job.isCancelled)
+            assertEquals(1L, returned.count)
+        } finally {
+            TestDocumentsProvider.onQuery = null
+            release.countDown()
+            assertTrue(returned.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun `the name and size come from the provider`() {
         TestDocumentsProvider.names["1"] = "rapor.pdf" to 12L
 
         val document = documents.open(uri("1"), fallbackName = "upload", forWriting = false)
+        runBlocking { document.prepareUpload() }
 
         assertEquals("rapor.pdf", document.name)
         assertEquals(12L, document.sizeBytes)
+        assertEquals(1, TestDocumentsProvider.queries)
     }
 
     @Test

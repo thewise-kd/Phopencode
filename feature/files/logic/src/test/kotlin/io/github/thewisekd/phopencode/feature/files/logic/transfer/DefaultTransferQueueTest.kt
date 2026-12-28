@@ -72,9 +72,8 @@ class DefaultTransferQueueTest {
                     id = id,
                     direction = TransferDirection.Upload,
                     directory = ROOT,
-                    remotePath = "$ROOT/docs/a.txt",
-                    localName = "a.txt",
-                    totalBytes = 5,
+                    remotePath = "$ROOT/docs",
+                    localName = "… ${id.value}",
                     status = TransferStatus.Running,
                     serverProfileId = ServerProfileId("test"),
                     connectionGeneration = 1,
@@ -192,10 +191,10 @@ class DefaultTransferQueueTest {
         val transfers = FakeTransfers()
         val queue = queue(transfers)
 
-        val id = queue.upload("/", "/", FakeDocument("a.txt"))
-
-        assertEquals("/a.txt", queue.job(id).remotePath)
+        val id = queue.upload(ROOT, "/", FakeDocument("a.txt"))
         val trailing = queue.upload(ROOT, "$ROOT/docs/", FakeDocument("b.txt"))
+        runCurrent()
+        assertEquals("/a.txt", queue.job(id).remotePath)
         assertEquals("$ROOT/docs/b.txt", queue.job(trailing).remotePath)
     }
 
@@ -956,7 +955,12 @@ class DefaultTransferQueueTest {
         val queue = testQueue(transfers, backgroundScope, StandardTestDispatcher(cleanup))
         queue.upload(ROOT, ROOT, FakeDocument("running", utf8("data")))
         val target = FakeDocument("target")
-        queue.download(ROOT, "$ROOT/data", target)
+        queue.download(ROOT, "$ROOT/data", object : LocalDocument by target {
+            override fun delete(): Boolean {
+                assertTrue(queue.documentsInUse.value)
+                return target.delete()
+            }
+        })
         runCurrent()
         queue.cancelAll()
         runCurrent()
@@ -971,60 +975,79 @@ class DefaultTransferQueueTest {
     }
 
     @Test
-    fun `ready uploads start immediately and cancel all during metadata rejects the rest of that selection`() = runTest {
-        val transfers = FakeTransfers().apply { gate = CompletableDeferred() }
-        val states = MutableStateFlow<ConnectionState>(connectedState(ServerProfileId("a"), 1))
-        val metadata = ArrayDeque<Runnable>()
-        val queue = DefaultTransferQueue(
-            transfers, CoroutineScope(backgroundScope.coroutineContext + inline()), inline(), states,
-            metadataExecutor = { metadata.addLast(it) },
-        )
+    fun `metadata runs in FIFO order and cancel all keeps cancelled rows without querying the tail`() = runTest {
+        val transfers = FakeTransfers()
+        val queue = queue(transfers)
+        val gate = CompletableDeferred<Unit>()
+        var lookupCancelled = false
         val slow = object : LocalDocument by FakeDocument("slow", utf8("private")) {
-            override val name: String get() {
-                assertEquals(listOf("$ROOT/first" to false), transfers.uploads)
-                queue.cancelAll()
-                assertTrue(queue.documentsInUse.value)
-                transfers.gate = null
-                return "slow"
+            override suspend fun prepareUpload() {
+                assertEquals(listOf("$ROOT/first" to false, "$ROOT/second" to false), transfers.uploads)
+                try {
+                    gate.await()
+                } finally {
+                    lookupCancelled = true
+                }
             }
         }
+        var lookups = 0
         val untouched = object : LocalDocument by FakeDocument("last") {
-            override val name: String get() = error("must not resolve a cancelled selection")
+            override suspend fun prepareUpload() { lookups++ }
+            override val name: String get() { lookups++; return "last" }
+            override val sizeBytes: Long get() { lookups++; return 1L }
         }
-        val ids = queue.uploadAll(ROOT, ROOT, listOf(FakeDocument("first", utf8("data")), slow, untouched))
+        val ids = queue.uploadAll(ROOT, ROOT, listOf(FakeDocument("first"), FakeDocument("second"), slow, untouched))
+        assertEquals(ids, queue.jobs.value.map { it.id })
+        assertEquals(TransferStatus.Queued, queue.status(ids.last()))
         assertTrue(queue.documentsInUse.value)
         assertTrue(transfers.calls.isEmpty())
-        metadata.removeFirst().run()
         runCurrent()
-        assertEquals(TransferStatus.Cancelled, queue.status(ids.first()))
-        assertEquals(TransferStatus.Cancelled, queue.status(ids[1]))
-        assertEquals(listOf("$ROOT/first" to false), transfers.uploads)
+        assertEquals(TransferStatus.Running, queue.status(ids[2]))
+        queue.cancelAll()
+        runCurrent()
+        assertTrue(lookupCancelled)
+        assertEquals(TransferStatus.Done, queue.status(ids[0]))
+        assertEquals(TransferStatus.Done, queue.status(ids[1]))
+        assertEquals(TransferStatus.Cancelled, queue.status(ids[2]))
+        assertEquals(TransferStatus.Cancelled, queue.status(ids[3]))
+        assertEquals(0, lookups)
         assertFalse(queue.documentsInUse.value)
 
         val fresh = queue.upload(ROOT, ROOT, FakeDocument("fresh", utf8("ok")))
-        metadata.removeFirst().run()
+        runCurrent()
         assertEquals(TransferStatus.Done, queue.status(fresh))
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("$ROOT/first", "$ROOT/second", "$ROOT/fresh"), transfers.uploads.map { it.first })
     }
 
     @Test
-    fun `cancel all during download metadata holds the grant until deletion finishes`() = runTest {
+    fun `cancel a queued download during a slow upload query deletes immediately without consulting metadata`() = runTest {
         val cleanup = TestCoroutineScheduler()
         val transfers = FakeTransfers()
         val queue = testQueue(transfers, backgroundScope, StandardTestDispatcher(cleanup))
+        val gate = CompletableDeferred<Unit>()
+        val waiting = queue.upload(ROOT, ROOT, object : LocalDocument by FakeDocument("slow") {
+            override suspend fun prepareUpload() = gate.await()
+        })
+        runCurrent()
         val target = FakeDocument("target")
         val slow = object : LocalDocument by target {
-            override val name: String get() {
-                queue.cancelAll()
-                assertTrue(queue.documentsInUse.value)
-                return target.name
-            }
+            override val name: String get() = error("downloads do not need metadata")
+            override val sizeBytes: Long get() = error("downloads do not need metadata")
         }
         val id = queue.download(ROOT, "$ROOT/data", slow)
-        runCurrent()
+        assertEquals(TransferStatus.Queued, queue.status(id))
+        queue.cancel(id)
         assertEquals(TransferStatus.Cancelled, queue.status(id))
         assertTrue(transfers.calls.isEmpty())
         assertTrue(queue.documentsInUse.value)
         assertFalse(target.deleted)
+        cleanup.runCurrent()
+        assertEquals(TransferStatus.Running, queue.status(waiting))
+        assertEquals(listOf("delete"), target.events)
+        queue.cancel(waiting)
+        runCurrent()
         cleanup.runCurrent()
         assertEquals(listOf("delete"), target.events)
         assertFalse(queue.documentsInUse.value)
@@ -1033,8 +1056,8 @@ class DefaultTransferQueueTest {
     @Test
     fun `provider metadata lookup does not lock out cancellation`() = runTest {
         val queue = queue(FakeTransfers())
-        val running = queue.upload(ROOT, ROOT, FakeDocument("one"))
-        val queued = queue.upload(ROOT, ROOT, FakeDocument("two"))
+        lateinit var running: TransferId
+        lateinit var queued: TransferId
         fun cancelFromAnotherThread(id: TransferId) {
             val cancelled = FutureTask { queue.cancel(id) }
             thread(isDaemon = true) { cancelled.run() }
@@ -1050,10 +1073,39 @@ class DefaultTransferQueueTest {
                 return 0L
             }
         }
-        queue.upload(ROOT, ROOT, document)
+        running = queue.upload(ROOT, ROOT, document)
+        queued = queue.upload(ROOT, ROOT, FakeDocument("two"))
         runCurrent()
         assertEquals(TransferStatus.Cancelled, queue.status(queued))
         assertEquals(TransferStatus.Cancelled, queue.status(running))
+    }
+
+    @Test
+    fun `switching servers cancels the active lookup and skips the entire stale tail`() = runTest {
+        val states = MutableStateFlow<ConnectionState>(connectedState(ServerProfileId("a"), 1))
+        val transfers = FakeTransfers()
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), states)
+        val gate = CompletableDeferred<Unit>()
+        var lookups = 0
+        val document = object : LocalDocument by FakeDocument("from-a") {
+            override suspend fun prepareUpload() {
+                lookups++
+                gate.await()
+            }
+        }
+        queue.uploadAll(ROOT, ROOT, listOf(document, document))
+        runCurrent()
+        assertEquals(1, lookups)
+        states.value = connectedState(ServerProfileId("b"), 2)
+        val fresh = queue.upload(ROOT, ROOT, FakeDocument("from-b"))
+        runCurrent()
+        assertEquals(TransferStatus.Done, queue.status(fresh))
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, lookups)
+        assertEquals(listOf("$ROOT/from-b" to false), transfers.uploads)
+        assertEquals(listOf(fresh), queue.jobs.value.map { it.id })
+        assertFalse(queue.documentsInUse.value)
     }
 
     @Test
@@ -1068,11 +1120,16 @@ class DefaultTransferQueueTest {
                 return "first"
             }
         }
-        val second = FakeDocument("second", utf8("for-a"))
+        var queries = 0
+        val second = object : LocalDocument by FakeDocument("second", utf8("for-a")) {
+            override suspend fun prepareUpload() { queries++ }
+            override val name: String get() { queries++; return "second" }
+            override val sizeBytes: Long get() { queries++; return 1L }
+        }
         presenter.onIntent(TransferIntent.Upload(listOf(first, second)))
         runCurrent()
         assertTrue(transfers.calls.isEmpty())
-        assertTrue(second.events.isEmpty())
+        assertEquals(0, queries)
         assertTrue(queue.jobs.value.isEmpty())
         assertFalse(queue.documentsInUse.value)
     }
