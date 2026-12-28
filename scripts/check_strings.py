@@ -147,9 +147,10 @@ def format_arguments(text):
     implicit, previous = 0, '0'
     for match in FORMAT_SPECIFIER.finditer(text):
         explicit, flags, conversion = match.groups()
-        # A space followed by a word in prose ("100% complete") isn't an
-        # implicit conversion. A genuine space flag such as "% d" still counts.
-        if not explicit and flags == ' ' and text[match.end():match.end() + 1].isalpha():
+        # Only a percentage attached to a number suggests prose, including
+        # a parenthesized status. A space flag can precede a unit, as in % dms.
+        if (not explicit and flags in (' ', ' (') and match.start() and text[match.start() - 1].isdigit()
+                and text[match.end():match.end() + 1].isalpha()):
             invalid_escape = True
             continue
         if conversion in ('%', 'n'):

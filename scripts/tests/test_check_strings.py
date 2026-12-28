@@ -77,16 +77,22 @@ class KeyParity(TempRepoCase):
         for en, tr, matches in (
             ('Count: %d', 'Sayı: %d', True),
             ('Count: %d', 'Sayı', False),
+            ('100% (complete)', '%100 (tamamlandı)', True),
+            ('Latency: % dms', 'Gecikme: % d ms', True),
+            ('Latency: % dms', 'Gecikme', False),
             ('%-3%%1$d', 'Hazır', False),
+            ('%-3%%1$d', '%1$d', True),
             ('%%1$d', 'Hazır', True),
         ):
-            with self.subTest(en=en, tr=tr):
-                self.write_pair(resources(string('chat_form_item', en, ' formatted="false"')),
-                                resources(string('chat_form_item', tr)))
-                if matches:
-                    self.assert_clean()
-                else:
-                    self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+            disabled = ' formatted="false"'
+            for en_flag, tr_flag in ((disabled, ''), ('', disabled)):
+                with self.subTest(en=en, tr=tr, en_flag=en_flag):
+                    self.write_pair(resources(string('chat_form_item', en, en_flag)),
+                                    resources(string('chat_form_item', tr, tr_flag)))
+                    if matches:
+                        self.assert_clean()
+                    else:
+                        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
 
     def test_missing_quantity_uses_other_format(self):
         def plural(items):
@@ -110,6 +116,8 @@ class KeyParity(TempRepoCase):
         self.write_pair(unchecked('%1$s'), unchecked('%1$d'))
         self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
         self.write_pair(unchecked('Ready'), unchecked('%-3%%1$d'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(unchecked('Count: %1$d'), unchecked('Sayı'))
         self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
 
     def test_format_parity_checks_index_conversion_and_count(self):

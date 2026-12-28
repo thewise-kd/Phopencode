@@ -487,11 +487,19 @@ def find_assignments(text, path, workflow_run=False):
             if close != -1:
                 value = text[end + 1:close]
                 end = close + 3
-        word_ended = QUOTED_WORD_END.match(text, end) is not None
+        opening = match.start(2 if double_quoted else 3) - 1
+        shell_equals = re.fullmatch(r'=(?:\\\r?\n)*', text[match.end(1):opening])
+        if shell_script and shell_equals:
+            # Shell punctuation such as '/' is part of the word, unlike prose.
+            word_ended = shell_word_ended(text, end)
+            if not word_ended and REFERENCE_WORD.match(text, opening):
+                continue
+        else:
+            word_ended = QUOTED_WORD_END.match(text, end) is not None
         computed = (
             double_quoted
             and may_hold_shell(path) and (shell_script or keyword.isupper())
-            and re.fullmatch(r'=(?:\\\r?\n)*"', text[match.end(1):match.start(2)])
+            and shell_equals
             and (is_command_substitution(text, match.start(2), '"')
                  or (shell_script and POSITIONAL_PARAMETER.fullmatch(value) and shell_word_ended(text, end)))
         )
