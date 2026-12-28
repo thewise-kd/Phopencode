@@ -27,6 +27,8 @@ import io.github.thewisekd.phopencode.feature.files.logic.transfer.DefaultTransf
 import io.github.thewisekd.phopencode.feature.files.logic.tree.DefaultTreePresenter
 import io.github.thewisekd.phopencode.feature.files.logic.viewer.DefaultViewerPresenter
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.flow.map
 import org.koin.core.module.Module
 import org.koin.dsl.module
@@ -68,6 +70,7 @@ val filesModule: Module = module {
             transfers = get<ConnectionFileService>(),
             scope = get<TransferQueueScope>().scope,
             connectionState = get<ConnectionManager>().state,
+            metadataExecutor = Dispatchers.IO.limitedParallelism(1).asExecutor(),
         )
     }
 

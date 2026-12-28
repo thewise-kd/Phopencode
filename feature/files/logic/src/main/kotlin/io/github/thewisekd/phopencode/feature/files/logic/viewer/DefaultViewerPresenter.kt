@@ -182,7 +182,7 @@ class DefaultViewerPresenter(
 
     /** A refresh re-evaluates unchanged files too when the configured limits change. */
     private suspend fun check() {
-        val limits = currentLimits()
+        val limits = configuredLimits()
         val entry = try {
             files.stat(directory, path)
         } catch (e: CancellationException) {
@@ -192,7 +192,10 @@ class DefaultViewerPresenter(
             return
         }
         val unchanged = synchronized(lock) {
-            val same = provablySame(model.entry, entry) && model.limits == limits
+            val blocked = model.state.content as? ViewerContent.TooLarge
+            val moreMemory = blocked != null && !blocked.canOpenAnyway && blocked.limitBytes < limits.maxBytes &&
+                blocked.limitBytes < FileSizeLimits.readBudget(availableHeapBytes())
+            val same = provablySame(model.entry, entry) && model.limits == limits && !moreMemory
             if (same) commit(model.copy(busy = false))
             same
         }
@@ -201,23 +204,19 @@ class DefaultViewerPresenter(
 
     /** Stats the file unless [entry] is given, then reads what the limits allow. */
     private suspend fun load(entry: FileEntry?, resolvedLimits: Limits? = null) {
-        val limits = resolvedLimits ?: currentLimits()
+        val limits = resolvedLimits ?: configuredLimits()
         var stat: FileEntry? = entry
         val result = try {
             val known = stat ?: files.stat(directory, path).also { stat = it }
-            Result.success(content(known, limits))
+            // Cache only the configured thresholds. A loaded file itself reduces available heap.
+            val max = minOf(limits.maxBytes, FileSizeLimits.readBudget(availableHeapBytes()))
+            Result.success(content(known, Limits(minOf(limits.warnBytes, max), max)))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
         finish(stat, limits, result)
-    }
-
-    private suspend fun currentLimits(): Limits {
-        val configured = configuredLimits()
-        val max = minOf(configured.maxBytes, FileSizeLimits.readBudget(availableHeapBytes()))
-        return Limits(minOf(configured.warnBytes, max), max)
     }
 
     private suspend fun configuredLimits(): Limits {

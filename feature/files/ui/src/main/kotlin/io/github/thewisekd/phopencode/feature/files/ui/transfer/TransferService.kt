@@ -55,6 +55,7 @@ class TransferService : Service() {
         if (intent?.action == ACTION_CANCEL) queue.cancelAll()
         val summary = summarize(queue.jobs.value)
         if (!goForeground(summary)) {
+            stopFollowing()
             // Refused: stop at once, since running on would leave the foreground-start deadline
             // pending. Grants go back now only if no job needs them.
             if (summary == null && !queue.documentsInUse.value) releaseTransferGrants(contentResolver)
@@ -70,14 +71,20 @@ class TransferService : Service() {
      * start came last. Grants still held go back at the next idle stop.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
+        stopFollowing()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
+        stopFollowing()
+        super.onDestroy()
+    }
+
+    /** stopSelf does not destroy the service immediately: prevent late notification reposts. */
+    private fun stopFollowing() {
         scope?.cancel()
         scope = null
-        super.onDestroy()
     }
 
     private fun follow() {
@@ -116,6 +123,7 @@ class TransferService : Service() {
 
     /** The queue is idle: no job needs a picked document any more, so their grants go back too. */
     private fun stopIdle() {
+        stopFollowing()
         releaseTransferGrants(contentResolver)
         stop()
     }

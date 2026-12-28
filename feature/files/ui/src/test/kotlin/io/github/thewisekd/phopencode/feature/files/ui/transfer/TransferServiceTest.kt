@@ -222,6 +222,10 @@ class TransferServiceTest {
         val controller = started()
         queue.jobs.value = emptyList()
         idle()
+        val preparing = assertNotNull(shown())
+        assertEquals("Preparing transfers", preparing.title())
+        assertTrue(preparing.actions.isNullOrEmpty())
+        assertEquals(null, preparing.text())
         controller.withIntent(TransferService.cancelIntent(context)).startCommand(0, 2)
         idle()
 
@@ -231,6 +235,31 @@ class TransferServiceTest {
         idle()
         assertTrue(shadowOf(controller.get()).isStoppedBySelf)
         assertTrue(context.contentResolver.persistedUriPermissions.isEmpty())
+    }
+
+    @Test
+    fun `a cleanup-only start follows grant use until cleanup ends`() {
+        val document = Uri.parse("content://test.documents/doc/1")
+        context.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        queue.documentsInUse.value = true
+        val service = started().get()
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        assertEquals(listOf(document), context.contentResolver.persistedUriPermissions.map { it.uri })
+
+        queue.documentsInUse.value = false
+        idle()
+        assertTrue(context.contentResolver.persistedUriPermissions.isEmpty())
+        assertTrue(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    fun `refused promotion keeps grants for hidden cleanup`() {
+        val document = Uri.parse("content://test.documents/doc/1")
+        context.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        queue.documentsInUse.value = true
+        val service = refused().get()
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertEquals(listOf(document), context.contentResolver.persistedUriPermissions.map { it.uri })
     }
 
     @Test
@@ -256,6 +285,23 @@ class TransferServiceTest {
         assertTrue(shadowOf(service).isStoppedBySelf)
         assertEquals(null, shown(), "a notification without the foreground")
         assertEquals(listOf(document), context.contentResolver.persistedUriPermissions.map { it.uri })
+    }
+
+    @Test
+    fun `timeout stops pending notification updates and a later start follows again`() {
+        queue.jobs.value = listOf(UPLOADING)
+        queue.documentsInUse.value = true
+        val controller = started()
+        queue.jobs.value = emptyList()
+        controller.get().onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        idle()
+        assertEquals(null, shown())
+
+        controller.startCommand(0, 2)
+        idle()
+        queue.jobs.value = listOf(UPLOADING.copy(bytesDone = 80))
+        idle()
+        assertEquals(80, assertNotNull(shown()).extras.getInt(Notification.EXTRA_PROGRESS))
     }
 
     @Test

@@ -742,6 +742,39 @@ class DefaultViewerPresenterTest {
     }
 
     @Test
+    fun `heap changes retry a heap block but never evict or reread unchanged loaded content`() = runTest {
+        val mib = 1L shl 20
+        val settings = FakeSettingsRepository()
+        settings.setFileSizeLimit(10 * mib)
+        var heap = 64 * mib
+        file.statSize = 6 * mib
+        val viewer = DefaultViewerPresenter(
+            ROOT, PATH, null, file, backgroundScope,
+            fileSizeLimitBytes = settings.observe().map { it.fileSizeLimitBytes },
+            availableHeapBytes = { heap },
+        )
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(6 * mib, 4 * mib, false), viewer.state.value.content)
+
+        heap = 128 * mib
+        viewer.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        val text = ViewerContent.Text(file.content.decodeToString())
+        assertEquals(text, viewer.state.value.content)
+        for (available in listOf(127 * mib, 64 * mib)) {
+            heap = available
+            viewer.onIntent(ViewerIntent.Refresh)
+            runCurrent()
+            assertEquals(text, viewer.state.value.content)
+        }
+        assertEquals(listOf("read $ROOT $PATH ${8 * mib}"), file.reads)
+        file.statSize = 7 * mib
+        viewer.onIntent(ViewerIntent.Refresh)
+        runCurrent()
+        assertEquals(ViewerContent.TooLarge(7 * mib, 4 * mib, false), viewer.state.value.content)
+    }
+
+    @Test
     fun `viewer heap budget limits direct and open anyway reads even with a high setting`() = runTest {
         val mib = 1L shl 20
         val settings = FakeSettingsRepository()
