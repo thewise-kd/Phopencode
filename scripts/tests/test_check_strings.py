@@ -77,12 +77,18 @@ class KeyParity(TempRepoCase):
         for en, tr, matches in (
             ('Count: %d', 'Sayı: %d', True),
             ('Count: %d', 'Sayı', False),
+            ('100% done', '%100 tamamlandı', True),
+            ('50% available', '%50 kullanılabilir', True),
             ('100% (complete)', '%100 (tamamlandı)', True),
+            ('100% (done)', '%100 (tamamlandı)', True),
+            ('100% (download complete)', '%100 (indirme tamamlandı)', True),
+            ('100% (done, saved!)', '%100 (tamamlandı, kaydedildi!)', True),
             ('100 % complete', '%100 tamamlandı', True),
             ('% of total', 'Toplam yüzdesi', True),
             ('% saved', 'Tasarruf', True),
             ('2025% (dUSD', '2025', False),
             ('2025% (dUSD', '2025% (d USD', True),
+            ('2025% (dUSD (net)', '2025 (net)', False),
             ('Latency: % dms', 'Gecikme: % d ms', True),
             ('Latency: % dms', 'Gecikme', False),
             ('Latency', 'Gecikme: % dms', False),
@@ -127,11 +133,24 @@ class KeyParity(TempRepoCase):
         self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
         self.write_pair(unchecked('Count: %1$d'), unchecked('Sayı: %2$d'))
         self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(unchecked('Ready'), unchecked('Hazır %1$ s'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
+    def test_big_integer_space_sign_formats_are_arguments(self):
+        for conversion in ('o', 'x', 'X'):
+            with self.subTest(conversion=conversion):
+                indexed = resources(string('chat_form_item', f'Value: %1$ {conversion}'))
+                implicit = resources(string('chat_form_item', f'Değer: % {conversion}'))
+                self.write_pair(indexed, implicit)
+                self.assert_clean()
+                self.write_pair(resources(string('chat_form_item', 'Value')), implicit)
+                self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
 
     def test_format_parity_checks_index_conversion_and_count(self):
         for en, tr in (('%1$s', ''), ('', '%d'), ('%1$s', '%2$s'), ('%d', '%s'),
                        ('%d %s', '%s %d'), ('%1$s %1$s', '%1$s'), ('%1$tY', '%1$tm'),
                        ('%1$d%%', '%1$d%'), (r'\u00251$s', r'\u00251$d'),
+                       ('Ready', 'Hazır: % 10s'), ('Ready', 'Hazır: % .2s'),
                        ('Ready', 'Hazır %1$q'), ('Ready', 'Hazır %1$2n'), ('Ready', 'Hazır %1$0%'),
                        ('%1$d%%', '%1$d%0%'), ('%1$d%n', '%1$d%2n')):
             with self.subTest(en=en, tr=tr):

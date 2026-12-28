@@ -50,6 +50,9 @@ FORMAT_SPECIFIER = re.compile(
 )
 RESOURCE_ESCAPE = re.compile(r"\\(?:\\|u([0-9a-fA-F]{4}))")
 INDEXED_FORMAT = re.compile(r'%\d+\$')
+PARENTHETICAL_STATUS = re.compile(r'\w[^%()]*\)')
+BIG_INTEGER_BASES = ('o', 'x', 'X')
+SIGNED_CONVERSIONS = ('d', 'e', 'E', 'f', 'g', 'G', 'a', 'A') + BIG_INTEGER_BASES
 
 # The argument index that holds user-visible text in calls that take it by position.
 POSITIONAL_TEXT = {
@@ -140,6 +143,21 @@ def is_shipped(relative_parts):
 # String resources
 
 
+def percentage_prose(match):
+    """Distinguish a literal percentage from an implicit numeric space flag."""
+    text = match.string
+    explicit, flags, conversion = match.groups()
+    if explicit:
+        return False
+    after_number = match.start() > 0 and text[match.start() - 1].isdigit()
+    if flags == ' (':
+        # Require a closed status, not an unclosed numeric format like "2025% (dUSD".
+        return after_number and PARENTHETICAL_STATUS.match(text, match.end()) is not None
+    # Keep "100% done" and "% of total" literal, but count "% dms" and a standalone "% X".
+    return (flags == ' ' and (after_number or conversion in BIG_INTEGER_BASES)
+            and text[match.end():match.end() + 1].isalpha())
+
+
 def format_arguments(text):
     """Resolve Java Formatter's independent implicit, explicit and previous argument indices."""
     arguments = []
@@ -147,15 +165,13 @@ def format_arguments(text):
     implicit, previous = 0, '0'
     for match in FORMAT_SPECIFIER.finditer(text):
         explicit, flags, conversion = match.groups()
-        # The space sign flag requires a signed numeric conversion. Otherwise
-        # "% of total" is prose unless the string establishes a format contract.
-        if ' ' in flags and conversion not in ('d', 'e', 'E', 'f', 'g', 'G', 'a', 'A'):
-            if explicit:
+        # An index, width or precision rules out prose such as "% saved".
+        if ' ' in flags and conversion not in SIGNED_CONVERSIONS:
+            if explicit or any(char.isdigit() for char in flags):
                 return None
             invalid_escape = True
             continue
-        if (not explicit and flags == ' (' and match.start() and text[match.start() - 1].isdigit()
-                and re.match(r'\w+\)', text[match.end():])):
+        if percentage_prose(match):
             invalid_escape = True
             continue
         if conversion in ('%', 'n'):
