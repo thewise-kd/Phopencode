@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.ViewModel
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavDeepLinkRequest
@@ -85,7 +86,28 @@ internal fun NavController.matchingDeepLink(intent: Intent): NavDeepLinkRequest?
 /** Survives a locale-driven recreation between the completed wipe and the navigation event. */
 class GuideReset {
     internal val pending = MutableStateFlow(false)
-    internal var deferredLink: Uri? = null
+}
+
+/** Keeps the latest tap through recreation, only for the activity that received it. */
+internal class DeferredNotification : ViewModel() {
+    var uri: Uri? = null
+}
+
+/** Wait for the server list so the notification cannot cover a retry prompt or the post-wipe guide. */
+@Composable
+internal fun DeliverDeferredNotification(
+    navController: NavHostController,
+    reset: GuideReset,
+    notification: DeferredNotification,
+) {
+    LaunchedEffect(navController, reset, notification) {
+        navController.currentBackStackEntryFlow.collect {
+            val uri = notification.uri ?: return@collect
+            if (reset.pending.value || !navController.showsServerListAlone()) return@collect
+            notification.uri = null
+            navController.openDeepLink(Intent(Intent.ACTION_VIEW, uri))
+        }
+    }
 }
 
 /**
@@ -104,17 +126,6 @@ class GuideReset {
 @Composable
 fun OpenGuideOnFirstLaunch(navController: NavHostController, settings: SettingsRepository, reset: GuideReset? = null) {
     var decided by rememberSaveable { mutableStateOf(false) }
-    // Do not cover a retry prompt or race the post-wipe guide. Only the latest notification
-    // URI is needed, and only in memory through a possible locale-driven recreation.
-    LaunchedEffect(navController, reset) {
-        if (reset == null) return@LaunchedEffect
-        navController.currentBackStackEntryFlow.collect {
-            val uri = reset.deferredLink ?: return@collect
-            if (reset.pending.value || !navController.showsServerListAlone()) return@collect
-            reset.deferredLink = null
-            navController.openDeepLink(Intent(Intent.ACTION_VIEW, uri))
-        }
-    }
     if (!decided) {
         LaunchedEffect(navController, settings, reset) {
             if (reset?.pending?.value == true) return@LaunchedEffect

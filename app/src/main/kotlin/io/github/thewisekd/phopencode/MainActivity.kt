@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,6 +35,8 @@ import io.github.thewisekd.phopencode.keepalive.AskForKeepAliveNotifications
 import io.github.thewisekd.phopencode.keepalive.KeepAliveConnection
 import io.github.thewisekd.phopencode.keepalive.NotificationAsks
 import io.github.thewisekd.phopencode.navigation.AppNavHost
+import io.github.thewisekd.phopencode.navigation.DeferredNotification
+import io.github.thewisekd.phopencode.navigation.DeliverDeferredNotification
 import io.github.thewisekd.phopencode.navigation.GuideReset
 import io.github.thewisekd.phopencode.navigation.OpenGuideOnFirstLaunch
 import io.github.thewisekd.phopencode.navigation.matchingDeepLink
@@ -72,6 +75,7 @@ import org.koin.android.ext.android.inject
 class MainActivity : ComponentActivity() {
     private val settings: SettingsRepository by inject()
     private val guideReset: GuideReset by inject()
+    private val notification by viewModels<DeferredNotification>()
     private val keepAliveConnection: KeepAliveConnection by inject()
     private val notificationAsks: NotificationAsks by inject()
     private val restore: RestoreConnection by inject()
@@ -87,11 +91,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) {
-            // A deferred tap belongs to the previous task unless wipe recovery is still due.
-            if (!guideReset.pending.value) guideReset.deferredLink = null
-            intent?.let(::startsOwnTask)
-        }
+        if (savedInstanceState == null) intent?.let(::startsOwnTask)
         keptProfile = savedInstanceState?.getString(RestoreConnection.SAVED_PROFILE_KEY)?.let(::ServerProfileId)
         restore.activityCreated(keptProfile)
         // Main.immediate: the current state is taken before onCreate returns.
@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
                         navController = navController,
                     )
+                    DeliverDeferredNotification(navController, guideReset, notification)
                     OpenGuideOnFirstLaunch(navController, settings, guideReset)
                     LeaveFailedRestore(restore, navController)
                 }
@@ -139,10 +140,10 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         val nav = navController
         // Coalesce repeat taps until the existing notification is delivered after recovery.
-        if (intent.data != null && (guideReset.deferredLink != null || guideReset.pending.value || nav?.deletingAppData() == true)) {
+        if (intent.data != null && (notification.uri != null || guideReset.pending.value || nav?.deletingAppData() == true)) {
             // Before the recreated host mounts, only accept the known notification URI.
             val matches = if (nav == null) intent.dataString == DeepLinks.PENDING else nav.matchingDeepLink(intent) != null
-            if (matches) guideReset.deferredLink = intent.data
+            if (matches) notification.uri = intent.data
             return
         }
         setIntent(intent)

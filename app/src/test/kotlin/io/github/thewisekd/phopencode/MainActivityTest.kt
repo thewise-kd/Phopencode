@@ -315,17 +315,16 @@ class MainActivityTest {
     }
 
     @Test
+    @Config(qualifiers = "en")
     fun `a fresh notification task discards a link abandoned by the previous task`() {
-        storeGuide(seen = true)
-        GlobalContext.get().get<GuideReset>().deferredLink = Uri.parse(DeepLinks.PENDING)
+        withWipeGuide { /* Close the owner without dismissing the guide. */ }
         ActivityScenario.launch<MainActivity>(view(DeepLinks.PENDING)).use { scenario ->
             compose.waitForIdle()
+            popPendingToServers(scenario)
             scenario.onActivity { assertNotNull(it.navController).navigate(ConnectRoute.Keys) }
             compose.waitForIdle()
+            deliver(scenario, DeepLinks.PENDING)
             scenario.onActivity {
-                val initial = it.intent
-                InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(DeepLinks.PENDING))
-                it.intent = initial
                 val nav = assertNotNull(it.navController)
                 assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
                 assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.Keys>())
@@ -334,15 +333,72 @@ class MainActivityTest {
     }
 
     @Test
-    @Config(qualifiers = "en")
-    fun `a single notification during a wipe survives guide recreation`() = checkWipeNotification(repeatTap = false)
+    fun `a fresh launcher can handle the pending guide but not another activity's queued tap`() {
+        storeGuide(seen = true)
+        val reset = GlobalContext.get().get<GuideReset>()
+        val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ActivityScenario.launch<MainActivity>(intent).use { owner ->
+            compose.waitForIdle()
+            owner.onActivity { assertNotNull(it.navController).navigate(ConnectRoute.Keys) }
+            compose.waitForIdle()
+            reset.pending.value = true
+            deliver(owner, DeepLinks.PENDING)
+            assertTrue(reset.pending.value)
+            launch { other ->
+                dismissGuide(other)
+                assertServersAlone(other)
+            }
+            owner.onActivity { assertNotNull(it.navController).popBackStack() }
+            compose.waitForIdle()
+            popPendingToServers(owner)
+        }
+    }
 
     @Test
     @Config(qualifiers = "en")
-    fun `notification taps during a wipe and its guide open Pending only once after the guide`() =
-        checkWipeNotification(repeatTap = true)
+    fun `another live activity cannot clear or consume the wipe guide owner's notification`() {
+        withWipeGuide { owner ->
+            val intent = view(DeepLinks.PENDING).addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            ActivityScenario.launch<MainActivity>(intent).use { other ->
+                compose.waitForIdle()
+                popPendingToServers(other)
+            }
+            dismissGuide(owner)
+            popPendingToServers(owner)
+        }
+    }
 
-    private fun checkWipeNotification(repeatTap: Boolean) {
+    @Test
+    @Config(qualifiers = "en")
+    fun `a single notification during a wipe survives guide recreation`() {
+        withWipeGuide { scenario ->
+            scenario.recreate()
+            compose.waitForIdle()
+            dismissGuide(scenario)
+            popPendingToServers(scenario)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun `notification taps during a wipe and its guide open Pending only once after the guide`() {
+        withWipeGuide { scenario ->
+            deliver(scenario, DeepLinks.PENDING)
+            dismissGuide(scenario)
+            popPendingToServers(scenario)
+        }
+    }
+
+    private fun deliver(scenario: ActivityScenario<MainActivity>, uri: String) {
+        scenario.onActivity {
+            val initial = it.intent
+            InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(uri))
+            it.intent = initial
+        }
+        compose.waitForIdle()
+    }
+
+    private fun withWipeGuide(block: (ActivityScenario<MainActivity>) -> Unit) {
         val reset = GlobalContext.get().get<GuideReset>()
         val gate = CompletableDeferred<Unit>()
         val settings = WipingSettingsRepository(ThemeSettingsFake(AppSettings(guideSeen = true)), reset) { gate.await() }
@@ -352,40 +408,46 @@ class MainActivityTest {
             compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
             compose.onNodeWithText("Delete").performClick()
             compose.waitForIdle()
-            fun deliver(uri: String) {
-                scenario.onActivity {
-                    val initial = it.intent
-                    InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, view(uri))
-                    it.intent = initial
-                }
-                compose.waitForIdle()
-            }
             for (uri in listOf(DeepLinks.PENDING, "phopencode://unknown")) {
-                deliver(uri)
+                deliver(scenario, uri)
                 scenario.onActivity {
                     assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<SettingsRoute.Preferences>())
                 }
             }
-            assertEquals(Uri.parse(DeepLinks.PENDING), reset.deferredLink)
             gate.complete(Unit)
             compose.waitForIdle()
-            if (repeatTap) deliver(DeepLinks.PENDING) else scenario.recreate()
-            compose.waitForIdle()
-            scenario.onActivity {
-                val nav = assertNotNull(it.navController)
-                assertTrue(assertNotNull(nav.currentDestination).hasRoute<SettingsRoute.Guide>())
-                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
-                nav.popBackStack()
-            }
-            compose.waitForIdle()
-            scenario.onActivity {
-                val nav = assertNotNull(it.navController)
-                assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
-                assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
-                nav.popBackStack()
-            }
-            compose.waitForIdle()
-            scenario.onActivity { assertEquals(1, assertNotNull(it.navController).stack().size) }
+            compose.onNodeWithTag(placeholderTag(SettingsRoute.Guide)).assertIsDisplayed()
+            assertFalse(reset.pending.value)
+            block(scenario)
+        }
+    }
+
+    private fun dismissGuide(scenario: ActivityScenario<MainActivity>) {
+        scenario.onActivity {
+            val nav = assertNotNull(it.navController)
+            assertTrue(assertNotNull(nav.currentDestination).hasRoute<SettingsRoute.Guide>())
+            assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
+            nav.popBackStack()
+        }
+        compose.waitForIdle()
+    }
+
+    private fun popPendingToServers(scenario: ActivityScenario<MainActivity>) {
+        scenario.onActivity {
+            val nav = assertNotNull(it.navController)
+            assertTrue(assertNotNull(nav.currentDestination).hasRoute<NotifyRoute.Pending>())
+            assertTrue(assertNotNull(nav.previousBackStackEntry).destination.hasRoute<ConnectRoute.ServerList>())
+            nav.popBackStack()
+        }
+        compose.waitForIdle()
+        assertServersAlone(scenario)
+    }
+
+    private fun assertServersAlone(scenario: ActivityScenario<MainActivity>) {
+        scenario.onActivity {
+            val nav = assertNotNull(it.navController)
+            assertTrue(assertNotNull(nav.currentDestination).hasRoute<ConnectRoute.ServerList>())
+            assertEquals(1, nav.stack().size)
         }
     }
 
