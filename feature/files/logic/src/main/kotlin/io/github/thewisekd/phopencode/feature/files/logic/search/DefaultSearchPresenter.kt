@@ -28,10 +28,10 @@ import kotlinx.coroutines.yield
  * Name and content search in one project folder (P8.14); the rules are on [SearchState].
  *
  * - [SearchIntent.Search] runs [SearchState.query] in [SearchState.mode] when
- *   [SearchState.canSearch]. Names come from [FileSearch.findNames]; content from
- *   [FileSearch.searchContent] with [ContentSearchTool.Ripgrep], then once with
- *   [ContentSearchTool.Grep] when that fails with [FilesFailure.ToolMissing]. A second
- *   [FilesFailure.ToolMissing] is the search's error; there is no third try.
+ *   [SearchState.canSearch]. Names come from [FileSearch.findNames]; content from a single
+ *   [FileSearch.searchContent] call, which runs `rg` when available or falls back to `grep` and
+ *   reports the tool that actually ran (or fails with [FilesFailure.ToolMissing] when neither is
+ *   installed).
  * - Every search asks for one result more than [limit]: it shows at most [limit] and marks
  *   [SearchState.truncated] when more came.
  * - A content query that is not one line (a line break or a NUL in it) fails with
@@ -40,7 +40,7 @@ import kotlinx.coroutines.yield
  *   results shown always belong to the query and mode shown. Only the latest search lands: each
  *   one takes a generation, and a result whose generation is not the latest is dropped.
  * - A new search of the same query keeps the old results shown until its own land.
- * - [SearchIntent.Retry] searches again only after [SearchState.error], from `rg` again.
+ * - [SearchIntent.Retry] searches again only after [SearchState.error].
  * - A failure of the port shows as [SearchState.error] with no results; any other exception as
  *   [FilesFailure.Unknown]. Cancellation stops the work and is never shown.
  * - Intents, results and events are handled under one lock; each state is published whole, and an
@@ -183,17 +183,10 @@ class DefaultSearchPresenter(
         Outcome.Failed(FilesFailure.Unknown)
     }
 
-    /** `rg` first; `grep` once when `rg` is missing. */
+    /** Runs one content search and reports the tool the server actually used. */
     private suspend fun content(query: String, asked: Int): Outcome {
-        val ripgrep = try {
-            search.searchContent(directory, query, ContentSearchTool.Ripgrep, asked)
-        } catch (e: FilesException) {
-            if (e.failure != FilesFailure.ToolMissing) throw e
-            null
-        }
-        if (ripgrep != null) return Outcome.Found(ripgrep.map(SearchResult::Content), ContentSearchTool.Ripgrep)
-        val grep = search.searchContent(directory, query, ContentSearchTool.Grep, asked)
-        return Outcome.Found(grep.map(SearchResult::Content), ContentSearchTool.Grep)
+        val found = search.searchContent(directory, query, asked)
+        return Outcome.Found(found.hits.map(SearchResult::Content), found.tool)
     }
 
     private fun land(current: SearchState, outcome: Outcome): SearchState = when (outcome) {

@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.files.logic.contract
 
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import java.io.InputStream
 import java.io.OutputStream
 import kotlinx.coroutines.flow.StateFlow
@@ -103,6 +104,10 @@ sealed interface TransferStatus {
  * @property remotePath The file on the server: the upload's target or the download's source.
  * @property localName The local document's name.
  * @property totalBytes Null until known.
+ * @property serverProfileId The server profile this job was queued on; null when queued without a
+ *   connection binding.
+ * @property connectionGeneration The connection generation this job was queued on; null when queued
+ *   without a connection binding.
  */
 data class TransferJob(
     val id: TransferId,
@@ -113,6 +118,8 @@ data class TransferJob(
     val bytesDone: Long = 0,
     val totalBytes: Long? = null,
     val status: TransferStatus = TransferStatus.Queued,
+    val serverProfileId: ServerProfileId? = null,
+    val connectionGeneration: Long? = null,
 ) {
     /**
      * Between 0 and 1; null while the size is not known. [TransferStatus.Done] is always 1, an empty

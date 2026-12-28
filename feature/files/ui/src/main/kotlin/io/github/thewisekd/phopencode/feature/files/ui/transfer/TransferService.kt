@@ -9,6 +9,7 @@ import android.os.IBinder
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferQueue
+import io.github.thewisekd.phopencode.feature.files.logic.transfer.cancelAll
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -51,8 +52,8 @@ class TransferService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
+        if (intent?.action == ACTION_CANCEL) queue.cancelAll()
         val summary = summarize(queue.jobs.value)
-        if (intent?.action == ACTION_CANCEL) cancelAll()
         if (!goForeground(summary)) {
             // Refused: stop at once, since running on would leave the foreground-start deadline
             // pending. Grants go back now only if no job needs them.
@@ -60,8 +61,7 @@ class TransferService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        follow()
-        if (summary == null) stopIdle()
+        if (summary == null) stopIdle() else follow()
         return START_NOT_STICKY
     }
 
@@ -94,10 +94,6 @@ class TransferService : Service() {
                 }
             }
         }
-    }
-
-    private fun cancelAll() {
-        queue.jobs.value.filterNot { it.status.isFinished }.forEach { queue.cancel(it.id) }
     }
 
     /** False when the system refused, as when the app is not allowed to start one from the background. */

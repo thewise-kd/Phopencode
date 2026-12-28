@@ -22,7 +22,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.thewisekd.phopencode.core.model.FileEntry
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
-import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentHit
+import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentSearchHits
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentSearchTool
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileSearch
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
@@ -181,9 +181,8 @@ class SearchBehaviorTest {
             override suspend fun searchContent(
                 directory: String,
                 query: String,
-                tool: ContentSearchTool,
                 limit: Int,
-            ): List<ContentHit> = listOf(mainHit.hit, utilHit.hit)
+            ): ContentSearchHits = ContentSearchHits(listOf(mainHit.hit, utilHit.hit), ContentSearchTool.Grep)
         }
         val presenter = DefaultSearchPresenter(ROOT, search, scope)
         compose.setContent {
@@ -196,6 +195,7 @@ class SearchBehaviorTest {
         compose.onNodeWithTag(SearchTags.RUN).performClick()
         // The first hit: on a short screen the second may not be composed.
         compose.waitUntil(5_000) { compose.onAllNodesWithText("Line 42").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(SearchTags.TOOL).assertTextContains("Searched with grep", substring = true)
         compose.listText("Line 42").performClick()
 
         val event = runBlocking { withTimeout(5_000) { presenter.events.first() } }
@@ -283,4 +283,3 @@ class SearchBehaviorTest {
         compose.onNodeWithText("Try again").assertDoesNotExist()
     }
 }
-

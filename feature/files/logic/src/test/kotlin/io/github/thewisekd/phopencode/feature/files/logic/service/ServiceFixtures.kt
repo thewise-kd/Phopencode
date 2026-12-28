@@ -179,6 +179,7 @@ internal class ScriptedFileService(override val root: String) : FileService {
 
     var statEntry = FileEntry("$root/a.txt", FileEntryType.File, sizeBytes = 3, modifiedAt = Instant.fromEpochSeconds(1_700_000_000))
     var matches = listOf<ContentMatch>()
+    var searchTool: SearchTool = SearchTool.Grep
     var names = listOf<FileEntry>()
     var lastQuery: ContentQuery? = null
     var lastNameLimit: Int? = null
@@ -245,6 +246,6 @@ internal class ScriptedFileService(override val root: String) : FileService {
     override suspend fun searchContent(directory: String, query: ContentQuery): ContentSearchResult {
         step("searchContent")
         lastQuery = query
-        return ContentSearchResult(matches, SearchTool.Grep, truncated = false, incomplete = false)
+        return ContentSearchResult(matches, searchTool, truncated = false, incomplete = false)
     }
 }

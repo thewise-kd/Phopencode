@@ -4,7 +4,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.editor.DefaultEditorPr
 import io.github.thewisekd.phopencode.feature.files.logic.ops.DefaultFileOpsPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.search.DefaultSearchPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.transfer.DefaultTransferPresenter
-import io.github.thewisekd.phopencode.feature.files.logic.transfer.DefaultTransferQueue
+import io.github.thewisekd.phopencode.feature.files.logic.transfer.testQueue
 import io.github.thewisekd.phopencode.feature.files.logic.tree.DefaultTreePresenter
 import io.github.thewisekd.phopencode.feature.files.logic.viewer.DefaultViewerPresenter
 import kotlin.test.Test
@@ -79,7 +79,7 @@ class PresenterStubsTest {
 
     @Test
     fun `transfers start with the queue's jobs in the folder`() = runTest {
-        val queue: TransferQueue = DefaultTransferQueue(transfers = NoFileService, scope = backgroundScope)
+        val queue: TransferQueue = testQueue(transfers = NoFileService, scope = backgroundScope)
         val presenter: TransferPresenter = DefaultTransferPresenter(
             directory = ROOT,
             folder = "$ROOT/docs",

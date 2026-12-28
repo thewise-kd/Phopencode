@@ -5,9 +5,9 @@ import io.github.thewisekd.phopencode.core.model.FileEntry
 /**
  * Search in one project folder, `FilesRoute.Search` (P8.14 logic, P8.15 screen).
  *
- * Where it comes from: names from [FileSearch.findNames], content from [FileSearch.searchContent]
- * with [ContentSearchTool.Ripgrep] first and [ContentSearchTool.Grep] when `rg` is missing. A search
- * asks for one result more than the limit, to tell whether [truncated].
+ * Where it comes from: names from [FileSearch.findNames], content from [FileSearch.searchContent],
+ * which runs `rg` when available on the server or falls back to `grep` and reports the tool that
+ * actually ran. A search asks for one result more than the limit, to tell whether [truncated].
  *
  * @property directory The project's folder, from the route.
  * @property query As typed; prints masked.

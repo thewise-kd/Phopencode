@@ -1,7 +1,14 @@
 package io.github.thewisekd.phopencode.feature.files.logic.transfer
 
+import io.github.thewisekd.phopencode.core.api.ServerInfo
 import io.github.thewisekd.phopencode.core.model.FileEntry
 import io.github.thewisekd.phopencode.core.model.FileEntryType
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
+import io.github.thewisekd.phopencode.core.remote.connection.ConnectionServer
+import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
+import io.github.thewisekd.phopencode.core.storage_api.HostEndpoint
+import io.github.thewisekd.phopencode.core.testing.api.FakeOpencodeClient
+import io.github.thewisekd.phopencode.feature.files.logic.contract.BoundFileTransfers
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileTransfers
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
@@ -11,18 +18,42 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 
 internal const val ROOT = "/srv/çalışma alanı"
 
 internal fun utf8(text: String): ByteArray = text.toByteArray(Charsets.UTF_8)
+
+internal fun connectedState(profileId: ServerProfileId, generation: Long): ConnectionState.Connected =
+    ConnectionState.Connected(
+        client = FakeOpencodeClient(),
+        info = ServerInfo(version = "2.2.5", isNewerMajor = false),
+        generation = generation,
+        server = ConnectionServer(profileId, HostEndpoint("${profileId.value}.example", 22)),
+    )
+
+internal fun testQueue(transfers: FileTransfers, scope: CoroutineScope, cleanupContext: CoroutineContext = Dispatchers.IO) =
+    DefaultTransferQueue(
+        object : BoundFileTransfers, FileTransfers by transfers {
+            override fun boundTo(profileId: ServerProfileId, generation: Long) = transfers
+        },
+        scope,
+        cleanupContext,
+        MutableStateFlow(connectedState(ServerProfileId("test"), 1)),
+    )
 
 /**
  * A pretend server's files, keyed by absolute path, with the port's atomic behaviour: an upload
  * streams into a temporary file and renames it over the target only at the end; on any failure or
  * cancellation the temporary file goes and the target stays as it was.
  */
-internal class FakeTransfers(private val chunk: Int = 4) : FileTransfers {
+internal class FakeTransfers(private val chunk: Int = 4) : BoundFileTransfers {
+    override fun boundTo(profileId: ServerProfileId, generation: Long): FileTransfers = this
+
     val files = mutableMapOf<String, ByteArray>()
 
     val calls = mutableListOf<String>()

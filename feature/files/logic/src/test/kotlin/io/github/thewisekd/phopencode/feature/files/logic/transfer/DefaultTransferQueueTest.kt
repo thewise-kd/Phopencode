@@ -1,6 +1,8 @@
 package io.github.thewisekd.phopencode.feature.files.logic.transfer
 
 import io.github.thewisekd.phopencode.core.model.FileEntryType
+import io.github.thewisekd.phopencode.core.model.ServerProfileId
+import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileTransfers
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
@@ -8,8 +10,13 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.LocalDocument
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferDirection
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferId
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferJob
+import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferQueue
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferStatus
+import io.github.thewisekd.phopencode.feature.files.logic.service.ConnectionFileService
+import io.github.thewisekd.phopencode.feature.files.logic.service.OTHER_PROFILE
+import io.github.thewisekd.phopencode.feature.files.logic.service.SERVICE_PROFILE
+import io.github.thewisekd.phopencode.feature.files.logic.service.ServiceConnection
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
@@ -35,7 +42,7 @@ import kotlinx.coroutines.test.runTest
 @OptIn(ExperimentalCoroutinesApi::class)
 class DefaultTransferQueueTest {
     private fun TestScope.queue(transfers: FakeTransfers): DefaultTransferQueue =
-        DefaultTransferQueue(transfers = transfers, scope = backgroundScope, cleanupContext = inline())
+        testQueue(transfers = transfers, scope = backgroundScope, cleanupContext = inline())
 
     /** Runs the queue's cleanup in place, so that a test sees it at once. */
     private fun TestScope.inline() = UnconfinedTestDispatcher(testScheduler)
@@ -64,6 +71,8 @@ class DefaultTransferQueueTest {
                     localName = "a.txt",
                     totalBytes = 5,
                     status = TransferStatus.Running,
+                    serverProfileId = ServerProfileId("test"),
+                    connectionGeneration = 1,
                 ),
             ),
             queue.jobs.value,
@@ -614,7 +623,7 @@ class DefaultTransferQueueTest {
         transfers.files["$ROOT/a"] = utf8("0123456789")
         transfers.gate = CompletableDeferred()
         val scope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
-        val queue = DefaultTransferQueue(transfers, scope, inline())
+        val queue = testQueue(transfers, scope, inline())
         val running = FakeDocument("a")
 
         val first = queue.download(ROOT, "$ROOT/a", running)
@@ -649,7 +658,7 @@ class DefaultTransferQueueTest {
                 transfers.upload(directory, path, source, overwrite, onProgress)
             }
         }
-        val queue = DefaultTransferQueue(capturing, backgroundScope, inline())
+        val queue = testQueue(capturing, backgroundScope, inline())
 
         val id = queue.upload(ROOT, ROOT, FakeDocument("a.txt", utf8("abcdef")))
         runCurrent()
@@ -731,7 +740,7 @@ class DefaultTransferQueueTest {
         transfers.files["$ROOT/a"] = utf8("0123456789")
         transfers.gate = CompletableDeferred()
         val scope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
-        val queue = DefaultTransferQueue(transfers, scope, inline())
+        val queue = testQueue(transfers, scope, inline())
         val running = FakeDocument("a")
         queue.download(ROOT, "$ROOT/a", running)
         val backlog = List(10_000) { FakeDocument("d$it") }
@@ -751,7 +760,7 @@ class DefaultTransferQueueTest {
     fun `jobs added after the scope ended are cancelled at once`() = runTest {
         val transfers = FakeTransfers()
         val scope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
-        val queue = DefaultTransferQueue(transfers, scope, inline())
+        val queue = testQueue(transfers, scope, inline())
         scope.cancel()
 
         val upload = queue.upload(ROOT, ROOT, FakeDocument("a.txt", utf8("a")))
@@ -771,7 +780,7 @@ class DefaultTransferQueueTest {
         transfers.files["$ROOT/a.txt"] = utf8("old")
         // Unconfined: a cancelled job ends, and the next one would start and finish, right away.
         val scope = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
-        val queue = DefaultTransferQueue(transfers, scope, inline())
+        val queue = testQueue(transfers, scope, inline())
 
         val retry = queue.upload(ROOT, ROOT, FakeDocument("a.txt", utf8("new")))
         assertEquals(TransferStatus.AwaitingOverwrite, queue.status(retry))
@@ -798,7 +807,7 @@ class DefaultTransferQueueTest {
         transfers.files["$ROOT/a.txt"] = utf8("old a")
         transfers.files["$ROOT/b.txt"] = utf8("old b")
         val scope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
-        val queue = DefaultTransferQueue(transfers, scope, inline())
+        val queue = testQueue(transfers, scope, inline())
 
         val first = queue.upload(ROOT, ROOT, FakeDocument("a.txt", utf8("new")))
         val second = queue.upload(ROOT, ROOT, FakeDocument("b.txt", utf8("new")))
@@ -822,7 +831,7 @@ class DefaultTransferQueueTest {
         transfers.files["$ROOT/a"] = utf8("a")
         val scope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
         // Cleanup on its own dispatcher, as on Dispatchers.IO in the app: it runs when that does.
-        val queue = DefaultTransferQueue(transfers, scope, StandardTestDispatcher(testScheduler))
+        val queue = testQueue(transfers, scope, StandardTestDispatcher(testScheduler))
         val documents = List(3) { FakeDocument("d$it") }
 
         documents.forEach { queue.download(ROOT, "$ROOT/a", it) }
@@ -839,7 +848,7 @@ class DefaultTransferQueueTest {
         val transfers = FakeTransfers()
         transfers.files["$ROOT/a"] = utf8("a")
         transfers.gate = CompletableDeferred()
-        val queue = DefaultTransferQueue(transfers, backgroundScope, StandardTestDispatcher(testScheduler))
+        val queue = testQueue(transfers, backgroundScope, StandardTestDispatcher(testScheduler))
         queue.upload(ROOT, ROOT, FakeDocument("x.txt", utf8("12345678")))
         val document = FakeDocument("a")
         val queued = queue.download(ROOT, "$ROOT/a", document)
@@ -907,5 +916,323 @@ class DefaultTransferQueueTest {
 
         assertEquals(listOf(waiting, running, queued), queue.jobs.value.map { it.id })
         assertFalse(queue.jobs.value.any { it.id == done || it.id == failed })
+    }
+
+    // Server profile and connection generation binding
+
+    @Test
+    fun `a replacement generation hides the old queue before the observer runs and cleans unstarted downloads`() = runTest {
+        val server = ServerProfileId("server-a")
+        val states = MutableStateFlow<ConnectionState>(connectedState(server, 1))
+        val transfers = FakeTransfers()
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), states)
+        val old = FakeDocument("a.txt")
+        queue.download(ROOT, "$ROOT/a.txt", old)
+
+        states.value = connectedState(server, 2)
+        assertTrue(queue.jobs.value.isEmpty())
+        val next = queue.upload(ROOT, ROOT, FakeDocument("b.txt", utf8("ok")))
+        assertEquals(listOf(next), queue.jobs.value.map { it.id })
+        runCurrent()
+
+        assertEquals(listOf("delete"), old.events)
+        assertEquals(listOf("upload"), transfers.calls)
+        assertEquals(TransferStatus.Done, queue.status(next))
+    }
+
+    @Test
+    fun `a switch while the provider resolves the upload name cannot send bytes to the new server`() = runTest {
+        val states = MutableStateFlow<ConnectionState>(connectedState(ServerProfileId("a"), 1))
+        val transfers = FakeTransfers()
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), states)
+        val document = object : LocalDocument by FakeDocument("a.txt", utf8("private-a")) {
+            override val name: String
+                get() {
+                    states.value = connectedState(ServerProfileId("b"), 2)
+                    return "a.txt"
+                }
+        }
+        queue.upload(ROOT, ROOT, document)
+        runCurrent()
+
+        assertTrue(queue.jobs.value.isEmpty())
+        assertTrue(transfers.calls.isEmpty())
+    }
+
+    @Test
+    fun `jobs are tagged with the standing server profile and connection generation`() = runTest {
+        val serverA = ServerProfileId("server-a")
+        val states = MutableStateFlow<ConnectionState>(connectedState(serverA, generation = 3))
+        val transfers = FakeTransfers().apply { files["$ROOT/dl.txt"] = utf8("data") }
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), connectionState = states)
+
+        val up = queue.upload(ROOT, ROOT, FakeDocument("up.txt", utf8("hi")))
+        val down = queue.download(ROOT, "$ROOT/dl.txt", FakeDocument("dl.txt"))
+        runCurrent()
+
+        with(queue.job(up)) {
+            assertEquals(serverA, serverProfileId)
+            assertEquals(3L, connectionGeneration)
+            assertEquals(TransferStatus.Done, status)
+        }
+        with(queue.job(down)) {
+            assertEquals(serverA, serverProfileId)
+            assertEquals(3L, connectionGeneration)
+            assertEquals(TransferStatus.Done, status)
+        }
+    }
+
+    @Test
+    fun `queuing while not connected fails as not connected and removes picked download file`() = runTest {
+        val states = MutableStateFlow<ConnectionState>(ConnectionState.Idle)
+        val transfers = FakeTransfers()
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), connectionState = states)
+        val downloadDoc = FakeDocument("dl.txt")
+
+        val up = queue.upload(ROOT, ROOT, FakeDocument("up.txt", utf8("hi")))
+        val down = queue.download(ROOT, "$ROOT/dl.txt", downloadDoc)
+        runCurrent()
+
+        assertEquals(TransferStatus.Failed(FilesFailure.NotConnected), queue.status(up))
+        assertEquals(TransferStatus.Failed(FilesFailure.NotConnected), queue.status(down))
+        assertNull(queue.job(up).serverProfileId)
+        assertNull(queue.job(up).connectionGeneration)
+        assertTrue(downloadDoc.deleted)
+        assertTrue(transfers.calls.isEmpty())
+    }
+
+    @Test
+    fun `switching from server A to server B never runs or displays server A jobs`() = runTest {
+        val serverA = ServerProfileId("server-a")
+        val serverB = ServerProfileId("server-b")
+        val states = MutableStateFlow<ConnectionState>(connectedState(serverA, generation = 1))
+        val transfers = FakeTransfers().apply {
+            files["$ROOT/exists.txt"] = utf8("old-a")
+            files["$ROOT/dl.bin"] = utf8("0123456789")
+        }
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), connectionState = states)
+
+        // Done job and AwaitingOverwrite job on Server A.
+        queue.upload(ROOT, ROOT, FakeDocument("done.txt", utf8("d")))
+        val awaiting = queue.upload(ROOT, ROOT, FakeDocument("exists.txt", utf8("new-a")))
+        runCurrent()
+        assertEquals(TransferStatus.AwaitingOverwrite, queue.status(awaiting))
+
+        // Running download, queued upload, and queued download on Server A.
+        val gate = CompletableDeferred<Unit>()
+        transfers.gate = gate
+        val runningDoc = FakeDocument("running.bin")
+        val queuedDownDoc = FakeDocument("queued.bin")
+        queue.download(ROOT, "$ROOT/dl.bin", runningDoc)
+        queue.upload(ROOT, ROOT, FakeDocument("queued.txt", utf8("q")))
+        queue.download(ROOT, "$ROOT/dl.bin", queuedDownDoc)
+        runCurrent()
+        val callsBeforeSwitch = transfers.calls.size
+
+        // Switch directly to Server B (gen 2).
+        transfers.gate = null
+        states.value = connectedState(serverB, generation = 2)
+        runCurrent()
+
+        assertTrue(queue.jobs.value.isEmpty(), "Server B must not display any Server A job")
+        assertTrue(runningDoc.deleted, "running Server A download partial must be cleaned up")
+        assertTrue(queuedDownDoc.deleted, "queued Server A download partial must be cleaned up")
+        assertEquals(callsBeforeSwitch, transfers.calls.size, "no Server A queued job may start on Server B")
+        assertFalse("$ROOT/queued.txt" in transfers.files)
+
+        // Answering the stale Server A overwrite prompt does nothing on Server B.
+        queue.answerOverwrite(awaiting, overwrite = true)
+        runCurrent()
+        assertTrue(queue.jobs.value.isEmpty())
+        assertEquals(callsBeforeSwitch, transfers.calls.size)
+        assertContentEquals(utf8("old-a"), transfers.files["$ROOT/exists.txt"])
+
+        // A new job on Server B is tagged with Server B and runs cleanly.
+        val onB = queue.upload(ROOT, ROOT, FakeDocument("from-b.txt", utf8("b")))
+        runCurrent()
+        assertEquals(listOf(onB), queue.jobs.value.map { it.id })
+        assertEquals(serverB, queue.job(onB).serverProfileId)
+        assertEquals(2L, queue.job(onB).connectionGeneration)
+        assertEquals(TransferStatus.Done, queue.status(onB))
+    }
+
+    @Test
+    fun `answering overwrite synchronously after a server switch never runs against the new server`() = runTest {
+        val serverA = ServerProfileId("server-a")
+        val serverB = ServerProfileId("server-b")
+        val states = MutableStateFlow<ConnectionState>(connectedState(serverA, generation = 1))
+        val transfers = FakeTransfers().apply { files["$ROOT/exists.txt"] = utf8("old") }
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), connectionState = states)
+
+        val awaiting = queue.upload(ROOT, ROOT, FakeDocument("exists.txt", utf8("new")))
+        runCurrent()
+        assertEquals(TransferStatus.AwaitingOverwrite, queue.status(awaiting))
+
+        // Switch to Server B and answer BEFORE the collector coroutine runs.
+        states.value = connectedState(serverB, generation = 2)
+        assertTrue(queue.jobs.value.isEmpty())
+        queue.answerOverwrite(awaiting, overwrite = true)
+        runCurrent()
+
+        assertTrue(queue.jobs.value.isEmpty())
+        assertEquals(1, transfers.uploads.size, "must not upload again against Server B")
+        assertContentEquals(utf8("old"), transfers.files["$ROOT/exists.txt"])
+    }
+
+    @Test
+    fun `disconnecting fails stale-generation jobs and reconnecting on a new generation never runs them`() = runTest {
+        val serverA = ServerProfileId("server-a")
+        val states = MutableStateFlow<ConnectionState>(connectedState(serverA, generation = 1))
+        val transfers = FakeTransfers().apply {
+            files["$ROOT/exists.txt"] = utf8("old")
+            files["$ROOT/dl.bin"] = utf8("0123456789")
+        }
+        val queue = DefaultTransferQueue(transfers, backgroundScope, inline(), connectionState = states)
+
+        val awaiting = queue.upload(ROOT, ROOT, FakeDocument("exists.txt", utf8("new")))
+        runCurrent()
+        assertEquals(TransferStatus.AwaitingOverwrite, queue.status(awaiting))
+
+        transfers.gate = CompletableDeferred()
+        val runningDoc = FakeDocument("dl.bin")
+        val running = queue.download(ROOT, "$ROOT/dl.bin", runningDoc)
+        val queued = queue.upload(ROOT, ROOT, FakeDocument("next.txt", utf8("n")))
+        runCurrent()
+
+        // Disconnect (Idle).
+        transfers.gate = null
+        states.value = ConnectionState.Idle
+        runCurrent()
+
+        assertEquals(TransferStatus.Failed(FilesFailure.NotConnected), queue.status(awaiting))
+        assertEquals(TransferStatus.Failed(FilesFailure.NotConnected), queue.status(running))
+        assertEquals(TransferStatus.Failed(FilesFailure.NotConnected), queue.status(queued))
+        assertTrue(runningDoc.deleted)
+
+        // Reconnect same profile on generation 2: gen-1 jobs do not run, new gen-2 job does.
+        states.value = connectedState(serverA, generation = 2)
+        runCurrent()
+        queue.answerOverwrite(awaiting, overwrite = true)
+        runCurrent()
+        assertFalse("$ROOT/next.txt" in transfers.files)
+        assertContentEquals(utf8("old"), transfers.files["$ROOT/exists.txt"])
+
+        val gen2 = queue.upload(ROOT, ROOT, FakeDocument("gen2.txt", utf8("2")))
+        runCurrent()
+        assertEquals(serverA, queue.job(gen2).serverProfileId)
+        assertEquals(2L, queue.job(gen2).connectionGeneration)
+        assertEquals(TransferStatus.Done, queue.status(gen2))
+
+        // Connecting Server B later clears Server A's finished history too.
+        states.value = connectedState(ServerProfileId("server-b"), generation = 3)
+        runCurrent()
+        assertTrue(queue.jobs.value.isEmpty())
+    }
+
+    @Test
+    fun `a stale queue snapshot cannot authorize an overwrite or download on another connection`() = runTest {
+        val connection = ServiceConnection(backgroundScope)
+        connection.connect()
+        runCurrent()
+        val first = connection.sessions.last().files
+        first.addDirectory(ROOT)
+        first.addFile("$ROOT/a.txt", utf8("old-a"))
+        // The manager can switch between the queue's last check and withConnection. Keep the
+        // queue's view on A to force the port to enforce the binding itself.
+        val snapshot = MutableStateFlow(connection.manager.state.value)
+        val queue = DefaultTransferQueue(ConnectionFileService(connection.manager), backgroundScope, inline(), snapshot)
+        val upload = queue.upload(ROOT, ROOT, FakeDocument("a.txt", utf8("private-a")))
+        runCurrent()
+        assertEquals(TransferStatus.AwaitingOverwrite, queue.status(upload))
+
+        connection.connect(OTHER_PROFILE)
+        runCurrent()
+        val second = connection.sessions.last().files
+        second.addDirectory(ROOT)
+        second.addFile("$ROOT/a.txt", utf8("old-b"))
+        val opens = connection.sftpOpens.size
+        queue.answerOverwrite(upload, overwrite = true)
+        val document = FakeDocument("a.txt")
+        val download = queue.download(ROOT, "$ROOT/a.txt", document)
+        runCurrent()
+
+        assertEquals(TransferStatus.Failed(FilesFailure.NotConnected), queue.status(upload))
+        assertEquals(TransferStatus.Failed(FilesFailure.NotConnected), queue.status(download))
+        assertEquals(listOf("delete"), document.events)
+        assertEquals(opens, connection.sftpOpens.size)
+        assertContentEquals(utf8("old-b"), second.content("$ROOT/a.txt"))
+    }
+
+    @Test
+    fun `a stuck SFTP open is hidden on the new server before the old runner unwinds`() = runTest {
+        val connection = ServiceConnection(backgroundScope)
+        connection.connect()
+        runCurrent()
+        val queue = DefaultTransferQueue(ConnectionFileService(connection.manager), backgroundScope, inline(), connection.manager.state)
+        val presenter: TransferPresenter = DefaultTransferPresenter(ROOT, ROOT, queue, backgroundScope)
+        val gate = CompletableDeferred<Unit>()
+        connection.sftpGate = gate
+        val document = FakeDocument("data.txt")
+        queue.download(ROOT, "$ROOT/data.txt", document)
+        runCurrent()
+        assertEquals(TransferStatus.Running, presenter.state.value.jobs.single().status)
+
+        try {
+            connection.connect(OTHER_PROFILE)
+            runCurrent()
+            assertTrue(presenter.state.value.jobs.isEmpty())
+        } finally {
+            gate.complete(Unit)
+            runCurrent()
+        }
+        assertEquals(listOf("delete"), document.events)
+    }
+
+    @Test
+    fun `switching servers end to end with ConnectionFileService never touches server B`() = runTest {
+        val connection = ServiceConnection(backgroundScope)
+        connection.connect(SERVICE_PROFILE)
+        runCurrent()
+        val serverAFiles = connection.sessions.last().files
+        serverAFiles.addDirectory(ROOT)
+        serverAFiles.addFile("$ROOT/exists.txt", utf8("server-a-old"))
+
+        val service = ConnectionFileService(connection.manager)
+        val queue = DefaultTransferQueue(service, backgroundScope, inline(), connectionState = connection.manager.state)
+
+        // AwaitingOverwrite on Server A.
+        val awaiting = queue.upload(ROOT, ROOT, FakeDocument("exists.txt", utf8("for-a")))
+        runCurrent()
+        assertEquals(TransferStatus.AwaitingOverwrite, queue.status(awaiting))
+
+        // Queue another upload on Server A while SFTP open is gated so it's mid-flight on Server A.
+        val gate = CompletableDeferred<Unit>()
+        connection.sftpGate = gate
+        queue.upload(ROOT, ROOT, FakeDocument("queued-a.txt", utf8("secret-for-a")))
+        queue.upload(ROOT, ROOT, FakeDocument("second-a.txt", utf8("secret-for-a-2")))
+        runCurrent()
+
+        // Switch to Server B while Server A's transfer is in flight.
+        connection.sftpGate = null
+        connection.connect(OTHER_PROFILE)
+        runCurrent()
+        val serverBFiles = connection.sessions.last().files
+        serverBFiles.addDirectory(ROOT)
+        serverBFiles.addFile("$ROOT/exists.txt", utf8("server-b-untouched"))
+        gate.complete(Unit)
+        runCurrent()
+
+        assertTrue(queue.jobs.value.isEmpty())
+        assertFalse(serverBFiles.exists("$ROOT/queued-a.txt"))
+        assertFalse(serverBFiles.exists("$ROOT/second-a.txt"))
+        assertContentEquals(utf8("server-b-untouched"), serverBFiles.content("$ROOT/exists.txt"))
+
+        // A fresh upload on Server B works and writes only to Server B.
+        val onB = queue.upload(ROOT, ROOT, FakeDocument("b-only.txt", utf8("hello-b")))
+        runCurrent()
+        assertEquals(TransferStatus.Done, queue.status(onB))
+        assertEquals(OTHER_PROFILE.id, queue.job(onB).serverProfileId)
+        assertContentEquals(utf8("hello-b"), serverBFiles.content("$ROOT/b-only.txt"))
+        assertFalse(serverAFiles.exists("$ROOT/b-only.txt"))
     }
 }

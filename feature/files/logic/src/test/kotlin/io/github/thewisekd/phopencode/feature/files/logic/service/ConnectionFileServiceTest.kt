@@ -7,6 +7,7 @@ import io.github.thewisekd.phopencode.core.files.ContentQuery
 import io.github.thewisekd.phopencode.core.files.FileError
 import io.github.thewisekd.phopencode.core.files.FileException
 import io.github.thewisekd.phopencode.core.files.FileService
+import io.github.thewisekd.phopencode.core.files.SearchTool
 import io.github.thewisekd.phopencode.core.model.FileEntry
 import io.github.thewisekd.phopencode.core.model.FileEntryType
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
@@ -14,9 +15,13 @@ import io.github.thewisekd.phopencode.core.remote.connection.NotConnectedExcepti
 import io.github.thewisekd.phopencode.core.ssh.api.SftpFailure
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentHit
+import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentSearchHits
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentSearchTool
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
+import io.github.thewisekd.phopencode.feature.files.logic.contract.SearchIntent
+import io.github.thewisekd.phopencode.feature.files.logic.contract.SearchMode
+import io.github.thewisekd.phopencode.feature.files.logic.search.DefaultSearchPresenter
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -73,7 +78,7 @@ class ConnectionFileServiceTest {
         { service.upload(ROOT, "a.txt", ByteArrayInputStream(byteArrayOf(1)), overwrite = false) {} },
         { service.download(ROOT, "a.txt", ByteArrayOutputStream()) {} },
         { service.findNames(ROOT, "main", limit = 10) },
-        { service.searchContent(ROOT, "main", ContentSearchTool.Ripgrep, limit = 10) },
+        { service.searchContent(ROOT, "main", limit = 10) },
     )
 
     @Test
@@ -224,7 +229,7 @@ class ConnectionFileServiceTest {
         val scripted = Scripted(connection)
         scripted.scripted.gate = CompletableDeferred()
 
-        val call = async { runCatching { scripted.adapter.searchContent(ROOT, "main", ContentSearchTool.Ripgrep, 10) } }
+        val call = async { runCatching { scripted.adapter.searchContent(ROOT, "main", 10) } }
         runCurrent()
         connection.connect(OTHER_PROFILE)
         runCurrent()
@@ -339,20 +344,27 @@ class ConnectionFileServiceTest {
     }
 
     @Test
-    fun `content search ignores the tool and clamps the limit`() = runTest {
+    fun `content search reports the actual tool from FileService and clamps the limit`() = runTest {
         val scripted = Scripted(connected())
         scripted.scripted.matches = listOf(ContentMatch("$ROOT/main.kt", 3, "fun main() {}"))
 
-        for (tool in ContentSearchTool.entries) {
-            val hits = scripted.adapter.searchContent(ROOT, "-n \$(main)", tool, limit = 7)
-            assertEquals(listOf(ContentHit("$ROOT/main.kt", 3, "fun main() {}")), hits)
+        for ((serviceTool, expectedTool) in listOf(
+            SearchTool.Ripgrep to ContentSearchTool.Ripgrep,
+            SearchTool.Grep to ContentSearchTool.Grep,
+        )) {
+            scripted.scripted.searchTool = serviceTool
+            val result = scripted.adapter.searchContent(ROOT, "-n \$(main)", limit = 7)
+            assertEquals(
+                ContentSearchHits(listOf(ContentHit("$ROOT/main.kt", 3, "fun main() {}")), expectedTool),
+                result,
+            )
             val query = scripted.scripted.lastQuery!!
             assertEquals("-n \$(main)", query.text)
             assertFalse(query.regex)
             assertEquals(7, query.maxResults)
         }
         for ((limit, sent) in listOf(0 to 1, -5 to 1, 5000 to 5000, 10_000 to ContentQuery.MAX_RESULTS)) {
-            scripted.adapter.searchContent(ROOT, "main", ContentSearchTool.Grep, limit)
+            scripted.adapter.searchContent(ROOT, "main", limit)
             assertEquals(sent, scripted.scripted.lastQuery!!.maxResults, "limit $limit")
         }
     }
@@ -361,8 +373,8 @@ class ConnectionFileServiceTest {
     fun `an unsearchable content query is rejected before anything is opened`() = runTest {
         val scripted = Scripted(connected())
 
-        assertEquals(FilesFailure.Rejected, failure { scripted.adapter.searchContent(ROOT, "", ContentSearchTool.Ripgrep, 10) })
-        assertEquals(FilesFailure.Rejected, failure { scripted.adapter.searchContent(ROOT, "a\nb", ContentSearchTool.Ripgrep, 10) })
+        assertEquals(FilesFailure.Rejected, failure { scripted.adapter.searchContent(ROOT, "", 10) })
+        assertEquals(FilesFailure.Rejected, failure { scripted.adapter.searchContent(ROOT, "a\nb", 10) })
         assertTrue(scripted.opened.isEmpty())
     }
 
@@ -371,7 +383,83 @@ class ConnectionFileServiceTest {
         val scripted = Scripted(connected())
         scripted.scripted.failure = FileException(FileError.SearchUnavailable)
 
-        assertEquals(FilesFailure.ToolMissing, failure { scripted.adapter.searchContent(ROOT, "main", ContentSearchTool.Ripgrep, 10) })
+        assertEquals(FilesFailure.ToolMissing, failure { scripted.adapter.searchContent(ROOT, "main", 10) })
+    }
+
+    @Test
+    fun `search presenter with ConnectionFileService reports grep when grep ran and avoids duplicate exec when both are missing`() = runTest {
+        val scripted = Scripted(connected())
+        scripted.scripted.matches = listOf(ContentMatch("$ROOT/main.kt", 3, "fun main() {}"))
+        scripted.scripted.searchTool = SearchTool.Grep
+
+        val presenter = DefaultSearchPresenter(ROOT, scripted.adapter, backgroundScope)
+        presenter.onIntent(SearchIntent.SetMode(SearchMode.Content))
+        presenter.onIntent(SearchIntent.QueryChanged("main"))
+        presenter.onIntent(SearchIntent.Search)
+        runCurrent()
+
+        assertEquals(ContentSearchTool.Grep, presenter.state.value.tool)
+        assertEquals(listOf("searchContent"), scripted.scripted.calls)
+
+        // When ripgrep is reported, the presenter reports ripgrep.
+        scripted.scripted.calls.clear()
+        scripted.scripted.searchTool = SearchTool.Ripgrep
+        presenter.onIntent(SearchIntent.Search)
+        runCurrent()
+
+        assertEquals(ContentSearchTool.Ripgrep, presenter.state.value.tool)
+        assertEquals(listOf("searchContent"), scripted.scripted.calls)
+
+        // When neither tool is installed, only a single exec runs (no duplicate fallback exec).
+        scripted.scripted.calls.clear()
+        scripted.opened.clear()
+        scripted.scripted.failure = FileException(FileError.SearchUnavailable)
+        presenter.onIntent(SearchIntent.Search)
+        runCurrent()
+
+        assertEquals(FilesFailure.ToolMissing, presenter.state.value.error)
+        assertEquals(listOf("searchContent"), scripted.scripted.calls)
+        assertEquals(1, scripted.opened.size)
+    }
+
+    @Test
+    fun `bound transfers run only on the pinned server profile and generation`() = runTest {
+        val connection = connected(SERVICE_PROFILE)
+        val first = assertIs<ConnectionState.Connected>(connection.manager.state.value)
+        val scripted = Scripted(connection)
+        val pinned = scripted.adapter.boundTo(first.server.profileId, first.generation)
+
+        // Matching profile and generation succeeds.
+        pinned.upload(ROOT, "a.txt", ByteArrayInputStream(byteArrayOf(1)), overwrite = false) {}
+        assertEquals(1, scripted.opened.size)
+
+        // Same profile, newer generation: fails as NotConnected before opening SFTP.
+        connection.manager.reconnect()
+        runCurrent()
+        // The first reconnect drops the live session; the next skips the backoff.
+        connection.manager.reconnect()
+        runCurrent()
+        val reconnected = assertIs<ConnectionState.Connected>(connection.manager.state.value)
+        assertNotEquals(first.generation, reconnected.generation)
+
+        assertEquals(
+            FilesFailure.NotConnected,
+            failure { pinned.upload(ROOT, "a.txt", ByteArrayInputStream(byteArrayOf(1)), overwrite = true) {} },
+        )
+        assertEquals(1, scripted.opened.size, "no SFTP opened for a stale generation")
+
+        // Another server profile: fails as NotConnected before opening SFTP.
+        connection.connect(OTHER_PROFILE)
+        runCurrent()
+        assertEquals(
+            FilesFailure.NotConnected,
+            failure { pinned.stat(ROOT, "a.txt") },
+        )
+        assertEquals(
+            FilesFailure.NotConnected,
+            failure { pinned.download(ROOT, "a.txt", ByteArrayOutputStream()) {} },
+        )
+        assertEquals(1, scripted.opened.size, "no SFTP opened for another server")
     }
 
     @Test

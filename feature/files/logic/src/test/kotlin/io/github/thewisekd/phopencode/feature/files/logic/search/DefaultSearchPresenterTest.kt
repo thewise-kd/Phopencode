@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.feature.files.logic.search
 import io.github.thewisekd.phopencode.core.model.FileEntry
 import io.github.thewisekd.phopencode.core.model.FileEntryType
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentHit
+import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentSearchHits
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ContentSearchTool
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileSearch
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
@@ -40,8 +41,8 @@ private class FakeSearch : FileSearch {
     var names: List<FileEntry> = emptyList()
     var hits: List<ContentHit> = emptyList()
 
-    /** Tools that fail with [FilesFailure.ToolMissing]. */
-    var missing: Set<ContentSearchTool> = emptySet()
+    /** Tool reported by [searchContent]. */
+    var tool: ContentSearchTool = ContentSearchTool.Ripgrep
     var failure: FilesFailure? = null
     var error: Throwable? = null
 
@@ -64,15 +65,13 @@ private class FakeSearch : FileSearch {
     override suspend fun searchContent(
         directory: String,
         query: String,
-        tool: ContentSearchTool,
         limit: Int,
-    ): List<ContentHit> {
-        calls += "content $directory $query $tool $limit"
+    ): ContentSearchHits {
+        calls += "content $directory $query $limit"
         gates[query]?.await()
-        if (tool in missing) throw FilesException(FilesFailure.ToolMissing)
         error?.let { throw it }
         failure?.let { throw FilesException(it) }
-        return hits.take(limit)
+        return ContentSearchHits(hits.take(limit), tool)
     }
 }
 
@@ -185,12 +184,13 @@ class DefaultSearchPresenterTest {
     @Test
     fun `a content search runs with ripgrep`() = runTest {
         search.hits = listOf(hit("a.kt", 4), hit("b.kt", 9))
+        search.tool = ContentSearchTool.Ripgrep
         val presenter = presenter()
 
         presenter.query("fun main", SearchMode.Content)
         runCurrent()
 
-        assertEquals(listOf("content $ROOT fun main Ripgrep ${LIMIT + 1}"), search.calls)
+        assertEquals(listOf("content $ROOT fun main ${LIMIT + 1}"), search.calls)
         val state = presenter.state.value
         assertEquals(listOf(SearchResult.Content(hit("a.kt", 4)), SearchResult.Content(hit("b.kt", 9))), state.results)
         assertEquals(ContentSearchTool.Ripgrep, state.tool)
@@ -200,18 +200,15 @@ class DefaultSearchPresenterTest {
     }
 
     @Test
-    fun `a content search falls back to grep once when rg is missing`() = runTest {
-        search.missing = setOf(ContentSearchTool.Ripgrep)
+    fun `a content search reports grep when the service ran grep`() = runTest {
+        search.tool = ContentSearchTool.Grep
         search.hits = (1..5).map { hit("f$it") }
         val presenter = presenter()
 
         presenter.query("x", SearchMode.Content)
         runCurrent()
 
-        assertEquals(
-            listOf("content $ROOT x Ripgrep ${LIMIT + 1}", "content $ROOT x Grep ${LIMIT + 1}"),
-            search.calls,
-        )
+        assertEquals(listOf("content $ROOT x ${LIMIT + 1}"), search.calls)
         val state = presenter.state.value
         assertEquals(ContentSearchTool.Grep, state.tool)
         assertEquals(LIMIT, state.results.size)
@@ -220,14 +217,14 @@ class DefaultSearchPresenterTest {
     }
 
     @Test
-    fun `with neither tool the search fails as tool missing, without looping`() = runTest {
-        search.missing = ContentSearchTool.entries.toSet()
+    fun `with neither tool the search fails as tool missing in a single call`() = runTest {
+        search.failure = FilesFailure.ToolMissing
         val presenter = presenter()
 
         presenter.query("x", SearchMode.Content)
         runCurrent()
 
-        assertEquals(2, search.calls.size)
+        assertEquals(1, search.calls.size)
         val state = presenter.state.value
         assertEquals(FilesFailure.ToolMissing, state.error)
         assertFalse(state.searching)
@@ -330,9 +327,8 @@ class DefaultSearchPresenterTest {
             override suspend fun searchContent(
                 directory: String,
                 query: String,
-                tool: ContentSearchTool,
                 limit: Int,
-            ): List<ContentHit> = emptyList()
+            ): ContentSearchHits = ContentSearchHits(emptyList(), ContentSearchTool.Ripgrep)
         }
         val presenter = DefaultSearchPresenter(ROOT, stale, backgroundScope, LIMIT)
 
@@ -423,17 +419,18 @@ class DefaultSearchPresenterTest {
     }
 
     @Test
-    fun `retry after tool missing tries ripgrep first again`() = runTest {
-        search.missing = ContentSearchTool.entries.toSet()
+    fun `retry after tool missing searches again and reports the tool used`() = runTest {
+        search.failure = FilesFailure.ToolMissing
         val presenter = presenter()
         presenter.query("x", SearchMode.Content)
         runCurrent()
 
-        search.missing = emptySet()
+        search.failure = null
+        search.tool = ContentSearchTool.Ripgrep
         presenter.onIntent(SearchIntent.Retry)
         runCurrent()
 
-        assertEquals("content $ROOT x Ripgrep ${LIMIT + 1}", search.calls.last())
+        assertEquals("content $ROOT x ${LIMIT + 1}", search.calls.last())
         assertEquals(ContentSearchTool.Ripgrep, presenter.state.value.tool)
         assertNull(presenter.state.value.error)
     }

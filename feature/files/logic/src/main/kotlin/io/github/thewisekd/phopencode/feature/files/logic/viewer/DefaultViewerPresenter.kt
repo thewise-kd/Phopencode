@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.feature.files.logic.viewer
 import io.github.thewisekd.phopencode.core.model.FileEntry
 import io.github.thewisekd.phopencode.core.model.FileEntryType
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileContent
+import io.github.thewisekd.phopencode.feature.files.logic.contract.FileSizeLimits
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesException
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerContent
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
@@ -48,8 +50,12 @@ import kotlinx.coroutines.yield
  * @param path The file, from the route.
  * @param line The 1-based line to show, from the route.
  * @param files Reads the file.
- * @param warnBytes Above this, the file is read only after `ViewerIntent.OpenAnyway`.
- * @param maxBytes Above this, the file is never read.
+ * @param warnBytes Above this, the file is read only after `ViewerIntent.OpenAnyway` (used when
+ *   [fileSizeLimitBytes] is null or cannot be read).
+ * @param maxBytes Above this, the file is never read (used when [fileSizeLimitBytes] is null or
+ *   cannot be read).
+ * @param fileSizeLimitBytes Live configured file size limit from Settings; when given, governs the
+ *   warning threshold and scaled hard ceiling on every load and refresh.
  */
 class DefaultViewerPresenter(
     private val directory: String,
@@ -59,7 +65,10 @@ class DefaultViewerPresenter(
     private val scope: CoroutineScope,
     private val warnBytes: Long = DEFAULT_WARN_BYTES,
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
+    private val fileSizeLimitBytes: Flow<Long>? = null,
 ) : ViewerPresenter {
+    private data class Limits(val warnBytes: Long, val maxBytes: Long)
+
     /**
      * What a refresh compares: the stat behind what is shown. The path and the type are the file's
      * identity; [FileEntry.ignored] is a `.gitignore` marker, not the content's, and is left out.
@@ -74,12 +83,14 @@ class DefaultViewerPresenter(
     /**
      * @property busy A load or a refresh is on its way.
      * @property entry The last stat, behind what is shown; null before the first one.
+     * @property limits The limits in effect when [entry] was evaluated.
      * @property openAnyway The user opened the file above the warning limit.
      */
     private data class Model(
         val state: ViewerState,
         val busy: Boolean = true,
         val entry: FileEntry? = null,
+        val limits: Limits? = null,
         val openAnyway: Boolean = false,
     ) {
         override fun toString(): String = "Model(state=$state, busy=$busy, openAnyway=$openAnyway)"
@@ -168,64 +179,80 @@ class DefaultViewerPresenter(
 
     // Loading
 
-    /** A refresh: loads with the new stat only if it differs from the shown one. */
+    /** A refresh re-evaluates unchanged files too when the configured limits change. */
     private suspend fun check() {
+        val limits = currentLimits()
         val entry = try {
             files.stat(directory, path)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            finish(entry = null, result = Result.failure(e))
+            finish(entry = null, limits = null, result = Result.failure(e))
             return
         }
         val unchanged = synchronized(lock) {
-            val same = provablySame(model.entry, entry)
+            val same = provablySame(model.entry, entry) && model.limits == limits
             if (same) commit(model.copy(busy = false))
             same
         }
-        if (!unchanged) load(entry)
+        if (!unchanged) load(entry, limits)
     }
 
     /** Stats the file unless [entry] is given, then reads what the limits allow. */
-    private suspend fun load(entry: FileEntry?) {
+    private suspend fun load(entry: FileEntry?, resolvedLimits: Limits? = null) {
+        val limits = resolvedLimits ?: currentLimits()
         var stat: FileEntry? = entry
         val result = try {
             val known = stat ?: files.stat(directory, path).also { stat = it }
-            Result.success(content(known))
+            Result.success(content(known, limits))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
-        finish(stat, result)
+        finish(stat, limits, result)
     }
 
-    private suspend fun content(entry: FileEntry): ViewerContent {
+    private suspend fun currentLimits(): Limits {
+        val configured = fileSizeLimitBytes ?: return Limits(warnBytes, maxBytes)
+        val limit = try {
+            configured.first()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+            return Limits(warnBytes, maxBytes)
+        }
+        val (warn, max) = FileSizeLimits.viewerWarnAndMax(limit, warnBytes)
+        return Limits(warn, max)
+    }
+
+    private suspend fun content(entry: FileEntry, limits: Limits): ViewerContent {
         if (entry.type == FileEntryType.Directory) throw FilesException(FilesFailure.Unsupported)
         val size = entry.sizeBytes
         val opened = synchronized(lock) { model.openAnyway }
-        if (size != null && size > maxBytes) return ViewerContent.TooLarge(size, maxBytes, canOpenAnyway = false)
-        if (size != null && size > warnBytes && !opened) {
-            return ViewerContent.TooLarge(size, warnBytes, canOpenAnyway = true)
+        if (size != null && size > limits.maxBytes) return ViewerContent.TooLarge(size, limits.maxBytes, canOpenAnyway = false)
+        if (size != null && size > limits.warnBytes && !opened) {
+            return ViewerContent.TooLarge(size, limits.warnBytes, canOpenAnyway = true)
         }
-        val limit = if (opened) maxBytes else warnBytes
+        val limit = if (opened) limits.maxBytes else limits.warnBytes
         val bytes = try {
             files.read(directory, path, limit)
         } catch (e: FilesException) {
             if (e.failure != FilesFailure.TooLarge) throw e
             // Unknown size, or the file grew since the stat: it is above the limit of this read.
             val atLeast = maxOf(size ?: 0L, limit + 1)
-            return ViewerContent.TooLarge(atLeast, limit, canOpenAnyway = limit < maxBytes)
+            return ViewerContent.TooLarge(atLeast, limit, canOpenAnyway = limit < limits.maxBytes)
         }
         return ViewerDetection.detect(path, bytes)
     }
 
-    private fun finish(entry: FileEntry?, result: Result<ViewerContent>) {
+    private fun finish(entry: FileEntry?, limits: Limits?, result: Result<ViewerContent>) {
         val failure = result.exceptionOrNull()?.let { (it as? FilesException)?.failure ?: FilesFailure.Unknown }
         change { current ->
             current.copy(
                 busy = false,
                 entry = if (failure == null) entry else null,
+                limits = if (failure == null) limits else null,
                 state = current.state.copy(
                     loading = false,
                     content = result.getOrNull(),

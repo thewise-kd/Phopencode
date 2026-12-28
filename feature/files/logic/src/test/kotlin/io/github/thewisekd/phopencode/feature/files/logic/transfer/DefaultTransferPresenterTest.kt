@@ -100,7 +100,7 @@ class DefaultTransferPresenterTest {
     @Test
     fun `follows a real queue end to end`() = runTest {
         val transfers = FakeTransfers()
-        val queue = DefaultTransferQueue(transfers, backgroundScope)
+        val queue = testQueue(transfers, backgroundScope)
         val presenter = presenter(queue)
 
         presenter.onIntent(TransferIntent.Upload(listOf(FakeDocument("a.txt", ByteArray(3)))))

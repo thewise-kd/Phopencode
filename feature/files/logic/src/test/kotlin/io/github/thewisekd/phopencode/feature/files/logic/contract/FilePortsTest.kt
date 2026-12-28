@@ -38,7 +38,7 @@ class FilePortsTest {
             { NoFileService.upload(ROOT, "a.txt", ByteArrayInputStream(byteArrayOf(1)), overwrite = false) {} },
             { NoFileService.download(ROOT, "a.txt", sink) {} },
             { NoFileService.findNames(ROOT, "main", limit = 10) },
-            { NoFileService.searchContent(ROOT, "main", ContentSearchTool.Ripgrep, limit = 10) },
+            { NoFileService.searchContent(ROOT, "main", limit = 10) },
         )
 
         calls.forEach { call -> assertEquals(FilesFailure.Unsupported, failure(call)) }

@@ -16,6 +16,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.LocalDocument
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferId
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferJob
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferQueue
+import io.github.thewisekd.phopencode.feature.files.logic.contract.TransferStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Before
@@ -48,6 +49,7 @@ private class FakeQueue(initial: List<TransferJob>) : TransferQueue {
 
     override fun cancel(id: TransferId) {
         cancelled += id
+        jobs.value = jobs.value.map { if (it.id == id) it.copy(status = TransferStatus.Cancelled) else it }
     }
 
     override fun clearFinished() = error("not used")
@@ -245,9 +247,26 @@ class TransferServiceTest {
         val controller = started()
 
         controller.withIntent(TransferService.cancelIntent(context)).startCommand(0, 2)
-        idle()
+        // Before the main dispatcher gets another turn, the service must already be idle.
+        assertTrue(shadowOf(controller.get()).isStoppedBySelf)
+        assertTrue(shadowOf(controller.get()).isForegroundStopped)
+        // The cancelAll extension uses newest-first cancellation for non-production queues.
+        assertEquals(listOf(AWAITING.id, QUEUED.id, UPLOADING.id), queue.cancelled)
+    }
 
-        assertEquals(listOf(UPLOADING.id, QUEUED.id, AWAITING.id), queue.cancelled)
+    @Test
+    fun `a cold cancel releases grants even when the foreground start is refused`() {
+        val document = Uri.parse("content://test.documents/doc/1")
+        context.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        queue.jobs.value = listOf(AWAITING)
+        val controller = Robolectric.buildService(TransferService::class.java, TransferService.cancelIntent(context)).create()
+        controllers += controller
+        shadowOf(controller.get()).setThrowInStartForeground(IllegalStateException("not allowed"))
+
+        controller.startCommand(0, 1)
+
+        assertTrue(shadowOf(controller.get()).isStoppedBySelf)
+        assertTrue(context.contentResolver.persistedUriPermissions.isEmpty())
     }
 
     @Test
