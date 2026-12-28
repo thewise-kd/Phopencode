@@ -1,6 +1,9 @@
 package io.github.thewisekd.phopencode.feature.notify.ui.setup
 
 import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -73,11 +77,11 @@ internal const val NTFY_APP_PAGE: String = "https://docs.ntfy.sh/subscribe/phone
  * The notification setup, `NotifyRoute.Setup`. Draws [state] and sends [onIntent]; the presenter
  * decides everything else. Sections, each a rounded card under a heading, in the style of the other
  * screens:
- * - The ntfy app: why it is needed and the subscription link. The link is opened with the system's
- *   handler (`LocalUriHandler`), which the ntfy app answers for `ntfy://`; when nothing answers, a
+ * - The ntfy app: why it is needed and the subscription link. Only the official ntfy package can
+ *   receive the `ntfy://` subscription; when it cannot open the link, a
  *   note says the app is missing and offers ntfy's page on its phone apps. The topic is a secret:
  *   the screen shows the link with the topic replaced by dots, and the link itself reaches only the
- *   handler, never a text, a description, a log or saved state.
+ *   ntfy app, never a text, a description, a log or saved state.
  * - The service on the server: its status, read again on demand, and install or remove. Removing
  *   asks first.
  * - A test notification, and whether the ntfy server took the last one.
@@ -212,6 +216,15 @@ private fun Section(heading: String, content: @Composable ColumnScope.() -> Unit
     }
 }
 
+/** Never retry implicitly: any app can claim ntfy://, and the URI contains the secret topic. */
+private fun openSubscription(context: Context, link: String): Boolean = try {
+    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage("io.heckel.ntfy"))
+    true
+} catch (_: RuntimeException) {
+    // Missing or refused. The exception itself may contain the URI.
+    false
+}
+
 /**
  * Why ntfy is needed and the link to subscribe with. Whether the app was missing is the screen's
  * own state: it comes from the system, not from the presenter.
@@ -219,6 +232,7 @@ private fun Section(heading: String, content: @Composable ColumnScope.() -> Unit
 @Composable
 private fun AppCard(state: SetupState) {
     val spacing = PhopencodeTheme.spacing
+    val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     var appMissing by rememberSaveable { mutableStateOf(false) }
 
@@ -250,7 +264,7 @@ private fun AppCard(state: SetupState) {
         )
     }
     Button(
-        onClick = { if (link != null) appMissing = !open(link) },
+        onClick = { if (link != null) appMissing = !openSubscription(context, link) },
         enabled = link != null,
         modifier = Modifier
             .fillMaxWidth()

@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.notify.ui.setup
 
+import android.content.Intent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,12 +97,16 @@ class SetupScreenBehaviorTest {
     }
 
     @Test
-    fun `subscribing opens the link with the system`() {
+    fun `only the official ntfy package receives the subscription URI`() {
         val harness = compose.showSetup(loadedState)
 
         tagged(SETUP_OPEN_TAG).performClick()
 
-        assertEquals(listOf(link), harness.uris.opened)
+        val launch = harness.uris.launches.single()
+        assertEquals(Intent.ACTION_VIEW, launch.action)
+        assertEquals("io.heckel.ntfy", launch.`package`)
+        assertTrue(launch.dataString == link)
+        assertTrue(harness.uris.opened.isEmpty())
         compose.onNodeWithTag(SETUP_APP_MISSING_TAG).assertDoesNotExist()
         assertTrue(harness.intents.isEmpty())
     }
@@ -114,6 +119,8 @@ class SetupScreenBehaviorTest {
         tagged(SETUP_OPEN_TAG).performClick()
         tagged(SETUP_APP_MISSING_TAG).assertIsDisplayed()
         assertTopicHidden()
+        assertEquals("io.heckel.ntfy", uris.launches.single().`package`)
+        assertTrue(uris.opened.isEmpty())
 
         uris.missing = false
         tagged(SETUP_GET_APP_TAG).performClick()
@@ -121,7 +128,22 @@ class SetupScreenBehaviorTest {
 
         tagged(SETUP_OPEN_TAG).performClick()
         compose.onNodeWithTag(SETUP_APP_MISSING_TAG).assertDoesNotExist()
-        assertEquals(listOf(EXPECTED_APP_PAGE, link), uris.opened)
+        assertEquals(listOf(EXPECTED_APP_PAGE), uris.opened)
+        assertEquals(2, uris.launches.size)
+        assertEquals("io.heckel.ntfy", uris.launches.last().`package`)
+    }
+
+    @Test
+    fun `a refused ntfy launch never exposes the URI through a fallback or error`() {
+        val uris = FakeUriHandler().apply { denied = true }
+        compose.showSetup(loadedState, uris)
+
+        tagged(SETUP_OPEN_TAG).performClick()
+
+        tagged(SETUP_APP_MISSING_TAG).assertIsDisplayed()
+        assertTopicHidden()
+        assertEquals("io.heckel.ntfy", uris.launches.single().`package`)
+        assertTrue(uris.opened.isEmpty())
     }
 
     @Test

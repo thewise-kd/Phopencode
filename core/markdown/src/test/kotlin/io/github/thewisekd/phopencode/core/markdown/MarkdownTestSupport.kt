@@ -1,5 +1,7 @@
 package io.github.thewisekd.phopencode.core.markdown
 
+import android.content.ContextWrapper
+import android.content.Intent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
@@ -8,9 +10,9 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -26,23 +28,30 @@ import androidx.compose.ui.unit.dp
 internal val CONTAINER_WIDTH = 360.dp
 
 /** Records what the component asks the system to open. */
-internal class RecordingUriHandler(private val failure: RuntimeException? = null) : UriHandler {
-    val opened = mutableListOf<String>()
+internal class RecordingLauncher(private val failure: RuntimeException? = null) {
+    val intents = mutableListOf<Intent>()
+    val opened get() = intents.map { it.dataString }
 
-    override fun openUri(uri: String) {
-        opened += uri
+    fun launch(intent: Intent) {
+        intents += intent
         failure?.let { throw it }
     }
 }
 
 internal fun ComposeContentTestRule.setMarkdownContent(
-    uriHandler: UriHandler = RecordingUriHandler(),
+    launcher: RecordingLauncher = RecordingLauncher(),
     darkTheme: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     setContent {
         MaterialTheme(colorScheme = if (darkTheme) darkColorScheme() else lightColorScheme()) {
-            CompositionLocalProvider(LocalUriHandler provides uriHandler) {
+            val base = LocalContext.current
+            val context = remember(base) {
+                object : ContextWrapper(base) {
+                    override fun startActivity(intent: Intent) = launcher.launch(intent)
+                }
+            }
+            CompositionLocalProvider(LocalContext provides context) {
                 Surface {
                     Box(Modifier.width(CONTAINER_WIDTH)) { content() }
                 }

@@ -18,8 +18,10 @@ import com.mikepenz.markdown.compose.elements.MarkdownHighlightedCode
 import dev.snipme.highlights.Highlights
 import dev.snipme.highlights.model.SyntaxThemes
 
+private const val MAX_HIGHLIGHT_LENGTH = 8 * 1024
+
 /**
- * One code block: highlighted when [language] is declared in [CodeLanguages], plain
+ * One code block: highlighted when small and [language] is declared in [CodeLanguages], plain
  * otherwise. Each block gets its own Highlights builder, because a builder is mutable and
  * blocks may be highlighted at the same time.
  */
@@ -31,7 +33,7 @@ internal fun CodeBlock(
     darkTheme: Boolean,
     highlightImmediately: Boolean,
 ) {
-    val syntax = CodeLanguages.find(language)
+    val syntax = if (code.length <= MAX_HIGHLIGHT_LENGTH) CodeLanguages.find(language) else null
     if (syntax == null) {
         PlainCode(code, style)
         return

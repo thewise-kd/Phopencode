@@ -1,8 +1,13 @@
 package io.github.thewisekd.phopencode.feature.notify.ui.setup
 
+import android.content.ActivityNotFoundException
+import android.content.ContextWrapper
+import android.content.Intent
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsNode
@@ -40,9 +45,17 @@ internal val loadedState = SetupState(
 /** Where the "get the app" button must send the user: ntfy's own page on its phone apps. */
 internal const val EXPECTED_APP_PAGE = "https://docs.ntfy.sh/subscribe/phone/"
 
-/** Records the links the screen opens; [missing] makes it fail as Android does when no app handles one. */
+/** Records browser links separately from direct app launches, including failed attempts. */
 internal class FakeUriHandler(var missing: Boolean = false) : UriHandler {
     val opened: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    val launches: MutableList<Intent> = Collections.synchronizedList(mutableListOf())
+    var denied = false
+
+    fun launch(intent: Intent) {
+        launches += intent
+        if (denied) throw SecurityException("Denied $intent")
+        if (missing) throw ActivityNotFoundException("Missing $intent")
+    }
 
     override fun openUri(uri: String) {
         // Compose's AndroidUriHandler wraps ActivityNotFoundException in this, with the URI in the message.
@@ -64,7 +77,13 @@ internal fun ComposeContentTestRule.showSetup(
     val harness = SetupHarness(uris)
     setContent {
         PhopencodeTheme(darkTheme = false) {
-            CompositionLocalProvider(LocalUriHandler provides uris) {
+            val base = LocalContext.current
+            val context = remember(base) {
+                object : ContextWrapper(base) {
+                    override fun startActivity(intent: Intent) = uris.launch(intent)
+                }
+            }
+            CompositionLocalProvider(LocalContext provides context, LocalUriHandler provides uris) {
                 Surface {
                     SetupScreen(NotifyRoute.Setup, state, onIntent = { harness.intents += it })
                 }

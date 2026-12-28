@@ -115,6 +115,26 @@ class MarkdownRenderingTest {
     }
 
     @Test
+    fun `an oversized document shows only a bounded plain preview without live links`() {
+        val prefix = "# Title\n\n[link](https://example.com/)\n"
+        compose.setMarkdownContent { MarkdownView(prefix + "x".repeat(200_000) + "tail") }
+
+        val preview = compose.onNodeWithTag(MARKDOWN_FALLBACK_TAG, useUnmergedTree = true).annotatedText()
+        assertTrue(preview.text.startsWith(prefix))
+        assertTrue(preview.length <= 65_536 && preview.text.endsWith("…"))
+        assertTrue(preview.getLinkAnnotations(0, preview.length).isEmpty())
+    }
+
+    @Test
+    fun `a long Kotlin block retains the full text without highlighting`() {
+        val code = "fun main() {\n" + "    // body\n".repeat(800) + "}"
+        compose.setMarkdownContent { MarkdownView("```kotlin\n$code\n```") }
+        compose.awaitText(code)
+        val text = compose.onNodeWithText(code, useUnmergedTree = true).annotatedText()
+        assertTrue(text.spanStyles.isEmpty(), "large block was highlighted")
+    }
+
+    @Test
     fun `an unknown language renders as plain code`() {
         val code = "fun$CODE_TAIL"
         compose.setMarkdownContent { MarkdownView("```brainfuck\n$code\n```") }
