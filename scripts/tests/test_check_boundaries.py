@@ -481,6 +481,46 @@ class PasswordAssignments(GitRepoCase):
                    f'- run: "db_{PASSWORD}=\\"${{PREFIX}}\\"${{OTP}} deploy"\n')
         self.assert_clean()
 
+    def test_prose_does_not_set_shell_quote_state_for_documentation_examples(self):
+        self.track('guide.md', "Here's how:\n```sh\n"
+                   f'export DB_{PASSWORD.upper()}=$(seed)\nexport db_{PASSWORD}=$(seed)\n```\n')
+        self.assert_clean()
+
+    def test_whole_quoted_workflow_options_require_a_complete_actions_reference(self):
+        ref = '${{ secrets.DB_PASSWORD }}'
+        option = f'--{PASSWORD}='
+        self.track('ci.yml', f'run: |\n  client "{option}{ref}"\n  client \'{option}{ref}\'>out\n'
+                   f'  client "{option}{ref}{REAL_VALUE}"\n  client "{option}{ref}"{REAL_VALUE}\n'
+                   f'  client "{option}{ref}>{REAL_VALUE}"\n')
+        result = self.check()
+        for line in (2, 3):
+            self.assertNotIn(f'ci.yml:{line}:', result.stdout)
+        for line in (4, 5, 6):
+            self.assert_problem(f'ci.yml:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_shell_escapes_do_not_end_short_password_prefixes(self):
+        script = ''.join(f'  db_{PASSWORD}=ab\\{operator}{REAL_VALUE}\n' for operator in '&|; ')
+        self.track('start.sh', script)
+        self.track('ci.yml', 'run: |\n' + script)
+        result = self.check()
+        for line in range(1, 5):
+            self.assert_problem(f'start.sh:{line}', 'hard-coded', result)
+            self.assert_problem(f'ci.yml:{line + 1}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_unbraced_shell_positionals_are_one_digit(self):
+        option = f'client --{PASSWORD}='
+        self.track('start.sh', f'{option}$1>result.txt\n{option}$9<input.txt\n'
+                   f'{option}$12>result.txt\n{option}$1{REAL_VALUE}>result.txt\n'
+                   f'{option}$12\n{option}="$12"\n')
+        result = self.check()
+        for line in (1, 2):
+            self.assertNotIn(f'start.sh:{line}:', result.stdout)
+        for line in (3, 4, 5, 6):
+            self.assert_problem(f'start.sh:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
     def test_redirection_ends_a_shell_reference_word(self):
         self.track('start.sh', f'client --{PASSWORD}="${{DB_PASSWORD}}">result.txt\n'
                    f'db_{PASSWORD}="${{PREFIX}}"${{OTP}}<input.txt\n'
@@ -495,6 +535,7 @@ class PasswordAssignments(GitRepoCase):
 
     def test_an_embedded_script_can_have_a_reference_on_its_own_line(self):
         self.track('ci.yml', "run: |\n  sh -c 'set -e\n"
+                   f'    db_{PASSWORD}="$VALUE"\n'
                    f"    db_{PASSWORD}=$VALUE\n    exec client'\n")
         self.assert_clean()
 
@@ -549,10 +590,15 @@ class PasswordAssignments(GitRepoCase):
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
     def test_config_shebang_does_not_hide_multiline_or_redirected_literals(self):
-        self.track('.env', f'#!/bin/sh\ndb_{PASSWORD}="\n{REAL_VALUE}"\n')
+        self.track('.env', f'#!/bin/sh\ndb_{PASSWORD}="\n{REAL_VALUE}"\n'
+                   f'db_{PASSWORD}=${{PREFIX}}"{REAL_VALUE}"\n'
+                   f'DB_{PASSWORD.upper()}="$PREFIX"/{REAL_VALUE}\n'
+                   f'DB_{PASSWORD.upper()}="$VALUE">{REAL_VALUE}\n'
+                   f'DB_{PASSWORD.upper()}="$(seed)"\n')
         self.track('data.yml', f'#!/bin/sh\n- DB_{PASSWORD.upper()}=$(seed)>{REAL_VALUE}\n')
         result = self.check()
-        self.assert_problem('.env:2', 'hard-coded', result)
+        for line in (2, 4, 5, 6, 7):
+            self.assert_problem(f'.env:{line}', 'hard-coded', result)
         self.assert_problem('data.yml:2', 'hard-coded', result)
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
