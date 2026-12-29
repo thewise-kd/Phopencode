@@ -145,9 +145,9 @@ internal class SaveFailingProfiles(private val inner: FakeProfileRepository) : P
     @Volatile
     var failSaves: Boolean = false
 
-    override suspend fun save(profile: ServerProfile) {
+    override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? {
         if (failSaves) throw IOException("Fake save failure")
-        inner.save(profile)
+        return inner.update(id, transform)
     }
 }
 

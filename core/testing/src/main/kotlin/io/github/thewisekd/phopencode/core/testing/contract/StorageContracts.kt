@@ -168,6 +168,16 @@ fun profileRepositoryContract(newRepository: suspend () -> ProfileRepository): L
         expectEqual(setOf("new", "b"), repository.list().map { it.name }.toSet(), "names")
         expectEqual(2, repository.list().size, "count")
     }
+    case("update changes only the current profile and never recreates a missing one") {
+        val repository = newRepository()
+        val saved = profile("a").copy(portKnock = SecretRef("new"))
+        repository.save(saved)
+        expectEqual(null, repository.update(saved.id) { null }, "rejected update")
+        val renamed = saved.copy(name = "renamed")
+        expectEqual(renamed, repository.update(saved.id) { it.copy(name = "renamed") }, "updated profile")
+        expectEqual(null, repository.update(ServerProfileId("missing")) { error("missing") }, "missing profile")
+        expectEqual(listOf(renamed), repository.list(), "profiles")
+    }
     case("marking a profile used is a save, and reorders the list") {
         val repository = newRepository()
         repository.save(profile("a"))

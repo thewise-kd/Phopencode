@@ -18,6 +18,17 @@ internal class DataStoreProfileRepository(private val store: DataStore<List<Serv
         store.updateData { profiles -> profiles.filterNot { it.id == profile.id } + profile }
     }
 
+    override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? {
+        var saved: ServerProfile? = null
+        store.updateData { profiles ->
+            saved = profiles.firstOrNull { it.id == id }?.let(transform)
+            val next = saved ?: return@updateData profiles
+            require(next.id == id)
+            profiles.filterNot { it.id == id } + next
+        }
+        return saved
+    }
+
     override suspend fun delete(id: ServerProfileId) {
         store.updateData { profiles -> profiles.filterNot { it.id == id } }
     }

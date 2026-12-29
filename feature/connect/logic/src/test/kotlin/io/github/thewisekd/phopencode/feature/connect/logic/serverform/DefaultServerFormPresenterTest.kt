@@ -1137,6 +1137,91 @@ class DefaultServerFormPresenterTest {
     }
 
     @Test
+    fun `closing during the reference check after disabling still forgets the old sequence`() = runTest {
+        seedKnockProfile()
+        val screen = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
+        val presenter = presenter(serverId, screen)
+        runCurrent()
+        val gate = CompletableDeferred<Unit>()
+        profiles.listGate = gate
+        presenter.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertNull(fakeProfiles.list().single().portKnock)
+        assertEquals(knockConfig, storedKnock(oldKnockRef))
+
+        screen.cancel()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+    }
+
+    @Test
+    fun `cancellation inside a committed disable still forgets the old sequence after read-back`() = runTest {
+        seedKnockProfile()
+        val screen = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
+        val presenter = presenter(serverId, screen)
+        runCurrent()
+        profiles.afterSaveGate = CompletableDeferred()
+        profiles.storedVersion = { it.copy(lastUsedAt = usedAt + 1.seconds) }
+        presenter.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        screen.cancel()
+        runCurrent()
+
+        assertNull(fakeProfiles.list().single().portKnock)
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+    }
+
+    @Test
+    fun `a second editor cannot rename a profile using a disabled knock reference`() = runTest {
+        val original = seedKnockProfile()
+        val first = presenter(serverId)
+        val stale = presenter(serverId)
+        runCurrent()
+        first.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        first.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+
+        stale.events.test {
+            stale.onIntent(ServerFormIntent.NameChanged("Renamed"))
+            stale.onIntent(ServerFormIntent.Save)
+            runCurrent()
+            expectNoEvents()
+        }
+        assertEquals(ServerFormError.SaveFailed, stale.state.value.error)
+        assertEquals(original.copy(portKnock = null), fakeProfiles.list().single())
+    }
+
+    @Test
+    fun `a rotation while another save is pending rejects the stale save and rolls back its secret`() = runTest {
+        val original = seedKnockProfile()
+        val stale = presenter(serverId)
+        val first = presenter(serverId)
+        runCurrent()
+        val gate = CompletableDeferred<Unit>()
+        profiles.saveGate = gate
+        stale.onIntent(ServerFormIntent.PasswordChanged("replacement"))
+        stale.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        profiles.saveGate = null
+        first.onIntent(ServerFormIntent.KnockChanged(knockForm.copy(closeSteps = emptyList())))
+        first.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals(ServerFormError.SaveFailed, stale.state.value.error)
+        val saved = fakeProfiles.list().single()
+        assertEquals(original.copy(portKnock = saved.portKnock), saved)
+        assertTrue(storedKnock(saved.portKnock!!).closeSteps.isEmpty())
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+        assertEquals(3, fakeSecrets.entryCount)
+    }
+
+    @Test
     fun `when other references cannot be checked cleanup keeps the old secret without failing the save`() = runTest {
         seedKnockProfile()
         val presenter = presenter(serverId)
@@ -1305,6 +1390,7 @@ private class ScriptedProfiles(private val fake: FakeProfileRepository) : Profil
     var failSave = false
     var throwAfterSave = false
     var failList = false
+    var listGate: CompletableDeferred<Unit>? = null
     var saveGate: CompletableDeferred<Unit>? = null
     var afterSaveGate: CompletableDeferred<Unit>? = null
 
@@ -1315,17 +1401,24 @@ private class ScriptedProfiles(private val fake: FakeProfileRepository) : Profil
 
     override suspend fun list(): List<ServerProfile> {
         listCalls++
+        listGate?.await()
         if (failList) throw IOException("list failed")
         return fake.list()
     }
 
-    override suspend fun save(profile: ServerProfile) {
+    override suspend fun save(profile: ServerProfile) = scriptedSave { fake.save(storedVersion(profile)) }
+
+    override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? =
+        scriptedSave { fake.update(id) { transform(it)?.let(storedVersion) } }
+
+    private suspend fun <T> scriptedSave(write: suspend () -> T): T {
         saveCalls++
         saveGate?.await()
         if (failSave) throw IOException("save failed")
-        fake.save(storedVersion(profile))
+        val saved = write()
         afterSaveGate?.await()
         if (throwAfterSave) throw IOException("save reported failure")
+        return saved
     }
 
     override suspend fun delete(id: ServerProfileId) = fake.delete(id)

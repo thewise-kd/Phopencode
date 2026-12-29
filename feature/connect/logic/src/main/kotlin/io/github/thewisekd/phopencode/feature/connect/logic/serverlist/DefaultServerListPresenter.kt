@@ -121,15 +121,8 @@ class DefaultServerListPresenter(
     private suspend fun select(id: ServerProfileId) {
         val selected = writes.withLock {
             attempt(ServerListError.SaveFailed) {
-                if (profiles.list().none { it.id == id }) return@attempt false
                 val usedAt = clock.now()
-                // ProfileRepository has no atomic update, and the mutex covers this presenter only.
-                // Re-reading right before the save keeps another screen's latest edit and skips a
-                // server deleted meanwhile; a change landing between this read and the save is
-                // still lost or undone.
-                val fresh = profiles.list().firstOrNull { it.id == id } ?: return@attempt false
-                profiles.save(fresh.copy(lastUsedAt = usedAt))
-                true
+                profiles.update(id) { it.copy(lastUsedAt = usedAt) } != null
             } ?: false
         }
         if (selected) send(ServerListEvent.OpenProgress(id))

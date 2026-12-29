@@ -96,6 +96,9 @@ internal class FakeProfiles(vararg profiles: ServerProfile) : ProfileRepository 
         saved.value = saved.value.filterNot { it.id == profile.id } + profile
     }
 
+    override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? =
+        error("Restore does not edit profiles")
+
     override suspend fun delete(id: ServerProfileId) {
         saved.value = saved.value.filterNot { it.id == id }
     }

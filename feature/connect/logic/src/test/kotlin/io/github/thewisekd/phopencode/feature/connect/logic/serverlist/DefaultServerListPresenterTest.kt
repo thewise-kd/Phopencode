@@ -177,17 +177,10 @@ class DefaultServerListPresenterTest {
         assertEquals(ServerListState(loading = false, error = ServerListError.LoadFailed), presenter.state.value)
     }
 
-    /** Runs [afterFirstList] once, right after the first [ProfileRepository.list] call returns. */
-    private fun afterFirstList(afterFirstList: suspend () -> Unit) = object : ProfileRepository by profiles {
-        private var done = false
-
-        override suspend fun list(): List<ServerProfile> {
-            val result = profiles.list()
-            if (!done) {
-                done = true
-                afterFirstList()
-            }
-            return result
+    private fun beforeUpdate(action: suspend () -> Unit) = object : ProfileRepository by profiles {
+        override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? {
+            action()
+            return profiles.update(id, transform)
         }
     }
 
@@ -195,7 +188,7 @@ class DefaultServerListPresenterTest {
     fun `a server deleted elsewhere between select's read and save is not resurrected`() = runTest {
         val a = profile("a")
         profiles.save(a)
-        val presenter = presenter(afterFirstList { profiles.delete(a.id) })
+        val presenter = presenter(beforeUpdate { profiles.delete(a.id) })
         val events = collectEvents(presenter)
         runCurrent()
 
@@ -208,17 +201,29 @@ class DefaultServerListPresenterTest {
     }
 
     @Test
-    fun `select saves the fields another screen changed after its first read`() = runTest {
+    fun `select saves the fields another screen changed just before the write`() = runTest {
         val a = profile("a", name = "old name")
         val renamed = a.copy(name = "new name", port = 2222)
         profiles.save(a)
-        val presenter = presenter(afterFirstList { profiles.save(renamed) })
+        val presenter = presenter(beforeUpdate { profiles.save(renamed) })
         runCurrent()
 
         presenter.onIntent(ServerListIntent.Select(a.id))
         runCurrent()
 
         assertEquals(renamed.copy(lastUsedAt = now), profiles.list().single())
+    }
+
+    @Test
+    fun `marking used cannot restore a knock removed just before the write`() = runTest {
+        val disabled = profile("a")
+        profiles.save(disabled.copy(portKnock = SecretRef("knock")))
+        val presenter = presenter(beforeUpdate { profiles.save(disabled) })
+        runCurrent()
+        presenter.onIntent(ServerListIntent.Select(disabled.id))
+        runCurrent()
+
+        assertEquals(disabled.copy(lastUsedAt = now), profiles.list().single())
     }
 
     @Test

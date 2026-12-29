@@ -396,34 +396,39 @@ class DefaultProgressPresenter(
             deleteQuietly(ref)
             return storeFailed(e)
         }
-        val updated = profile.copy(opencodeCredential = ref)
         try {
-            profiles.save(updated)
+            return checkNotNull(profiles.update(serverId) { current ->
+                // Keep concurrent knock and metadata edits, but never attach the password to a
+                // different target or overwrite a concurrent credential change.
+                val expected = profile.copy(
+                    name = current.name, lastUsedAt = current.lastUsedAt, portKnock = current.portKnock,
+                )
+                if (current == expected) current.copy(opencodeCredential = ref) else null
+            })
         } catch (e: CancellationException) {
             withContext(NonCancellable) { settleFailedSave(ref) }
             throw e
         } catch (e: Exception) {
-            if (!settleFailedSave(ref)) return storeFailed(e)
+            return settleFailedSave(ref) ?: storeFailed(e)
         }
-        return updated
     }
 
     /**
-     * After a profile save that failed or was cancelled: true if the stored profile points at [ref]
+     * After a profile save that failed or was cancelled: the stored profile if it points at [ref]
      * all the same. Otherwise [ref] is deleted, unless the profile cannot be read, when it is kept as
      * an orphan rather than risk a profile pointing at nothing.
      */
-    private suspend fun settleFailedSave(ref: SecretRef): Boolean {
+    private suspend fun settleFailedSave(ref: SecretRef): ServerProfile? {
         val stored = try {
             profiles.list().firstOrNull { it.id == serverId }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            return false
+            return null
         }
-        if (stored?.opencodeCredential == ref) return true
+        if (stored?.opencodeCredential == ref) return stored
         deleteQuietly(ref)
-        return false
+        return null
     }
 
     private fun storeFailed(cause: Exception): ServerProfile? {

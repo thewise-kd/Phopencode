@@ -283,7 +283,7 @@ class DefaultServerFormPresenter(
         original = written
         originalKnock = knock
         publishSaved(written, taken)
-        forgetSuperseded(old, written)
+        withContext(NonCancellable) { forgetSuperseded(old, written) }
         eventChannel.trySend(ServerFormEvent.Saved(written.id))
     }
 
@@ -421,15 +421,28 @@ class DefaultServerFormPresenter(
             deleteQuietly(created)
             return saveFailed()
         }
+        val old = original
         try {
-            profiles.save(profile)
-            return profile
+            if (old == null) {
+                profiles.save(profile)
+                return profile
+            }
+            // Another editor may already have retired this draft's secrets. Check and replace
+            // in one transaction, carrying forward any selection made while the form was open.
+            val written = profiles.update(profile.id) { current ->
+                if (current != old.copy(lastUsedAt = current.lastUsedAt)) return@update null
+                profile.copy(lastUsedAt = current.lastUsedAt)
+            }
+            if (written != null) return written
+            withContext(NonCancellable) { deleteQuietly(created) }
+            return saveFailed()
         } catch (e: CancellationException) {
-            // Same rules as a failure below, so a save cut short leaves no secret behind for nothing.
-            withContext(NonCancellable) { settleFailedWrite(profile, created) }
+            withContext(NonCancellable) {
+                settleFailedWrite(profile, created)?.let { forgetSuperseded(old, it) }
+            }
             throw e
         } catch (_: Exception) {
-            return settleFailedWrite(profile, created) ?: saveFailed()
+            return withContext(NonCancellable) { settleFailedWrite(profile, created) } ?: saveFailed()
         }
     }
 
@@ -441,7 +454,7 @@ class DefaultServerFormPresenter(
      * - if storage cannot be read, every new secret is kept, at worst as an orphan.
      *
      * Returns the stored profile if our write committed (it refers to a new secret, or equals
-     * [profile] when there was none), or null.
+     * [profile] apart from `lastUsedAt` when there was none), or null.
      */
     private suspend fun settleFailedWrite(profile: ServerProfile, created: List<SecretRef>): ServerProfile? {
         val stored = try {
@@ -453,7 +466,8 @@ class DefaultServerFormPresenter(
         }
         val inUse = stored?.secretRefs().orEmpty()
         deleteQuietly(created.filter { it !in inUse })
-        val committed = stored != null && (created.any { it in inUse } || stored == profile)
+        val committed = stored != null &&
+            (created.any { it in inUse } || stored == profile.copy(lastUsedAt = stored.lastUsedAt))
         return stored.takeIf { committed }
     }
 

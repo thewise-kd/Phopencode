@@ -13,6 +13,7 @@ import io.github.thewisekd.phopencode.core.remote.detect.ServerLookup
 import io.github.thewisekd.phopencode.core.remote.detect.ServerSource
 import io.github.thewisekd.phopencode.core.storage_api.HostEndpoint
 import io.github.thewisekd.phopencode.core.storage_api.PortKnockCodec
+import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressAction
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressError
@@ -591,6 +592,32 @@ class DefaultProgressPresenterTest {
         assertFalse(OTHER_PASSWORD in state.toString())
         assertEquals(listOf<ProgressEvent>(ProgressEvent.Connected), events)
         assertEquals(OTHER_PASSWORD, fx.clients.passwords.last())
+    }
+
+    @Test
+    fun `submitting a password cannot restore a knock removed while storing the password`() = runProgressTest {
+        val fx = ProgressFixture(this)
+        val ref = SecretRef("knock")
+        val config = PortKnockConfig(openSteps = listOf(PortKnockStep(4321, PortKnockProtocol.TCP)))
+        val disabled = profile(opencodeCredential = null)
+        fx.seed(disabled.copy(portKnock = ref))
+        PortKnockCodec.encode(config).use { fx.secrets.put(ref, it) }
+        fx.trust()
+        fx.clients.serverPassword = OTHER_PASSWORD
+        val presenter = fx.presenter(secretStore = object : SecretStore by fx.secrets {
+            override suspend fun put(ref: SecretRef, value: SecretValue) {
+                fx.secrets.put(ref, value)
+                fx.profiles.save(disabled)
+                fx.secrets.delete(SecretRef("knock"))
+            }
+        })
+        runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+
+        assertEquals(disabled.copy(opencodeCredential = SecretRef("new-ref-1")), fx.storedProfile())
+        assertEquals(ProgressStep.Connected, presenter.state.value.step)
     }
 
     @Test

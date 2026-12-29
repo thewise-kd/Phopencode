@@ -116,6 +116,16 @@ class FakeProfileRepository : ProfileRepository {
         profiles.update { it + (profile.id to profile) }
     }
 
+    override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? {
+        failIf(unavailable)
+        while (true) {
+            val current = profiles.value
+            val next = current[id]?.let(transform) ?: return null
+            require(next.id == id)
+            if (profiles.compareAndSet(current, current + (id to next))) return next
+        }
+    }
+
     override suspend fun delete(id: ServerProfileId) {
         failIf(unavailable)
         profiles.update { it - id }
