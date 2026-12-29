@@ -271,12 +271,28 @@ class ReleasedTest(unittest.TestCase):
                     with self.subTest(doc=doc, feature=feature):
                         self.assertIn(feature, text, "%s omits %s" % (doc, feature))
 
+    def test_readmes_distinguish_knockd_from_the_published_apk(self):
+        for doc, qualifier in (("README.md", "development"), ("README.tr.md", "geliştirme")):
+            with self.subTest(doc=doc):
+                paragraphs = HTML_COMMENT.sub("", read(doc)).lower().split("\n\n")
+                self.assertTrue(any("knockd" in p and qualifier in p and PUBLISHED_TAG in p
+                                    for p in paragraphs), doc + " needs a version note for knockd")
+
+    def test_guides_cover_knockd_and_mobile_network_caveats(self):
+        for pair in PAIRS[1:]:
+            for doc in pair:
+                text = HTML_COMMENT.sub("", read(doc))
+                for term in ("knockd", "CGNAT", "UDP"):
+                    with self.subTest(doc=doc, term=term):
+                        self.assertTrue(term in text, "%s omits %s" % (doc, term))
+
     def test_security_models_cover_release_and_source_hardening(self):
         for doc in PAIRS[2]:
             text = read(doc)
             for term in (f"**{PUBLISHED_TAG}**", "P16", "KeepAliveService", "TransferService", "guideSeen",
                          "previewNoticeAccepted", "ServiceWorkerController", "Reporting-Endpoints",
-                         "report-uri", "FLAG_SECURE", "deleteAllData()", "io.heckel.ntfy"):
+                         "report-uri", "FLAG_SECURE", "deleteAllData()", "io.heckel.ntfy",
+                         "SecretStore", "VPN"):
                 with self.subTest(doc=doc, term=term):
                     self.assertTrue(term in text, "%s omits %s" % (doc, term))
 

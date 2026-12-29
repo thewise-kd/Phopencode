@@ -125,6 +125,37 @@ To read it again at any time, open **Settings** from the server list and tap **U
      fixed port. Leave it empty to find the running server automatically.
 3. Save.
 
+### Port knocking (`knockd`, optional)
+
+**Development builds only:** the v0.2.0 APK does not include this option. Leave it off (the
+default for each profile) unless your server already uses `knockd` to open the SSH port.
+
+1. When adding or editing the server, expand **Port knocking (knockd)** and turn on
+   **Use port knocking**.
+2. Under **Open sequence**, enter the server's 1–8 steps in order. For each step, enter the
+   port (1–65535) and select **TCP** or **UDP**. Tap **Add open step** for the next one.
+3. If your server expects a close sequence, tap **Add close step** under **Close sequence (optional)**
+   and enter up to 8 steps in the same way. Otherwise leave it empty.
+4. **Delay between steps (ms)** applies to both sequences (0–2000, default 150).
+   **Delay after knocking (ms)** is the wait after the last opening step before SSH starts
+   (0–5000, default 400). Tap **Save**.
+
+Before every SSH connection attempt, including automatic reconnects, the app sends the open
+sequence only to the IP address it resolved for that profile's SSH host. The knocks and delays
+count toward the 15-second SSH connection timeout. Keep the steps within the server's time
+limit too. The app tries the close sequence only when you tap **Disconnect**, never on a lost
+connection or a reconnect. This is a best-effort attempt with a 3-second limit. Do not rely on
+it to close the port.
+
+**If SSH times out on mobile data**, try Wi-Fi. Your carrier may block UDP. With CGNAT, you
+may share a public IP address with other users, or the server may see different source IPs
+for the knocks and the SSH connection.
+
+**Keep using SSH keys.** The app stores the sequences encrypted on the phone, but anyone who
+observes the packets can replay them. Port knocking can hide SSH from scanners; it does not
+replace SSH authentication or a VPN. To delete the saved sequences, turn off
+**Use port knocking** and save the profile, or delete the profile.
+
 ### SSH keys
 
 Under **Manage keys** you can:

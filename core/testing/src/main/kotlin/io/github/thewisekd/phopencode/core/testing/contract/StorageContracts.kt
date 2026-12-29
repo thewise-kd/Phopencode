@@ -168,6 +168,16 @@ fun profileRepositoryContract(newRepository: suspend () -> ProfileRepository): L
         expectEqual(setOf("new", "b"), repository.list().map { it.name }.toSet(), "names")
         expectEqual(2, repository.list().size, "count")
     }
+    case("update changes only the current profile and never recreates a missing one") {
+        val repository = newRepository()
+        val saved = profile("a").copy(portKnock = SecretRef("new"))
+        repository.save(saved)
+        expectEqual(null, repository.update(saved.id) { null }, "rejected update")
+        val renamed = saved.copy(name = "renamed")
+        expectEqual(renamed, repository.update(saved.id) { it.copy(name = "renamed") }, "updated profile")
+        expectEqual(null, repository.update(ServerProfileId("missing")) { error("missing") }, "missing profile")
+        expectEqual(listOf(renamed), repository.list(), "profiles")
+    }
     case("marking a profile used is a save, and reorders the list") {
         val repository = newRepository()
         repository.save(profile("a"))
@@ -197,6 +207,17 @@ fun profileRepositoryContract(newRepository: suspend () -> ProfileRepository): L
         expectEqual(1, repository.list().size, "after deleting a missing profile")
         repository.delete(ServerProfileId("a"))
         expectEqual(emptyList(), repository.list(), "after delete")
+    }
+    case("deleteIfUnchanged removes only the observed version") {
+        val repository = newRepository()
+        val original = profile("a")
+        val rotated = original.copy(portKnock = SecretRef("fresh"))
+        repository.save(rotated)
+        expectEqual(false, repository.deleteIfUnchanged(original), "stale version")
+        expectEqual(listOf(rotated), repository.list(), "after conflict")
+        expectEqual(true, repository.deleteIfUnchanged(rotated), "current version")
+        expectEqual(emptyList(), repository.list(), "after delete")
+        expectEqual(false, repository.deleteIfUnchanged(rotated), "missing profile")
     }
     case("observe emits the current list on collection, then after every change") {
         val repository = newRepository()

@@ -5,10 +5,13 @@ import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.model.SshAuth
 import io.github.thewisekd.phopencode.core.storage_api.ProfileRepository
+import io.github.thewisekd.phopencode.core.storage_api.RecentFoldersStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretReadResult
+import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyEntry
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyId
+import io.github.thewisekd.phopencode.core.storage_api.SshKeyIndex
 import io.github.thewisekd.phopencode.core.testing.storage.FakeProfileRepository
 import io.github.thewisekd.phopencode.core.testing.storage.FakeRecentFoldersStore
 import io.github.thewisekd.phopencode.core.testing.storage.FakeSecretStore
@@ -27,11 +30,13 @@ import kotlin.test.assertTrue
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
@@ -177,17 +182,10 @@ class DefaultServerListPresenterTest {
         assertEquals(ServerListState(loading = false, error = ServerListError.LoadFailed), presenter.state.value)
     }
 
-    /** Runs [afterFirstList] once, right after the first [ProfileRepository.list] call returns. */
-    private fun afterFirstList(afterFirstList: suspend () -> Unit) = object : ProfileRepository by profiles {
-        private var done = false
-
-        override suspend fun list(): List<ServerProfile> {
-            val result = profiles.list()
-            if (!done) {
-                done = true
-                afterFirstList()
-            }
-            return result
+    private fun beforeUpdate(action: suspend () -> Unit) = object : ProfileRepository by profiles {
+        override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? {
+            action()
+            return profiles.update(id, transform)
         }
     }
 
@@ -195,7 +193,7 @@ class DefaultServerListPresenterTest {
     fun `a server deleted elsewhere between select's read and save is not resurrected`() = runTest {
         val a = profile("a")
         profiles.save(a)
-        val presenter = presenter(afterFirstList { profiles.delete(a.id) })
+        val presenter = presenter(beforeUpdate { profiles.delete(a.id) })
         val events = collectEvents(presenter)
         runCurrent()
 
@@ -208,17 +206,29 @@ class DefaultServerListPresenterTest {
     }
 
     @Test
-    fun `select saves the fields another screen changed after its first read`() = runTest {
+    fun `select saves the fields another screen changed just before the write`() = runTest {
         val a = profile("a", name = "old name")
         val renamed = a.copy(name = "new name", port = 2222)
         profiles.save(a)
-        val presenter = presenter(afterFirstList { profiles.save(renamed) })
+        val presenter = presenter(beforeUpdate { profiles.save(renamed) })
         runCurrent()
 
         presenter.onIntent(ServerListIntent.Select(a.id))
         runCurrent()
 
         assertEquals(renamed.copy(lastUsedAt = now), profiles.list().single())
+    }
+
+    @Test
+    fun `marking used cannot restore a knock removed just before the write`() = runTest {
+        val disabled = profile("a")
+        profiles.save(disabled.copy(portKnock = SecretRef("knock")))
+        val presenter = presenter(beforeUpdate { profiles.save(disabled) })
+        runCurrent()
+        presenter.onIntent(ServerListIntent.Select(disabled.id))
+        runCurrent()
+
+        assertEquals(disabled.copy(lastUsedAt = now), profiles.list().single())
     }
 
     @Test
@@ -397,6 +407,186 @@ class DefaultServerListPresenterTest {
         assertTrue(recentFolders.list(a.id).isEmpty())
         assertEquals(listOf("/srv/other"), recentFolders.list(b.id))
         assertNull(presenter.state.value.error)
+    }
+
+    @Test
+    fun `deleting the last server using a port knock secret removes it`() = runTest {
+        val knock = SecretRef("shared-knock")
+        val a = profile("a").copy(portKnock = knock)
+        val b = profile("b").copy(portKnock = knock)
+        profiles.save(a)
+        profiles.save(b)
+        putSecret(knock)
+        val presenter = presenter()
+        runCurrent()
+
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+
+        assertEquals(listOf(b), profiles.list())
+        assertTrue(exists(knock))
+
+        presenter.onIntent(ServerListIntent.RequestDelete(b.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+
+        assertTrue(profiles.list().isEmpty())
+        assertFalse(exists(knock))
+        assertNull(presenter.state.value.error)
+    }
+
+    @Test
+    fun `delete cleans up the knock rotated while the key index was being read`() = runTest {
+        val old = SecretRef("old-knock")
+        val fresh = SecretRef("new-knock")
+        val a = profile("a").copy(portKnock = old)
+        profiles.save(a)
+        putSecret(old)
+        val gate = CompletableDeferred<Unit>()
+        val index = object : SshKeyIndex by keyIndex {
+            override suspend fun list(): List<SshKeyEntry> {
+                gate.await()
+                return keyIndex.list()
+            }
+        }
+        val presenter = DefaultServerListPresenter(profiles, secrets, index, recentFolders, backgroundScope)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+
+        putSecret(fresh)
+        assertEquals(a.copy(portKnock = fresh), profiles.update(a.id) { it.copy(portKnock = fresh) })
+        secrets.delete(old)
+        gate.complete(Unit)
+        runCurrent()
+
+        assertTrue(profiles.list().isEmpty())
+        assertFalse(exists(fresh))
+        assertNull(presenter.state.value.error)
+    }
+
+    @Test
+    fun `closing the screen during folder cleanup still deletes every unshared secret`() = runTest {
+        val password = SecretRef("a-password")
+        val credential = SecretRef("a-opencode")
+        val knock = SecretRef("a-knock")
+        val a = profile("a", opencodeCredential = credential).copy(portKnock = knock)
+        profiles.save(a)
+        listOf(password, credential, knock).forEach { putSecret(it) }
+        recentFolders.add(a.id, "/srv/project")
+        val gate = CompletableDeferred<Unit>()
+        val folders = object : RecentFoldersStore by recentFolders {
+            override suspend fun forget(profile: ServerProfileId) {
+                gate.await()
+                recentFolders.forget(profile)
+            }
+        }
+        val presenter = DefaultServerListPresenter(profiles, secrets, keyIndex, folders, backgroundScope)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+        assertTrue(profiles.list().isEmpty())
+        assertEquals(3, secrets.entryCount)
+
+        backgroundScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals(0, secrets.entryCount)
+        assertTrue(recentFolders.list(a.id).isEmpty())
+    }
+
+    @Test
+    fun `cleanup rechecks sharing after an earlier secret deletion suspends`() = runTest {
+        val password = SecretRef("a-password")
+        val credential = SecretRef("a-opencode")
+        val knock = SecretRef("a-knock")
+        val a = profile("a", opencodeCredential = credential).copy(portKnock = knock)
+        profiles.save(a)
+        listOf(password, credential, knock).forEach { putSecret(it) }
+        val gate = CompletableDeferred<Unit>()
+        val store = object : SecretStore by secrets {
+            override suspend fun delete(ref: SecretRef) {
+                if (ref == password) gate.await()
+                secrets.delete(ref)
+            }
+        }
+        val presenter = DefaultServerListPresenter(profiles, store, keyIndex, recentFolders, backgroundScope)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+        assertTrue(profiles.list().isEmpty())
+
+        profiles.save(profile("b").copy(portKnock = knock))
+        backgroundScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertFalse(exists(password))
+        assertFalse(exists(credential))
+        assertTrue(exists(knock))
+    }
+
+    @Test
+    fun `cancellation after the repository commits but before delete returns still cleans up`() = runTest {
+        val knock = SecretRef("a-knock")
+        val a = profile("a").copy(portKnock = knock)
+        profiles.save(a)
+        putSecret(knock)
+        val gate = CompletableDeferred<Unit>()
+        val repository = object : ProfileRepository by profiles {
+            override suspend fun deleteIfUnchanged(expected: ServerProfile): Boolean {
+                val deleted = profiles.deleteIfUnchanged(expected)
+                gate.await()
+                return deleted
+            }
+        }
+        val presenter = presenter(repository)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+        assertTrue(profiles.list().isEmpty())
+        assertTrue(exists(knock))
+
+        backgroundScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertFalse(exists(knock))
+    }
+
+    @Test
+    fun `closing the screen before delete commits keeps the profile, folders and secrets`() = runTest {
+        val knock = SecretRef("a-knock")
+        val a = profile("a").copy(portKnock = knock)
+        profiles.save(a)
+        putSecret(knock)
+        recentFolders.add(a.id, "/srv/project")
+        val gate = CompletableDeferred<Unit>()
+        val repository = object : ProfileRepository by profiles {
+            override suspend fun deleteIfUnchanged(expected: ServerProfile): Boolean {
+                gate.await()
+                return profiles.deleteIfUnchanged(expected)
+            }
+        }
+        val presenter = presenter(repository)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+
+        backgroundScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf(a), profiles.list())
+        assertTrue(exists(knock))
+        assertEquals(listOf("/srv/project"), recentFolders.list(a.id))
     }
 
     @Test

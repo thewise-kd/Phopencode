@@ -1,5 +1,8 @@
 package io.github.thewisekd.phopencode.core.ssh.connect
 
+import io.github.thewisekd.phopencode.core.model.PortKnockConfig
+import io.github.thewisekd.phopencode.core.model.PortKnockProtocol
+import io.github.thewisekd.phopencode.core.model.PortKnockStep
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyDecision
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
@@ -9,6 +12,7 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
 import io.github.thewisekd.phopencode.core.ssh.tunnel.OneWayFreezeProxy
+import java.net.InetAddress
 import java.net.SocketException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -371,6 +375,98 @@ class SshjConnectorTest {
         assertFailsWith<SshException.HostKeyRejected> { connect(server.target, password(), verifier) }
         connect(server.target, password(), verifier)
         assertEquals(2, checks)
+    }
+
+    // Port knocking
+
+    private fun SilentServer.step() = PortKnockStep(target.port, PortKnockProtocol.TCP)
+
+    @Test
+    fun `opening, SSH and explicit closing use the same single lookup per attempt`() = test {
+        val server = server()
+        val opening = SilentServer().closeLater()
+        val closing = SilentServer().closeLater()
+        val config = PortKnockConfig(listOf(opening.step()), listOf(closing.step()), postKnockDelayMillis = 0)
+        val options = SshConnectOptions(portKnock = config)
+        // Looking up the target again outside the resolver would hit a different loopback address.
+        val target = server.target.copy(host = "127.0.0.2")
+        val lookups = AtomicInteger()
+        val pinned = SshjConnector(SshjSessionFeatures, resolver = HostResolver { host ->
+            assertEquals(target.host, host)
+            lookups.incrementAndGet()
+            InetAddress.getByName(server.target.host)
+        })
+        val verifier = HostKeyVerifier { seen, key ->
+            assertEquals(target, seen)
+            assertEquals(server.hostKey, key)
+            HostKeyDecision.Accept
+        }
+
+        pinned.connect(target, password(), verifier, options).close()
+        val session = pinned.connect(target, password(), verifier, options).closeLater()
+        eventually("both opening knocks") { opening.connectionsAccepted() == 2 }
+        assertEquals(0, closing.connectionsAccepted(), "ordinary close must not knock")
+        assertTrue(session.checkAlive(PROBE_TIMEOUT))
+        session.knockClose()
+        eventually("explicit close knock") { closing.connectionsAccepted() == 1 }
+        assertEquals(2, lookups.get())
+        assertEquals(2, opening.connectionsAccepted())
+        session.close()
+        assertFalse(session.connected.value)
+    }
+
+    @Test
+    fun `a successful knock still requires host key acceptance before login`() = test {
+        val server = server()
+        val opening = SilentServer().closeLater()
+        val config = PortKnockConfig(listOf(opening.step()), postKnockDelayMillis = 0)
+        assertFailsWith<SshException.HostKeyRejected> {
+            connect(server.target, password(), REJECT, SshConnectOptions(portKnock = config))
+        }
+        eventually("opening knock") { opening.connectionsAccepted() == 1 }
+        assertEquals(0, server.credentialsReceived())
+    }
+
+    @Test
+    fun `the connect budget can expire during the post-knock delay before any SSH socket opens`() = test {
+        val opening = SilentServer().closeLater()
+        val ssh = SilentServer().closeLater()
+        val config = PortKnockConfig(listOf(opening.step()), postKnockDelayMillis = 5_000)
+        val options = SshConnectOptions(connectTimeout = 500.milliseconds, portKnock = config)
+        val started = TimeSource.Monotonic.markNow()
+        assertFailsWith<SshException.Timeout> { connect(ssh.target, password(), options = options) }
+        assertTrue(started.elapsedNow() < 3.seconds, "Took ${started.elapsedNow()}")
+        eventually("opening knock") { opening.connectionsAccepted() == 1 }
+        assertEquals(0, ssh.connectionsAccepted())
+    }
+
+    @Test
+    fun `cancelling between knocks stops the sequence and never starts SSH`() = test {
+        val opening = SilentServer().closeLater()
+        val ssh = SilentServer().closeLater()
+        val config = PortKnockConfig(List(2) { opening.step() }, stepDelayMillis = 2_000)
+        withContext(Dispatchers.Default) {
+            val connecting = async { connect(ssh.target, password(), options = SshConnectOptions(portKnock = config)) }
+            eventually("first knock") { opening.connectionsAccepted() == 1 }
+            connecting.cancel()
+            assertFailsWith<CancellationException> { connecting.await() }
+        }
+        assertEquals(1, opening.connectionsAccepted())
+        assertEquals(0, ssh.connectionsAccepted())
+    }
+
+    @Test
+    fun `the close knock stops quietly at its own short deadline`() = test {
+        val opening = SilentServer().closeLater()
+        val closing = SilentServer().closeLater()
+        val config = PortKnockConfig(
+            listOf(opening.step()), List(8) { closing.step() }, stepDelayMillis = 2_000, postKnockDelayMillis = 0,
+        )
+        val session = connect(server().target, password(), options = SshConnectOptions(portKnock = config))
+        val started = TimeSource.Monotonic.markNow()
+        session.knockClose()
+        assertTrue(started.elapsedNow() < 5.seconds, "Took ${started.elapsedNow()}")
+        assertTrue(closing.connectionsAccepted() in 1..7)
     }
 
     // Timeouts

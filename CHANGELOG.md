@@ -9,6 +9,16 @@ its release page, where the signed APK and its SHA-256 hash are published.
 
 ## [Unreleased]
 
+### Added
+
+- Optional port knocking (`knockd`), off by default for each server profile. The app stores the
+  TCP/UDP sequence encrypted on the phone and sends it before every SSH connection and reconnect.
+  It tries the optional close sequence only when you disconnect manually.
+- **Türkçe:** İsteğe bağlı port tıklatma (`knockd`) her sunucu profilinde varsayılan olarak
+  kapalıdır. Uygulama TCP/UDP dizisini telefonda şifreli saklar ve her SSH bağlantısı ve yeniden
+  bağlantı denemesinden önce gönderir. İsteğe bağlı kapatma dizisini yalnızca bağlantıyı sen
+  kestiğinde göndermeyi dener.
+
 ## [0.2.0] - 2026-11-30
 
 > [!IMPORTANT]

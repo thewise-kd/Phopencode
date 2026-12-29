@@ -1,5 +1,8 @@
 package io.github.thewisekd.phopencode.feature.connect.logic.progress
 
+import io.github.thewisekd.phopencode.core.model.PortKnockConfig
+import io.github.thewisekd.phopencode.core.model.PortKnockProtocol
+import io.github.thewisekd.phopencode.core.model.PortKnockStep
 import io.github.thewisekd.phopencode.core.model.SecretRef
 import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
@@ -9,6 +12,9 @@ import io.github.thewisekd.phopencode.core.remote.detect.BinaryLookup
 import io.github.thewisekd.phopencode.core.remote.detect.ServerLookup
 import io.github.thewisekd.phopencode.core.remote.detect.ServerSource
 import io.github.thewisekd.phopencode.core.storage_api.HostEndpoint
+import io.github.thewisekd.phopencode.core.storage_api.PortKnockCodec
+import io.github.thewisekd.phopencode.core.storage_api.ProfileRepository
+import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressAction
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressError
@@ -16,6 +22,7 @@ import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressEve
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressIntent
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressState
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressStep
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -26,6 +33,7 @@ import kotlin.test.assertTrue
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
@@ -589,6 +597,112 @@ class DefaultProgressPresenterTest {
     }
 
     @Test
+    fun `submitting a password cannot restore a knock removed while storing the password`() = runProgressTest {
+        val fx = ProgressFixture(this)
+        val ref = SecretRef("knock")
+        val config = PortKnockConfig(openSteps = listOf(PortKnockStep(4321, PortKnockProtocol.TCP)))
+        val disabled = profile(opencodeCredential = null)
+        fx.seed(disabled.copy(portKnock = ref))
+        PortKnockCodec.encode(config).use { fx.secrets.put(ref, it) }
+        fx.trust()
+        fx.clients.serverPassword = OTHER_PASSWORD
+        val presenter = fx.presenter(secretStore = object : SecretStore by fx.secrets {
+            override suspend fun put(ref: SecretRef, value: SecretValue) {
+                fx.secrets.put(ref, value)
+                fx.profiles.save(disabled)
+                fx.secrets.delete(SecretRef("knock"))
+            }
+        })
+        runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+
+        assertEquals(disabled.copy(opencodeCredential = SecretRef("new-ref-1")), fx.storedProfile())
+        assertEquals(ProgressStep.Connected, presenter.state.value.step)
+    }
+
+    @Test
+    fun `a target change during password storage requires a new connect before password entry`() = runProgressTest {
+        val fx = ProgressFixture(this)
+        val original = profile(opencodeCredential = null)
+        val replacement = original.copy(name = "Replacement", opencodePort = 4096)
+        fx.seed(original)
+        fx.trust()
+        val presenter = fx.presenter(secretStore = object : SecretStore by fx.secrets {
+            override suspend fun put(ref: SecretRef, value: SecretValue) {
+                fx.secrets.put(ref, value)
+                fx.profiles.save(replacement)
+            }
+        })
+        runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+
+        assertNull(fx.storedText(SecretRef("new-ref-1")))
+        assertEquals(ProgressError.Disconnected, presenter.state.value.error)
+        assertEquals(setOf(ProgressAction.Retry), presenter.state.value.actions)
+        presenter.onIntent(ProgressIntent.EnterServerPassword)
+        assertFalse(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+        assertEquals(replacement, fx.storedProfile())
+        assertEquals(1, fx.connector.attempts.size)
+
+        presenter.onIntent(ProgressIntent.Retry)
+        runCurrent()
+        assertEquals(2, fx.connector.attempts.size)
+        assertEquals(replacement.name, presenter.state.value.serverName)
+        assertTrue(presenter.state.value.askingServerPassword)
+    }
+
+    @Test
+    fun `a deletion during password storage invalidates the prompt and discards the password`() = runProgressTest {
+        val fx = ProgressFixture(this)
+        fx.seed(profile(opencodeCredential = null))
+        fx.trust()
+        val presenter = fx.presenter(secretStore = object : SecretStore by fx.secrets {
+            override suspend fun put(ref: SecretRef, value: SecretValue) {
+                fx.secrets.put(ref, value)
+                fx.profiles.delete(SERVER_ID)
+            }
+        })
+        runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+
+        assertNull(fx.storedProfile())
+        assertNull(fx.storedText(SecretRef("new-ref-1")))
+        assertEquals(ProgressError.InvalidProfile, presenter.state.value.error)
+        assertEquals(emptySet(), presenter.state.value.actions)
+        assertFalse(presenter.state.value.askingServerPassword)
+        assertEquals(1, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `a password prompt cannot save to a target edited before submission`() = runProgressTest {
+        val fx = ProgressFixture(this)
+        fx.seed(profile(opencodeCredential = null))
+        fx.trust()
+        val presenter = fx.presenter()
+        runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+
+        val replacement = profile(opencodeCredential = null).copy(host = "replacement.example")
+        fx.profiles.save(replacement)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+
+        assertEquals(replacement, fx.storedProfile())
+        assertNull(fx.storedText(SecretRef("new-ref-1")))
+        assertEquals(setOf(ProgressAction.Retry), presenter.state.value.actions)
+        assertFalse(presenter.state.value.askingServerPassword)
+        assertEquals(1, fx.connector.attempts.size)
+    }
+
+    @Test
     fun `a rejected password is asked for again and the old one is replaced`() = runProgressTest {
         val fx = ready()
         fx.clients.serverPassword = OTHER_PASSWORD
@@ -732,6 +846,47 @@ class DefaultProgressPresenterTest {
     }
 
     @Test
+    fun `password save recovery keeps a live credential but never reconnects to an edited port`() = runProgressTest {
+        val fx = ready()
+        val presenter = fx.submitAfterCommitFailure { it.copy(opencodePort = 4100) }
+
+        val ref = SecretRef("new-ref-1")
+        assertEquals(profile(opencodeCredential = ref, opencodePort = 4100), fx.storedProfile())
+        assertEquals(OTHER_PASSWORD, fx.storedText(ref))
+        assertEquals(1, fx.connector.attempts.size)
+        assertEquals(ProgressError.Disconnected, presenter.state.value.error)
+        assertEquals(setOf(ProgressAction.Retry), presenter.state.value.actions)
+        presenter.onIntent(ProgressIntent.EnterServerPassword)
+        assertFalse(presenter.state.value.askingServerPassword)
+    }
+
+    @Test
+    fun `password save recovery reconnects with a renamed profile on the same target`() = runProgressTest {
+        val fx = ready()
+        val presenter = fx.submitAfterCommitFailure { it.copy(name = "Renamed") }
+
+        assertEquals(ProgressStep.Connected, presenter.state.value.step)
+        assertEquals("Renamed", presenter.state.value.serverName)
+        assertEquals(OTHER_PASSWORD, fx.clients.passwords.last())
+    }
+
+    private fun ProgressFixture.submitAfterCommitFailure(edit: (ServerProfile) -> ServerProfile): DefaultProgressPresenter {
+        clients.serverPassword = OTHER_PASSWORD
+        val presenter = presenter(profiles = object : ProfileRepository by profiles {
+            override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? {
+                val committed = checkNotNull(profiles.update(id, transform))
+                profiles.save(edit(committed))
+                throw IOException("Save reported failure after commit")
+            }
+        })
+        test.runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        test.runCurrent()
+        return presenter
+    }
+
+    @Test
     fun `an empty password is not submitted`() = runProgressTest {
         val fx = ProgressFixture(this)
         fx.seed(profile(opencodeCredential = null))
@@ -795,6 +950,36 @@ class DefaultProgressPresenterTest {
         fx.awaitEnded(scope)
 
         assertEquals(ConnectionState.Idle, fx.connectionState)
+    }
+
+    @Test
+    fun `ending the screen during discovery only knocks close if the user pressed Cancel`() = runProgressTest {
+        val ref = SecretRef("knock")
+        val config = PortKnockConfig(
+            openSteps = listOf(PortKnockStep(4321, PortKnockProtocol.TCP)),
+            closeSteps = listOf(PortKnockStep(2345, PortKnockProtocol.UDP)),
+        )
+        for (cancel in listOf(false, true)) {
+            val fx = ProgressFixture(this)
+            fx.seed(profile().copy(portKnock = ref))
+            fx.trust()
+            PortKnockCodec.encode(config).use { fx.secrets.put(ref, it) }
+            fx.tools.discoveryGate = CompletableDeferred()
+            val scope = fx.screenScope()
+            val presenter = fx.presenter(scope)
+            runCurrent()
+            assertIs<ConnectionState.Server>(fx.connectionState)
+            assertTrue(fx.connector.sessions.single().connected.value)
+
+            // Queue teardown first so it must honour an explicit Cancel even if it wins the race.
+            scope.cancel()
+            if (cancel) presenter.onIntent(ProgressIntent.Cancel)
+            fx.awaitEnded(scope)
+
+            assertEquals(ConnectionState.Idle, fx.connectionState)
+            assertFalse(fx.connector.sessions.single().connected.value)
+            assertEquals(if (cancel) 1 else 0, fx.closeKnocks.get(), "cancel=$cancel")
+        }
     }
 
     @Test

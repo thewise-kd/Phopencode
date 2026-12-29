@@ -94,6 +94,7 @@ val connectionModule: Module = module {
             scope = get<AppScope>().scope,
             options = get(),
             diagnostics = get(),
+            profiles = get<ProfileRepository>(),
         )
     }
 }

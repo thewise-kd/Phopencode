@@ -16,7 +16,7 @@ fun interface LocaleApplier {
 
 /**
  * Ends the active connection, if any: deleting all data removes the secrets and the profile it was
- * made with. `SettingsModule` binds it to `ConnectionManager.disconnect`.
+ * made with. `SettingsModule` binds it to `ConnectionManager.stopForCleanup`.
  */
 fun interface Disconnector {
     suspend fun disconnect()

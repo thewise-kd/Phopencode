@@ -1,19 +1,26 @@
 package io.github.thewisekd.phopencode.core.storage.repo
 
+import androidx.datastore.core.DataStoreFactory
+import androidx.datastore.core.Serializer
 import io.github.thewisekd.phopencode.core.model.SecretRef
 import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.model.SshAuth
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.core.testing.storage.FakeSecretStore
+import java.io.OutputStream
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
@@ -68,6 +75,73 @@ class ProfileFileTest {
         val second = stores.reopen(first) { stores.profiles(it) }
 
         assertEquals(listOf(passwordProfile, keyProfile), DataStoreProfileRepository(second.store).list())
+    }
+
+    @Test
+    fun `cancellation before a save leaves the file unchanged`() = runTest {
+        val repository = DataStoreProfileRepository(stores.profiles().store)
+        launch {
+            cancel()
+            repository.save(passwordProfile)
+        }.join()
+
+        assertEquals(emptyList(), repository.list())
+    }
+
+    @Test
+    fun `cancellation during a rotation waits for the new reference to commit`() {
+        val rotated = passwordProfile.copy(opencodeCredential = SecretRef("ref-new"))
+        checkCancelledWrite(listOf(rotated)) {
+            assertEquals(rotated, update(passwordProfile.id) { rotated })
+        }
+    }
+
+    @Test
+    fun `cancellation during a conditional deletion waits for the removal to commit`() {
+        checkCancelledWrite(emptyList()) {
+            assertTrue(deleteIfUnchanged(passwordProfile))
+        }
+    }
+
+    private fun checkCancelledWrite(
+        expected: List<ServerProfile>,
+        mutate: suspend DataStoreProfileRepository.() -> Unit,
+    ) = runTest {
+        val writing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val serializer = object : Serializer<List<ServerProfile>> by ProfileFileSerializer {
+            override suspend fun writeTo(t: List<ServerProfile>, output: OutputStream) {
+                if (t == expected) {
+                    writing.complete(Unit)
+                    release.await()
+                }
+                ProfileFileSerializer.writeTo(t, output)
+            }
+        }
+        val file = stores.newFile(TestStores.PROFILES)
+        val store = DataStoreFactory.create(serializer = serializer, scope = stores.scope()) { file }
+        val repository = DataStoreProfileRepository(store)
+        repository.save(passwordProfile)
+        var returned = false
+        val caller = launch {
+            repository.mutate()
+            returned = true
+        }
+        val stoppedWaiting = try {
+            writing.await()
+            caller.cancel()
+            testScheduler.runCurrent()
+            // A cleanup read can still see the old references while the writer owns the temp file.
+            assertEquals(listOf(passwordProfile), repository.list())
+            caller.isCompleted
+        } finally {
+            release.complete(Unit)
+        }
+        caller.join()
+        // Queue behind the pending write to check its outcome even if the caller abandoned it.
+        assertEquals(expected, store.updateData { it })
+        assertFalse(stoppedWaiting, "caller stopped waiting before the write settled")
+        assertTrue(returned)
     }
 
     @Test
@@ -162,6 +236,40 @@ class ProfileFileTest {
     }
 
     @Test
+    fun `a profile written before port knocking loads with knocking disabled`() = runTest {
+        val file = stores.newFile(TestStores.PROFILES)
+        file.writeText(
+            """
+            {"version":1,"profiles":[{"id":"b","name":"Work","host":"other.invalid","port":22,
+            "username":"user","auth":{"type":"privateKey","keyRef":"ref-key","passphraseRef":"ref-passphrase"},
+            "opencodeCredential":null,"lastUsedAt":null,"opencodePort":4096}]}
+            """.trimIndent(),
+        )
+
+        val profile = DataStoreProfileRepository(stores.profiles(file).store).list().single()
+
+        assertEquals(keyProfile.copy(opencodePort = 4096, portKnock = null), profile)
+    }
+
+    @Test
+    fun `enabling port knocking saves only its secret reference and survives reopening`() = runTest {
+        val first = stores.profiles()
+        val repository = DataStoreProfileRepository(first.store)
+        fun savedProfile() = Json.parseToJsonElement(first.file.readText()).jsonObject
+            .getValue("profiles").jsonArray.single().jsonObject
+
+        repository.save(keyProfile)
+        val before = savedProfile()
+        val ref = SecretRef("ref-knock")
+        val enabled = keyProfile.copy(portKnock = ref)
+        repository.save(enabled)
+
+        assertEquals(JsonObject(before + ("portKnock" to JsonPrimitive(ref.id))), savedProfile())
+        val second = stores.reopen(first) { stores.profiles(it) }
+        assertEquals(listOf(enabled), DataStoreProfileRepository(second.store).list())
+    }
+
+    @Test
     fun `a file that is not a profile file reads as empty and can be written again`() = runTest {
         val file = stores.newFile(TestStores.PROFILES)
         file.writeText("not json at all {")
@@ -174,7 +282,7 @@ class ProfileFileTest {
 
     private companion object {
         val PROFILE_KEYS = setOf("id", "name", "host", "port", "username", "auth")
-        val OPTIONAL_PROFILE_KEYS = setOf("opencodeCredential", "lastUsedAt", "opencodePort")
+        val OPTIONAL_PROFILE_KEYS = setOf("opencodeCredential", "lastUsedAt", "opencodePort", "portKnock")
         val AUTH_KEYS = setOf("type", "secretRef", "keyRef", "passphraseRef")
     }
 }

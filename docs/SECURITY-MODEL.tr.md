@@ -8,14 +8,15 @@ telefonunu, sunucunu ya da ntfy konunu ele geçiren birinin neler yapabileceği.
 [INSTALL.tr.md](INSTALL.tr.md) dosyasında anlatılır; güvenlik açıkları
 [SECURITY.md](../SECURITY.md) dosyasında anlatıldığı gibi bildirilir.
 
-Yayımlanan en son APK **v0.2.0**'dır. **P16** ile işaretlenen değişiklikler daha sonra kaynak
-koda eklendi. Kaynak kod hâlâ aynı sürüm numarasını taşısa da bu değişiklikler o APK'da yoktur.
+Yayımlanan en son APK **v0.2.0**'dır. **P16** ya da **P17** ile işaretlenen değişiklikler daha
+sonra kaynak koda eklendi. Kaynak kod hâlâ aynı sürüm numarasını taşısa da bu değişiklikler o
+APK'da yoktur.
 
 ## Kısaca
 
-- Telefon yalnızca senin sunucunla ve yalnızca SSH üzerinden konuşur. opencode API'sine o SSH
-  bağlantısı üzerinden ulaşılır; `opencode serve` yalnızca `127.0.0.1`'i dinler.
-- Telefon yerel port açmaz; tek istisna canlı önizlemedir. Önizleme ekranı açıkken telefonun
+- Telefon opencode API'sine SSH üzerinden ulaşır; `opencode serve` yalnızca `127.0.0.1`'i dinler.
+  İsteğe bağlı port tıklatma (P17), SSH dışında şifresiz TCP ya da UDP paketleri gönderir.
+- Uygulama yalnızca canlı önizleme ekranı açıkken gelen bağlantıları dinler. Telefonun
   `127.0.0.1` adresinde, rastgele bir portta bir köprü dinler ve yalnızca o oturum için üretilen
   gizli değeri taşıyan isteklere cevap verir. Bkz. [Canlı önizleme](#canlı-önizleme).
 - Bir sunucunun anahtarını ilk bağlantıda sen onaylarsın; değişen bir anahtar bağlantıyı
@@ -62,6 +63,7 @@ Her şey uygulamanın, diğer uygulamaların okuyamadığı özel depolama alan�
 | Veri | Nasıl saklanır |
 |---|---|
 | SSH parolaları, özel anahtarlar, anahtar parolaları, opencode sunucu parolaları, ntfy konusu ve ntfy sunucusu | Şifreli, aşağıya bak |
+| Port tıklatma dizileri ve bekleme süreleri (P17) | `SecretStore` içinde şifreli; profilde yalnızca bir `SecretRef` tutulur |
 | Sunucu profilleri: ad, adres, port, kullanıcı adı, opencode portu | DataStore dosyası; gizli bilgilere yalnızca başvuru tutar, onların kendisini asla |
 | Onaylanmış sunucu anahtarları: adres, port, SHA-256 parmak izi | DataStore dosyası |
 | SSH anahtar listesi: ad, tür, parmak izi, açık anahtar | DataStore dosyası; özel anahtarlara yalnızca başvuru tutar, onların kendisini asla |
@@ -121,28 +123,27 @@ sunucularındaki verileri silmez. Önce sunucudaki bildirim servisini kaldır; b
 
 ```text
  Telefon (Phopencode) --- SSH ---> sunucun ---- HTTPS ----> ntfy sunucusu ----> ntfy uygulaması
-                                     |                      (varsayılan:
+       '--- isteğe bağlı TCP/UDP --->|                      (varsayılan:
                                      |- opencode serve       ntfy.sh)
                                      |  127.0.0.1 üzerinde
                                      '- geliştirme sunucun (canlı önizleme)
                                         127.0.0.1 üzerinde
 ```
 
-- **Telefondan sunucuna: yalnızca SSH.** Komutlar, SFTP dosya aktarımları ve opencode HTTP API'si
+- **Telefondan sunucuna.** Komutlar, SFTP dosya aktarımları ve opencode HTTP API'si
   tek bir SSH bağlantısını paylaşır. API ve olay akışı, sunucudaki `127.0.0.1`'e giden bir SSH
   kanalından geçer; telefon bunlar için yerel port açmaz, yani telefondaki diğer uygulamalar
   onlara erişemez.
-- **Tek istisna canlı önizleme.** Önizleme ekranı açıkken köprüsü yalnızca telefonun
-  `127.0.0.1` adresinde, rastgele bir portta dinler ve önizlemenin isteklerini aynı SSH bağlantısı
+- **Yerel port dinleyen tek bileşen canlı önizleme köprüsüdür.** Önizleme açıkken köprü yalnızca
+  telefonun `127.0.0.1` adresinde, rastgele bir portta dinler ve istekleri aynı SSH bağlantısı
   üzerinden, sunucunun loopback'inde senin seçtiğin tek porta iletir. Köprüye gelen her bağlantı o
   oturum için üretilen gizli değeri taşımak zorundadır; taşımayan 403 alır ve sunucuya hiçbir şey
   ulaşmaz. Ekrandan çıkınca port kapanır. Komutlar, SFTP ve opencode API'si için yine yerel port
   açılmaz. Ayrıntılar [Canlı önizleme](#canlı-önizleme) bölümünde.
-- **Uygulamadan başka bağlantı yok.** Uygulamanın ağ güvenliği yapılandırması şifresiz trafiği
-  yasaklar; tek istisna `127.0.0.1`'dir ve telefonda bu adres ya SSH kanalına ya da önizlemenin
-  köprüsüne çıkar. Sohbetteki Markdown resimleri yüklenmez. Bir sohbet mesajındaki ya da
-  önizlemede, önizlenen siteden dışarı çıkan bir bağlantı, tam adresini gösteren bir iletişim
-  kutusunu onaylamadan tarayıcıda açılmaz.
+- **Web trafiği.** Uygulamanın ağ güvenliği yapılandırması şifresiz HTTP'ye yalnızca `127.0.0.1`
+  için izin verir. Port tıklatma paketlerini şifrelemez. Sohbetteki Markdown resimleri yüklenmez.
+  Sohbetteki bağlantılar ve önizlenen sitenin dışına çıkan bağlantılar, ancak tam adresi
+  gösteren iletişim kutusunu onayladığında tarayıcında açılır.
 - **Sunucundan ntfy'a: yalnızca HTTPS.** Bildirim servisi her bildirimi ntfy sunucusuna HTTPS ile
   gönderir; düz `http://` sunucularını reddeder.
 - **ntfy'dan telefonuna:** bildirimi ntfy uygulaması alır. Phopencode'un kendisi ntfy sunucusuyla
@@ -150,6 +151,32 @@ sunucularındaki verileri silmez. Önce sunucudaki bildirim servisini kaldır; b
 
 **Analiz ya da izleme yok.** Uygulamada analiz, çökme raporlama, reklam ya da izleme kütüphanesi
 yoktur; seninle ya da uygulamayı nasıl kullandığınla ilgili kimseye bir şey göndermez.
+
+### İsteğe bağlı port tıklatma (`knockd`, P17)
+
+Port tıklatma her profilde varsayılan olarak kapalıdır. Sunucunda `knockd` çalışıyorsa güvenlik
+duvarı açma dizisini görene kadar SSH portunu port taramalarından gizleyebilir. **Port tıklatma
+şifreli bir kimlik doğrulama yöntemi değildir; SSH anahtarlarının ya da VPN'in yerini tutmaz.**
+Ağı pasif olarak dinleyen biri portları, protokolleri ve zamanlamayı kaydedip diziyi tekrarlayabilir.
+
+- **Kayıtlı diziler.** Profilin şifreli kaydı eksikse ya da okunamıyorsa uygulama tıklatmayı
+  atlamak yerine bağlantı denemesini durdurur. Tıklatmayı kapatıp profili kaydettiğinde ya da
+  profili sildiğinde bu kayıt da silinir.
+- **Hedef.** Uygulama, otomatik yeniden bağlantılar dahil her bağlantı denemesinde profildeki SSH
+  sunucusunun adını bir kez çözer. Açma dizisini yalnızca bu IP adresine gönderir, ardından SSH
+  için aynı IP adresini kullanır. Tıklatma, sunucu anahtarı doğrulanmadan önce gerçekleşir. Bu
+  yüzden sahte bir DNS yanıtı, uygulama sunucu anahtarını reddetse bile diziyi açığa çıkarabilir.
+- **Paketler.** Uygulama her adımda geçici bir soketle kısa bir TCP bağlantı denemesi yapar ya da
+  boş bir UDP paketi gönderir. Soketi hemen kapatır. Güvenlik duvarı kuralının değiştiğine dair
+  `knockd`'den onay almaz.
+- **Mobil ağlar.** Operatör düzeyinde NAT (CGNAT) kullanıldığında, aynı genel IP adresini paylaşan
+  diğer aboneler de açık kaldığı sürece SSH portuna erişebilir. Adımlar arasında ya da SSH
+  bağlantısı kurulmadan önce kaynak IP adresin değişirse kural senin için geçerli olmayabilir.
+  Bazı ağlar UDP paketlerini engeller; bu da diziyi bozabilir.
+- **Erişimi kapatma.** Uygulama isteğe bağlı kapatma dizisini yalnızca etkin bağlantıyı sen
+  kestiğinde aynı IP adresine göndermeyi dener. Bunun için üç saniye ayırır; uzun bir dizi yarım
+  kalabilir. Bağlantı koptuğunda ya da yeniden bağlanırken kapatma dizisini göndermez. Sunucudaki
+  güvenlik duvarı kuralını süresi dolunca kendiliğinden kalkacak şekilde ayarla.
 
 ## Sunucu anahtarlarına güven
 
@@ -435,8 +462,9 @@ gizler ama servisleri durdurmaz.
 
 ### Ağda
 
-- Telefon ile sunucu arasındaki bir saldırgan yalnızca şifreli SSH trafiği görür. Sunucun gibi
-  davranabilmesi için onun sunucu anahtarı gerekir ya da senin değişmiş bir anahtarı kabul etmen.
+- Ağı dinleyen biri isteğe bağlı port tıklatma dizilerini (P17) görüp tekrarlayabilir ama şifreli
+  SSH oturumunun içeriğini okuyamaz. Sunucunun kimliğine bürünmesi için sunucunun anahtarını
+  ele geçirmesi ya da kendi anahtarını sana onaylatması gerekir.
 - Sunucun ile ntfy arasındaki trafik HTTPS'tir. ntfy sunucusunun işletmecisi konuyu, sabit metni,
   her bildirimin zamanını ve sunucunun adresini görür.
 

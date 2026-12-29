@@ -78,7 +78,7 @@ import kotlinx.coroutines.withContext
  *
  * @param state The manager's state.
  * @param connect The manager's connect; it changes [state] before it returns.
- * @param disconnect The manager's disconnect; it runs on [scope], never on the main thread.
+ * @param disconnect Stops the restore without a close knock; it runs on [scope].
  * @param record Whether the last connection was ended on purpose; see above.
  * @param scope The app's scope, where the profile is read and the connect followed.
  * @param main Where the app's connects run: the main thread.

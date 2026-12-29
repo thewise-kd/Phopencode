@@ -16,7 +16,10 @@ import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerListS
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Clock
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +30,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 
 /**
@@ -121,15 +125,8 @@ class DefaultServerListPresenter(
     private suspend fun select(id: ServerProfileId) {
         val selected = writes.withLock {
             attempt(ServerListError.SaveFailed) {
-                if (profiles.list().none { it.id == id }) return@attempt false
                 val usedAt = clock.now()
-                // ProfileRepository has no atomic update, and the mutex covers this presenter only.
-                // Re-reading right before the save keeps another screen's latest edit and skips a
-                // server deleted meanwhile; a change landing between this read and the save is
-                // still lost or undone.
-                val fresh = profiles.list().firstOrNull { it.id == id } ?: return@attempt false
-                profiles.save(fresh.copy(lastUsedAt = usedAt))
-                true
+                profiles.update(id) { it.copy(lastUsedAt = usedAt) } != null
             } ?: false
         }
         if (selected) send(ServerListEvent.OpenProgress(id))
@@ -146,25 +143,44 @@ class DefaultServerListPresenter(
     }
 
     private suspend fun delete(id: ServerProfileId) {
-        // Read everything first, so a failure here leaves the server and its secrets as they were.
-        val plan = attempt(ServerListError.DeleteFailed) {
-            val all = profiles.list()
-            val profile = all.firstOrNull { it.id == id } ?: return@attempt null
-            val stillUsed = all.filter { it.id != id }.flatMap { it.secretRefs() }.toSet() +
+        // A concurrent edit can rotate secrets during the index read. On conflict, start over
+        // so cleanup only considers references from the version we actually removed.
+        do {
+            currentCoroutineContext().ensureActive()
+            val profile = attempt(ServerListError.DeleteFailed) {
+                profiles.list().firstOrNull { it.id == id }
+            } ?: return
+            val indexed = attempt(ServerListError.DeleteFailed) {
                 keyIndex.list().flatMap { listOfNotNull(it.privateKeyRef, it.passphraseRef) }
-            profile.secretRefs().filterNot { it in stillUsed }
-        } ?: return
+            } ?: return
 
-        attempt(ServerListError.DeleteFailed) { profiles.delete(id) } ?: return
+            currentCoroutineContext().ensureActive()
+            var committed: Boolean? = null
+            try {
+                committed = attempt(ServerListError.DeleteFailed) { profiles.deleteIfUnchanged(profile) }
+            } finally {
+                // Cancellation can win the race to return from a committed write. If uncertain,
+                // confirm removal before touching folders or secrets, then finish despite teardown.
+                withContext(NonCancellable) {
+                    val removed = committed ?: attempt(ServerListError.DeleteFailed) {
+                        profiles.list().none { it.id == id }
+                    }
+                    if (removed == true) cleanup(id, profile.secretRefs().toSet() - indexed)
+                }
+            }
+        } while (committed == false)
+    }
 
-        // The profile is gone: try every cleanup step, even after one fails.
-        //
-        // The plan is a snapshot taken before the delete, so a profile or key saved after it is not
-        // seen. That cannot cost another server its secret: the server form (P4.6) and key
-        // management (P4.8) always store a secret under a fresh random SecretRef, so no profile or key
-        // saved later can adopt a ref planned for deletion here.
+    private suspend fun cleanup(id: ServerProfileId, candidates: Set<SecretRef>) {
         attempt(ServerListError.DeleteFailed) { recentFolders.forget(id) }
-        plan.forEach { ref -> attempt(ServerListError.DeleteFailed) { secrets.delete(ref) } }
+        // Earlier cleanup steps may suspend. Recheck ownership for each secret and keep it
+        // if either store cannot be read, without skipping the remaining candidates.
+        for (ref in candidates) {
+            attempt(ServerListError.DeleteFailed) {
+                if (keyIndex.list().any { it.privateKeyRef == ref || it.passphraseRef == ref }) return@attempt
+                if (profiles.list().none { ref in it.secretRefs() }) secrets.delete(ref)
+            }
+        }
     }
 
     /**
@@ -186,6 +202,6 @@ class DefaultServerListPresenter(
             is SshAuth.Password -> listOf(auth.secretRef)
             is SshAuth.PrivateKey -> listOfNotNull(auth.keyRef, auth.passphraseRef)
         }
-        return authRefs + listOfNotNull(opencodeCredential)
+        return authRefs + listOfNotNull(opencodeCredential, portKnock)
     }
 }

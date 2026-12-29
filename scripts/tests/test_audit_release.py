@@ -4,6 +4,7 @@ Every fake secret, address and SDK name is assembled at runtime and written only
 directories: this file is in the public repository, in check_boundaries' scan and in the audit's
 own history scan.
 """
+import hashlib
 import importlib.util
 import subprocess
 import sys
@@ -1549,6 +1550,113 @@ class NetworkRules(AuditCase):
         self.track("helper/install.sh", "#!/bin/sh\ncurl -fsSL \"$URL\" | sh\n")
         self.commit()
         self.assert_problem("helper/install.sh:2", "network")
+
+
+PORT_KNOCKER = f"core/ssh/{KT}/core/ssh/knock/PortKnocker.kt"
+
+
+class PortKnockNetworkRules(AuditCase):
+    """P17.5: D10 permits outbound knocks in one SSH source file only."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_clean_repo()
+        self.source = (REPO_ROOT / PORT_KNOCKER).read_text(encoding="utf-8")
+
+    def test_reviewed_knocks_pass_only_at_the_exact_path(self):
+        self.track(PORT_KNOCKER, self.source)
+        self.assert_clean()
+        probe_line = self.source.count("\n", 0, self.source.index("DatagramSocket().useCancellable")) + 1
+        paths = (
+            PORT_KNOCKER.replace("PortKnocker.kt", "Other.kt"),
+            PORT_KNOCKER.replace("/knock/", "/connect/"),
+        )
+        for path in paths:
+            self.track(path, self.source)
+        result = self.check()
+        for path in paths:
+            with self.subTest(path=path):
+                self.assert_problem(f"{path}:{probe_line}", "listening socket", result)
+
+    def test_ssh_code_outside_knocker_rejects_bare_listeners(self):
+        path = PORT_KNOCKER.replace("PortKnocker.kt", "Other.kt")
+        self.track(path, "fun knock() = java.net.DatagramSocket()\nfun listen() = java.net.ServerSocket(0)\n")
+        result = self.check()
+        self.assert_problem(f"{path}:1", "listening socket", result)
+        self.assert_problem(f"{path}:2", "listening socket", result)
+
+    def test_knocker_cannot_rebind_the_resolved_ssh_address(self):
+        source = self.source.replace("knock(address:", "knock(sshAddress:").replace(
+            "val steps =", "val address = InetAddress.getLoopbackAddress()\n        val steps ="
+        )
+        self.track(PORT_KNOCKER, source)
+        self.assert_problem(PORT_KNOCKER, "D10")
+
+    def test_knocker_cannot_exchange_tcp_data_or_pass_the_connected_socket_on(self):
+        connect = "socket.connect(target, TCP_TIMEOUT_MILLIS)"
+        self.assertIn(connect, self.source)
+        for use in ("socket.getOutputStream().write(1)", "socket.getInputStream().read()", "handOff(socket)"):
+            with self.subTest(use=use):
+                source = self.source.replace(connect, f"{connect}\n                            {use}")
+                if use == "handOff(socket)":
+                    source += "\nprivate fun handOff(value: Closeable) = println(value)\n"
+                self.track(PORT_KNOCKER, source)
+                self.assert_problem(PORT_KNOCKER, "D10")
+
+    def test_matching_knocker_pin_still_checks_inbound_and_unreviewed_outbound_calls(self):
+        audit = load_audit()
+        source = self.source.replace(
+            "socket.send(DatagramPacket(ByteArray(0), 0, target))",
+            "val packet = DatagramPacket(ByteArray(1), 1, target)\n"
+            "                        socket.receive(packet)\n"
+            "                        socket.send(packet)",
+        )
+        path = self.track(PORT_KNOCKER, source)
+        audit.PORT_KNOCKER_SHA256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        problems = "\n".join(audit.audit_app_network(self.root, [PORT_KNOCKER], set()))
+        self.assertNotIn("source changed", problems)
+        for call, rule in (("socket.receive(packet)", "listening socket"), ("socket.send(packet)", "network API")):
+            line = source.count("\n", 0, source.index(call)) + 1
+            self.assertIn(f"{PORT_KNOCKER}:{line}: {rule}", problems)
+
+    def test_knocker_rejects_listeners_and_non_ephemeral_or_inbound_udp(self):
+        samples = (
+            "import java.net.DatagramSocket as Udp",
+            "typealias Udp = DatagramSocket",
+            "val factory = ::DatagramSocket",
+            "val udp = java.net.DatagramSocket(port)",
+            "val udp = DatagramSocket(null)",
+            "val server = ServerSocket(0)",
+            "val channel = DatagramChannel.open()",
+            "val group = MulticastSocket()",
+            "socket.bind(local)",
+            "socket.receive(packet)",
+            "val read = socket::receive",
+            "with(socket) { `bind`(local) }",
+            "socket.accept()",
+        )
+        self.track(PORT_KNOCKER, "\n".join(samples))
+        result = self.check()
+        for number, sample in enumerate(samples, 1):
+            with self.subTest(sample=sample):
+                self.assert_problem(f"{PORT_KNOCKER}:{number}", "listening socket", result)
+
+    def test_knocker_cannot_use_other_network_apis_or_targets(self):
+        samples = (
+            "import java.net.*",
+            "import okhttp3.OkHttpClient",
+            "import java.net.URL",
+            "val ip = InetAddress.getByName(host)",
+            "val target = InetSocketAddress(host, port)",
+            "val tcp = Socket(host, port)",
+            "socket.connect(other)",
+            "socket.send(DatagramPacket(data, data.size, other))",
+        )
+        self.track(PORT_KNOCKER, "\n".join(samples))
+        result = self.check()
+        for number, sample in enumerate(samples, 1):
+            with self.subTest(sample=sample):
+                self.assert_problem(f"{PORT_KNOCKER}:{number}", "network API", result)
 
 
 PREVIEW_LOGIC = f"feature/preview/logic/{KT}/feature/preview/logic"

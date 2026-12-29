@@ -23,6 +23,8 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
 import io.github.thewisekd.phopencode.core.storage_api.HostEndpoint
 import io.github.thewisekd.phopencode.core.storage_api.HostKeyFingerprint
 import io.github.thewisekd.phopencode.core.storage_api.KnownHostsStore
+import io.github.thewisekd.phopencode.core.storage_api.ProfileRepository
+import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.core.testing.api.FakeOpencodeClient
 import io.github.thewisekd.phopencode.core.testing.ssh.FakeSshConnector
@@ -176,8 +178,10 @@ internal class Fixture(
     wrapConnector: (SshConnector) -> SshConnector = { it },
     managerScope: CoroutineScope = scope.backgroundScope,
     wrapKnownHosts: (KnownHostsStore) -> KnownHostsStore = { it },
+    wrapSecrets: (SecretStore) -> SecretStore = { it },
     diagnostics: Diagnostics = Diagnostics.Off,
     endLog: ConnectionEndLog = ConnectionEndLog {},
+    profiles: ProfileRepository? = null,
 ) {
     val secrets = FakeSecretStore()
     val knownHosts = FakeKnownHostsStore()
@@ -186,7 +190,7 @@ internal class Fixture(
     val clients = RecordingClientFactory()
     val manager = ConnectionManager(
         connector = wrapConnector(connector),
-        secrets = secrets,
+        secrets = wrapSecrets(secrets),
         knownHosts = wrapKnownHosts(knownHosts),
         servers = ServerResolver(secrets, tools),
         clients = clients,
@@ -194,6 +198,7 @@ internal class Fixture(
         options = options,
         diagnostics = diagnostics,
         endLog = endLog,
+        profiles = profiles,
     )
 
     /** Every state the manager published, in order. */

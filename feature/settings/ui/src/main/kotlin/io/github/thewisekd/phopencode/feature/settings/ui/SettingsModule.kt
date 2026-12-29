@@ -29,7 +29,7 @@ val settingsModule: Module = module {
     single<LocaleApplier> { AppCompatLocaleApplier() }
     single<Disconnector> {
         val connection = get<ConnectionManager>()
-        Disconnector { connection.disconnect() }
+        Disconnector { connection.stopForCleanup() }
     }
 
     factory<PreferencesPresenter> { (_: SettingsRoute.Preferences, scope: CoroutineScope) ->

@@ -8,14 +8,14 @@ who gets hold of your phone, your server or your ntfy topic can do. Setup is des
 [INSTALL.md](INSTALL.md); vulnerabilities are reported as described in
 [SECURITY.md](../SECURITY.md).
 
-The latest published APK is **v0.2.0**. Items marked **P16** describe later changes in the
-source tree. They are not in that APK, even though the source still reports the same version.
+The latest published APK is **v0.2.0**. Items marked **P16** or **P17** describe later changes
+in the source tree. They are not in that APK, even though the source still reports the same version.
 
 ## In short
 
-- The phone talks only to your server, and only over SSH. The opencode API is reached through
-  that SSH connection; `opencode serve` listens on `127.0.0.1` only.
-- The phone opens no local port, with one exception: while the live preview screen is open, a
+- The phone reaches the opencode API over SSH; `opencode serve` listens on `127.0.0.1` only.
+  Optional port knocking (P17) sends unencrypted TCP or UDP packets outside SSH.
+- The app listens for connections only while the live preview screen is open. Its
   bridge listens on the phone's `127.0.0.1`, on a random port, and answers only requests that
   carry a secret drawn for that session. See [Live preview](#live-preview).
 - A server's host key is approved by you on the first connection; a changed key stops the
@@ -62,6 +62,7 @@ Everything lives in the app's private storage, which other apps cannot read.
 | Data | How it is stored |
 |---|---|
 | SSH passwords, private keys, key passphrases, opencode server passwords, ntfy topic and ntfy server | Encrypted, see below |
+| Port knock sequences and delays (P17) | Encrypted in `SecretStore`; the profile holds only a `SecretRef` |
 | Server profiles: name, host, port, user name, opencode port | DataStore file; it holds references to secrets, never the secrets |
 | Approved host keys: host, port, SHA-256 fingerprint | DataStore file |
 | SSH key list: name, type, fingerprint, public key | DataStore file; it holds references to the private keys, never the keys |
@@ -118,29 +119,28 @@ server helper first; see [INSTALL.md](INSTALL.md#removing-everything).
 
 ```text
  Phone (Phopencode) ---- SSH ----> your server ---- HTTPS ----> ntfy server ----> ntfy app
-                                     |                          (ntfy.sh by
+       '-- optional TCP/UDP knocks ->|                          (ntfy.sh by
                                      |- opencode serve           default)
                                      |  on 127.0.0.1
                                      '- your dev server (live preview)
                                         on 127.0.0.1
 ```
 
-- **Phone to your server: SSH only.** Commands, SFTP file transfers and the opencode HTTP API
+- **Phone to your server.** Commands, SFTP file transfers and the opencode HTTP API
   share one SSH connection. The API and its event stream go through an SSH channel to
   `127.0.0.1` on the server; the phone opens no local port for them, so other apps on the phone
   cannot reach them.
-- **The live preview is the one exception.** While the preview screen is open, its bridge
+- **The only local listener is the live preview bridge.** While the preview screen is open, it
   listens on the phone's `127.0.0.1` only, on a random port, and relays the preview's requests
   through the same SSH connection to the one port on the server's loopback that you picked.
   Every connection to the bridge must carry a secret drawn for that session; without it the
   answer is 403 and nothing reaches the server. Leaving the screen closes the port. Commands,
   SFTP and the opencode API still open no local port. Details are in
   [Live preview](#live-preview).
-- **No other connections from the app.** The app's network security configuration forbids
-  unencrypted traffic, except to `127.0.0.1`, which on the phone is either the SSH channel or the
-  preview's bridge. Images in chat Markdown are not loaded. A link in a chat message, or a link
-  in the preview that leaves the previewed site, opens in your browser only after you confirm a
-  dialog that shows its full address.
+- **Web traffic.** The app's network security configuration permits cleartext HTTP only to
+  `127.0.0.1`. It does not encrypt port knocks. Images in chat Markdown are not loaded.
+  Chat links and links that leave the previewed site open in your browser only after you
+  confirm a dialog that shows the full address.
 - **Your server to ntfy: HTTPS only.** The notification service posts each notification to the
   ntfy server over HTTPS; it refuses plain `http://` servers.
 - **ntfy to your phone:** the ntfy app receives the notification. Phopencode itself never
@@ -148,6 +148,32 @@ server helper first; see [INSTALL.md](INSTALL.md#removing-everything).
 
 **No analytics or tracking.** The app contains no analytics, crash reporting, advertising or
 tracking library, and sends nothing about you or your use of it to anyone.
+
+### Optional port knocking (`knockd`, P17)
+
+Port knocking is off by default for each profile. If your server runs `knockd`, its firewall
+can hide the SSH port from scanners until it sees the opening sequence. **Knocking is not
+encrypted authentication and never replaces SSH keys or a VPN.** A passive observer can record
+the ports, protocols and timing and replay the sequence.
+
+- **Stored sequences.** If the profile's encrypted entry is missing or unreadable, the app stops
+  the connection attempt rather than skipping the knocks. Turning off knocking and saving the
+  profile, or deleting the profile, removes the stored entry.
+- **Destination.** For each connection attempt, including automatic reconnects, the app resolves
+  the profile's SSH host once. It sends the opening sequence only to that IP address, then uses
+  the same IP for SSH. Knocks precede host key verification, so a false DNS answer can expose
+  the sequence even if SSH rejects the server.
+- **Packets.** Each step makes a brief TCP connection attempt or sends an empty UDP datagram
+  from a temporary socket. The app closes the socket immediately and gets no confirmation from
+  `knockd` that the firewall rule changed.
+- **Mobile networks.** With carrier-grade NAT (CGNAT), other subscribers sharing your public IP
+  may also reach the SSH port while it is open. If your source IP changes between knocks or
+  before SSH connects, the rule may not apply. Some networks drop UDP packets, which can break
+  the sequence.
+- **Closing access.** Only an explicit disconnect from an active session triggers the optional
+  close sequence, sent to the same IP. The app gives it three seconds, so a long sequence may
+  not finish. A dropped connection or reconnect does not trigger it. Set the firewall rule to
+  expire automatically on the server.
 
 ## Trusting server keys
 
@@ -426,8 +452,8 @@ but does not stop the services.
 
 ### On the network
 
-- An attacker between the phone and the server sees encrypted SSH traffic only. Posing as your
-  server requires its host key, or that you accept a changed key.
+- An observer can see and replay optional port knocks (P17) but cannot read the encrypted SSH
+  session. Posing as your server requires its host key or your approval of an attacker's key.
 - Between your server and ntfy the traffic is HTTPS. The ntfy server's operator sees the topic,
   the fixed text, the time of each notification and your server's address.
 

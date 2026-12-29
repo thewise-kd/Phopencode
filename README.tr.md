@@ -151,6 +151,15 @@ Bu sürümde olmayanlar: terminal, git stash/birleştirme çakışması çözme/
 sunucularını ya da sağlayıcı kimlik bilgilerini yönetme
 ([tam liste](docs/PHASES.md#out-of-scope-first-release)).
 
+### İsteğe bağlı port tıklatma
+
+**Yalnızca geliştirme derlemelerinde.** v0.2.0 APK'sında `knockd` desteği yoktur. Sunucun
+`knockd` kullanıyorsa sunucu profilinde varsayılan olarak kapalı olan **Port tıklatma (knockd)**
+seçeneğini aç ve sunucunun beklediği TCP/UDP dizisini gir. Uygulama her bağlantı ve yeniden
+bağlantı denemesinden önce diziyi SSH sunucusunun IP adresine gönderir. Dizi telefonda şifreli
+saklanır ama ağ trafiğini izleyen biri diziyi tekrar gönderebilir. Port tıklatma SSH anahtarlarının
+ya da VPN'in yerini almaz. Ayrıntılar için [kurulum kılavuzuna](docs/INSTALL.tr.md) bak.
+
 ## Nasıl çalışır
 
 ```text
@@ -164,8 +173,8 @@ sunucularını ya da sağlayıcı kimlik bilgilerini yönetme
 +---------------+   ve olay akışı             +---------------------------------------+
 ```
 
-- Her şey tek bir SSH bağlantısından geçer. opencode HTTP API'si ve canlı olay akışı, sunucudaki
-  `127.0.0.1`'e giden bir SSH tünelinden taşınır.
+- Tüm proje trafiği tek bir SSH bağlantısından geçer. opencode HTTP API'si ve canlı olay akışı,
+  sunucudaki `127.0.0.1`'e giden bir SSH tünelinden taşınır.
 - `opencode serve` yalnızca loopback adresini dinler, yani internete yeni hiçbir şey açılmaz.
   Telefonda da tünel yerel bir port açmaz; diğer uygulamalar ona erişemez.
 - Uygulama `opencode serve` başlattığında onu rastgele bir parolayla korur; parola komut satırına
@@ -177,8 +186,8 @@ sunucularını ya da sağlayıcı kimlik bilgilerini yönetme
 - Canlı önizleme, sunucuda dinleyen portları salt okuyarak listeler ve seçtiğin
   porta, sunucunun loopback adresinde yalnızca o porta sabitlenmiş bir tünelle ulaşır.
   Ekranı açıkken telefonun `127.0.0.1` adresinde, oturuma özel bir gizli değerle korunan geçici
-  bir köprü sayfayı yalıtılmış bir WebView'e aktarır: "telefonda yerel port yok" kuralının tek
-  istisnası budur.
+  bir köprü sayfayı yalıtılmış bir WebView'e aktarır. Uygulama yalnızca bu sırada telefonda
+  bağlantı isteklerini dinler.
 
 ### Sunucu gereksinimleri
 
@@ -260,8 +269,8 @@ modüllerindedir.
 - **Gizli bilgiler telefonda şifrelenir.** Parolalar ve özel anahtarlar, Android Keystore'daki bir
   anahtarla Tink kullanılarak saklanır; profillerde parola tutulmaz. Uygulama verisi bulut
   yedeğine ve cihaz aktarımına dahil edilmez.
-- **Hiçbir şey dışarı açılmaz.** opencode yalnızca `127.0.0.1`'i dinler ve SSH tüneliyle erişilir;
-  telefon yerel port açmaz. Tek istisna canlı önizlemedir: ekranı açıkken
+- **Hiçbir şey dışarı açılmaz.** opencode yalnızca `127.0.0.1`'i dinler ve SSH tüneliyle erişilir.
+  Uygulama yalnızca canlı önizleme sırasında bağlantı isteklerini dinler: ekranı açıkken
   telefonun `127.0.0.1` adresinde bir köprü dinler ve o önizlemenin rastgele gizli değerini
   taşımayan her bağlantıyı reddeder.
 - **Uygulama sunucunu ele geçirmez.** Hiçbir zaman `sudo` kullanmaz; zaten çalışan bir

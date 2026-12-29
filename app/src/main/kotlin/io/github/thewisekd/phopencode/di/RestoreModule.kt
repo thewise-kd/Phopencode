@@ -20,7 +20,7 @@ val restoreModule: Module = module {
         RestoreConnection(
             state = manager.state,
             connect = manager::connect,
-            disconnect = manager::disconnect,
+            disconnect = manager::stopForCleanup,
             profiles = get(),
             record = get(),
             scope = get<AppScope>().scope,

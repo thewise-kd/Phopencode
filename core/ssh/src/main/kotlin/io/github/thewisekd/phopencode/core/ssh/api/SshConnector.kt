@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.core.ssh.api
 
+import io.github.thewisekd.phopencode.core.model.PortKnockConfig
 import io.github.thewisekd.phopencode.core.model.ServerProfile
 import javax.net.SocketFactory
 import kotlin.time.Duration
@@ -55,11 +56,13 @@ data class SshTarget(val host: String, val port: Int, val username: String) {
  *   for a user in [HostKeyVerifier.verify] does not count.
  * @property keepAliveInterval Time between keep-alive messages; null switches them off.
  * @property keepAliveMaxMissed Unanswered keep-alives after which the connection counts as lost.
+ * @property portKnock Optional knocks to the resolved SSH address. Opening knocks count towards [connectTimeout].
  */
 data class SshConnectOptions(
     val connectTimeout: Duration = 15.seconds,
     val keepAliveInterval: Duration? = 30.seconds,
     val keepAliveMaxMissed: Int = 3,
+    val portKnock: PortKnockConfig? = null,
 ) {
     init {
         require(connectTimeout.isPositive() && connectTimeout.isFinite()) { "Connect timeout must be positive" }
@@ -121,6 +124,12 @@ interface SshSession : AutoCloseable {
      * The default only reports [connected], so an implementation without a probe compiles unchanged.
      */
     suspend fun checkAlive(timeout: Duration): Boolean = connected.value
+
+    /**
+     * Sends the optional close sequence to the same address, best-effort, on explicit disconnect only.
+     * Separate from [close], which also runs on connection loss and retry.
+     */
+    suspend fun knockClose() {}
 
     /**
      * Opens an SFTP channel confined to [root]; see [SftpClient] for what that means.

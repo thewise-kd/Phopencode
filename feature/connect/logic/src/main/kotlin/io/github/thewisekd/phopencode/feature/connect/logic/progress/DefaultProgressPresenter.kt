@@ -80,7 +80,7 @@ import kotlinx.coroutines.yield
  * - A connection that stood, or stands right now, is kept: the next screens use it.
  * - An unfinished connect of this presenter (SSH, host approval, server or API step) is
  *   disconnected, so that no attempt goes on, or waits for a host key decision, with no screen to
- *   show it. Leaving the screen is a cancel.
+ *   show it. Only an explicit Cancel requests a close knock.
  * - A connect that failed has nothing open, and nothing is done.
  * - No connect of this presenter starts afterwards, even one already past its cancellation.
  * - After a Cancel, this presenter's connect is disconnected even if it stood, exactly once,
@@ -136,6 +136,10 @@ class DefaultProgressPresenter(
     private var closing = false
 
     private val connectedSent = AtomicBoolean(false)
+
+    /** The connect that asked for a password, also when the user reopens its prompt. */
+    @Volatile
+    private var passwordTarget: ServerProfile? = null
 
     /**
      * Only while diagnostics are on: the host and user name of the profile last connected, which
@@ -272,7 +276,7 @@ class DefaultProgressPresenter(
                 }
                 else -> {
                     approvalShown = false
-                    follow(state)
+                    follow(state, profile)
                 }
             }
         }
@@ -282,7 +286,7 @@ class DefaultProgressPresenter(
      * Shows [state]; true once the connect has ended, standing or failed. A changed host key is
      * shown but followed on, as accepting it makes the manager connect again.
      */
-    private fun follow(state: ConnectionState): Boolean = when (state) {
+    private fun follow(state: ConnectionState, profile: ServerProfile): Boolean = when (state) {
         is ConnectionState.Ssh -> show(ProgressStep.Ssh).let { false }
         // Only a connection that stood reconnects, even if its Connected state was conflated away.
         is ConnectionState.Reconnecting -> {
@@ -301,7 +305,9 @@ class DefaultProgressPresenter(
         }
         // The manager records why it ended before it publishes the end, so this is the end's own.
         is ConnectionState.Error -> {
-            fail(progressFailure(state.error)) { connection.lastEnd }
+            val failure = progressFailure(state.error)
+            if (failure.asksPassword) passwordTarget = profile
+            fail(failure) { connection.lastEnd }
             state.error !is ConnectionError.HostKeyChanged
         }
         // Someone else disconnected; connecting again is up to the user.
@@ -370,7 +376,7 @@ class DefaultProgressPresenter(
 
     /**
      * Stores [password] under a fresh reference, then the profile pointing at it. Returns the profile
-     * saved, or null with the error shown and the profile as it was.
+     * to connect, or null with the error shown if the save failed or the target changed.
      *
      * [password] is wiped as soon as the store has it, or the write failed: the connect reads it back
      * from the store, so nothing keeps it in memory while the connect waits, for example for a host
@@ -382,6 +388,8 @@ class DefaultProgressPresenter(
      */
     private suspend fun storePassword(password: SecretValue): ServerProfile? {
         val profile = loadProfile() ?: return null
+        val target = passwordTarget
+        if (target == null || !target.matchesPasswordTarget(profile)) return stalePasswordPrompt()
         val ref = SecretRef(newId())
         try {
             try {
@@ -396,34 +404,53 @@ class DefaultProgressPresenter(
             deleteQuietly(ref)
             return storeFailed(e)
         }
-        val updated = profile.copy(opencodeCredential = ref)
-        try {
-            profiles.save(updated)
+        val saved = try {
+            profiles.update(serverId) { current ->
+                if (target.matchesPasswordTarget(current)) current.copy(opencodeCredential = ref) else null
+            }
         } catch (e: CancellationException) {
             withContext(NonCancellable) { settleFailedSave(ref) }
             throw e
         } catch (e: Exception) {
-            if (!settleFailedSave(ref)) return storeFailed(e)
+            val stored = settleFailedSave(ref) ?: return storeFailed(e)
+            // A later edit can keep the new secret but change the server it would be sent to.
+            val expected = target.copy(opencodeCredential = ref)
+            return if (expected.matchesPasswordTarget(stored)) stored else stalePasswordPrompt()
         }
-        return updated
+        if (saved != null) return saved
+
+        // A rejected update wrote nothing. loadProfile reports a deletion or a failed read itself.
+        withContext(NonCancellable) { deleteQuietly(ref) }
+        loadProfile() ?: return null
+        return stalePasswordPrompt()
+    }
+
+    /** Preserve concurrent knock and metadata edits, but never replace another target's credential. */
+    private fun ServerProfile.matchesPasswordTarget(current: ServerProfile): Boolean =
+        current == copy(name = current.name, lastUsedAt = current.lastUsedAt, portKnock = current.portKnock)
+
+    private fun stalePasswordPrompt(): ServerProfile? {
+        passwordTarget = null
+        fail(ProgressFailure(ProgressError.Disconnected, setOf(ProgressAction.Retry)))
+        return null
     }
 
     /**
-     * After a profile save that failed or was cancelled: true if the stored profile points at [ref]
+     * After a profile save that failed or was cancelled: the stored profile if it points at [ref]
      * all the same. Otherwise [ref] is deleted, unless the profile cannot be read, when it is kept as
      * an orphan rather than risk a profile pointing at nothing.
      */
-    private suspend fun settleFailedSave(ref: SecretRef): Boolean {
+    private suspend fun settleFailedSave(ref: SecretRef): ServerProfile? {
         val stored = try {
             profiles.list().firstOrNull { it.id == serverId }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            return false
+            return null
         }
-        if (stored?.opencodeCredential == ref) return true
+        if (stored?.opencodeCredential == ref) return stored
         deleteQuietly(ref)
-        return false
+        return null
     }
 
     private fun storeFailed(cause: Exception): ServerProfile? {
@@ -466,7 +493,7 @@ class DefaultProgressPresenter(
      * decided here always hits this presenter's own connect and never a newer one.
      */
     private suspend fun release(cancelling: Boolean) = connectLock.withLock {
-        val disconnect = synchronized(owners) {
+        val userCancelled = synchronized(owners) {
             if (!cancelling) left = true
             // Recorded before the Cancel's own cleanup was launched: whichever cleanup comes first
             // honours it, and the other finds nothing left to do.
@@ -475,12 +502,13 @@ class DefaultProgressPresenter(
             owners.remove(connection)
             val current = connection.state.value
             if (cancel) {
-                current !is ConnectionState.Idle && current !is ConnectionState.Closed
-            } else {
-                !stood && current.isUnfinished()
+                if (current is ConnectionState.Idle || current is ConnectionState.Closed) return@withLock
+            } else if (stood || !current.isUnfinished()) {
+                return@withLock
             }
+            cancel
         }
-        if (disconnect) connection.disconnect()
+        if (userCancelled) connection.disconnect() else connection.stopForCleanup()
     }
 
     private fun ConnectionState.isUnfinished(): Boolean =

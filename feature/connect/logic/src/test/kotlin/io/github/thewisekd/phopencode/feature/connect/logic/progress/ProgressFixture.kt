@@ -21,6 +21,9 @@ import io.github.thewisekd.phopencode.core.remote.detect.VersionCheck
 import io.github.thewisekd.phopencode.core.remote.start.ServerStartOptions
 import io.github.thewisekd.phopencode.core.remote.start.StartedServer
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
+import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
+import io.github.thewisekd.phopencode.core.ssh.api.SshConnectOptions
+import io.github.thewisekd.phopencode.core.ssh.api.SshConnector
 import io.github.thewisekd.phopencode.core.ssh.api.SshCredential
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
@@ -40,6 +43,7 @@ import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressEve
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressState
 import java.io.IOException
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -101,11 +105,13 @@ internal class FakeServerTools : ServerTools {
 
     /** The port each lookup was asked for. */
     val ports = mutableListOf<Int?>()
+    var discoveryGate: CompletableDeferred<Unit>? = null
 
     override suspend fun findServer(session: SshSession): ServerLookup = findServer(session, null)
 
     override suspend fun findServer(session: SshSession, port: Int?): ServerLookup {
         ports += port
+        discoveryGate?.await()
         return server
     }
 
@@ -139,9 +145,9 @@ internal class SaveFailingProfiles(private val inner: FakeProfileRepository) : P
     @Volatile
     var failSaves: Boolean = false
 
-    override suspend fun save(profile: ServerProfile) {
+    override suspend fun update(id: ServerProfileId, transform: (ServerProfile) -> ServerProfile?): ServerProfile? {
         if (failSaves) throw IOException("Fake save failure")
-        inner.save(profile)
+        return inner.update(id, transform)
     }
 }
 
@@ -224,8 +230,23 @@ internal class ProgressFixture(val test: TestScope, diagnostics: Diagnostics = D
     val tools = FakeServerTools()
     val clients = FakeClients()
     val activeServer = ActiveServer()
+    val closeKnocks = AtomicInteger()
     val manager = ConnectionManager(
-        connector = connector,
+        connector = object : SshConnector {
+            override suspend fun connect(
+                target: SshTarget,
+                credential: SshCredential,
+                hostKeyVerifier: HostKeyVerifier,
+                options: SshConnectOptions,
+            ): SshSession {
+                val session = connector.connect(target, credential, hostKeyVerifier, options)
+                return object : SshSession by session {
+                    override suspend fun knockClose() {
+                        closeKnocks.incrementAndGet()
+                    }
+                }
+            }
+        },
         secrets = secrets,
         knownHosts = knownHosts,
         servers = ServerResolver(secrets, tools),

@@ -72,6 +72,18 @@ class ServerProfileTest {
     }
 
     @Test
+    fun `port knocking defaults off and only the secret reference round-trips`() {
+        val plain = profile(auths.first())
+        assertEquals(null, plain.portKnock)
+        val enabled = plain.copy(portKnock = SecretRef("sentinel-knock"))
+        val encoded = Json.encodeToString(ServerProfile.serializer(), enabled)
+
+        assertTrue(encoded.contains("\"portKnock\":\"sentinel-knock\""))
+        assertEquals(enabled, Json.decodeFromString(ServerProfile.serializer(), encoded))
+        assertFalse(enabled.toString().contains("sentinel-knock"))
+    }
+
+    @Test
     fun `the opencode port is unset unless given, and round-trips when set`() {
         val plain = profile(auths.first())
         assertEquals(null, plain.opencodePort)
@@ -83,11 +95,13 @@ class ServerProfileTest {
     }
 
     @Test
-    fun `a profile stored before the opencode port existed reads with no port`() {
+    fun `old profiles read with no opencode port or port knocking`() {
         val old = """{"id":"p","name":"n","host":"h.invalid","port":22,"username":"u",""" +
             """"auth":{"type":"password","secretRef":"r"}}"""
 
-        assertEquals(null, Json.decodeFromString(ServerProfile.serializer(), old).opencodePort)
+        val profile = Json.decodeFromString(ServerProfile.serializer(), old)
+        assertEquals(null, profile.opencodePort)
+        assertEquals(null, profile.portKnock)
     }
 
     @Test

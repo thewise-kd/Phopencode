@@ -3,11 +3,20 @@ package io.github.thewisekd.phopencode.feature.connect.ui.serverform
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import io.github.thewisekd.phopencode.feature.connect.logic.contract.KnockForm
+import io.github.thewisekd.phopencode.feature.connect.logic.contract.KnockStepInput
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormAuthMethod
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormError
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormField
@@ -33,6 +42,10 @@ data class ExpectedServerFormStrings(
     val opencodePasswordClearLabel: String,
     val opencodePortLabel: String,
     val opencodePortHelp: String,
+    val knockTitle: String,
+    val knockError: String,
+    val knockRepair: String,
+    val knockEditor: List<String>,
     val keysEmpty: String,
     val manageKeys: String,
     val loading: String,
@@ -108,6 +121,72 @@ abstract class ServerFormLanguageContract {
             strings.save,
             strings.cancel,
         ).forEach { compose.onNodeWithText(it, useUnmergedTree = true).performScrollTo().assertIsDisplayed() }
+    }
+
+    @Test
+    fun `an unavailable sequence explains both recovery options even when collapsed`() {
+        var state by mutableStateOf(
+            loadedState(isNew = false).copy(knock = KnockForm(enabled = true), knockNeedsRepair = true),
+        )
+        compose.setForm({ state })
+        compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH).assertDoesNotExist()
+        compose.onNodeWithText(strings.knockRepair).performScrollTo().assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Error, strings.knockRepair))
+
+        state = state.copy(knockInvalid = true)
+        compose.waitForIdle()
+        compose.onNodeWithText(strings.knockRepair).assertIsDisplayed()
+        compose.onNodeWithText(strings.knockTitle).performScrollTo().performClick()
+        compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH).assertIsOn().assertIsEnabled()
+        compose.onNodeWithTag(ServerFormTags.knockPort(open = true, index = 0)).assertIsEnabled()
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+    }
+
+    @Test
+    fun `an invalid knock is announced even when collapsed and explains the limits when expanded`() {
+        val knock = KnockForm(
+            enabled = true,
+            openSteps = listOf(KnockStepInput("65536")),
+            closeSteps = listOf(KnockStepInput("1")),
+            stepDelayMillis = "2001",
+            postKnockDelayMillis = "-1",
+        )
+        var state by mutableStateOf(loadedState().copy(knock = knock))
+        compose.setForm({ state })
+        compose.onNodeWithText(strings.knockTitle).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH).assertDoesNotExist()
+        compose.onNodeWithTag(ServerFormTags.SAVE).performScrollTo().performClick()
+        state = state.copy(knockInvalid = true)
+        compose.waitForIdle()
+
+        compose.onNodeWithText(strings.knockError).assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Error, strings.knockError))
+        compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH).assertDoesNotExist()
+        compose.onNodeWithText(strings.knockTitle).performScrollTo().performClick()
+        strings.knockEditor.forEach {
+            compose.onNodeWithText(it, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun `knock fields mark whitespace and overlong numbers even when the numeric value fits`() {
+        val knock = KnockForm(
+            enabled = true,
+            openSteps = listOf(KnockStepInput(" 1")),
+            closeSteps = listOf(KnockStepInput("000001")),
+            stepDelayMillis = "00150",
+            postKnockDelayMillis = "400 ",
+        )
+        compose.setForm({ loadedState().copy(knock = knock, knockInvalid = true) })
+        compose.onNodeWithText(strings.knockTitle).performScrollTo().performClick()
+        listOf(
+            ServerFormTags.knockPort(open = true, index = 0),
+            ServerFormTags.knockPort(open = false, index = 0),
+            ServerFormTags.KNOCK_STEP_DELAY,
+            ServerFormTags.KNOCK_POST_DELAY,
+        ).forEach { tag ->
+            compose.onNodeWithTag(tag).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+        }
     }
 
     @Test
