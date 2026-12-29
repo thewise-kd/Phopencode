@@ -5,7 +5,9 @@ import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.model.SshAuth
 import io.github.thewisekd.phopencode.core.storage_api.ProfileRepository
+import io.github.thewisekd.phopencode.core.storage_api.RecentFoldersStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretReadResult
+import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyEntry
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyId
@@ -27,11 +29,13 @@ import kotlin.test.assertTrue
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
@@ -429,6 +433,126 @@ class DefaultServerListPresenterTest {
         assertTrue(profiles.list().isEmpty())
         assertFalse(exists(knock))
         assertNull(presenter.state.value.error)
+    }
+
+    @Test
+    fun `closing the screen during folder cleanup still deletes every unshared secret`() = runTest {
+        val password = SecretRef("a-password")
+        val credential = SecretRef("a-opencode")
+        val knock = SecretRef("a-knock")
+        val a = profile("a", opencodeCredential = credential).copy(portKnock = knock)
+        profiles.save(a)
+        listOf(password, credential, knock).forEach { putSecret(it) }
+        recentFolders.add(a.id, "/srv/project")
+        val gate = CompletableDeferred<Unit>()
+        val folders = object : RecentFoldersStore by recentFolders {
+            override suspend fun forget(profile: ServerProfileId) {
+                gate.await()
+                recentFolders.forget(profile)
+            }
+        }
+        val presenter = DefaultServerListPresenter(profiles, secrets, keyIndex, folders, backgroundScope)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+        assertTrue(profiles.list().isEmpty())
+        assertEquals(3, secrets.entryCount)
+
+        backgroundScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals(0, secrets.entryCount)
+        assertTrue(recentFolders.list(a.id).isEmpty())
+    }
+
+    @Test
+    fun `cleanup rechecks sharing after an earlier secret deletion suspends`() = runTest {
+        val password = SecretRef("a-password")
+        val credential = SecretRef("a-opencode")
+        val knock = SecretRef("a-knock")
+        val a = profile("a", opencodeCredential = credential).copy(portKnock = knock)
+        profiles.save(a)
+        listOf(password, credential, knock).forEach { putSecret(it) }
+        val gate = CompletableDeferred<Unit>()
+        val store = object : SecretStore by secrets {
+            override suspend fun delete(ref: SecretRef) {
+                if (ref == password) gate.await()
+                secrets.delete(ref)
+            }
+        }
+        val presenter = DefaultServerListPresenter(profiles, store, keyIndex, recentFolders, backgroundScope)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+        assertTrue(profiles.list().isEmpty())
+
+        profiles.save(profile("b").copy(portKnock = knock))
+        backgroundScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertFalse(exists(password))
+        assertFalse(exists(credential))
+        assertTrue(exists(knock))
+    }
+
+    @Test
+    fun `cancellation after the repository commits but before delete returns still cleans up`() = runTest {
+        val knock = SecretRef("a-knock")
+        val a = profile("a").copy(portKnock = knock)
+        profiles.save(a)
+        putSecret(knock)
+        val gate = CompletableDeferred<Unit>()
+        val repository = object : ProfileRepository by profiles {
+            override suspend fun delete(id: ServerProfileId) {
+                profiles.delete(id)
+                gate.await()
+            }
+        }
+        val presenter = presenter(repository)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+        assertTrue(profiles.list().isEmpty())
+
+        backgroundScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertFalse(exists(knock))
+    }
+
+    @Test
+    fun `closing the screen before delete commits keeps the profile, folders and secrets`() = runTest {
+        val knock = SecretRef("a-knock")
+        val a = profile("a").copy(portKnock = knock)
+        profiles.save(a)
+        putSecret(knock)
+        recentFolders.add(a.id, "/srv/project")
+        val gate = CompletableDeferred<Unit>()
+        val repository = object : ProfileRepository by profiles {
+            override suspend fun delete(id: ServerProfileId) {
+                gate.await()
+                profiles.delete(id)
+            }
+        }
+        val presenter = presenter(repository)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+
+        backgroundScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf(a), profiles.list())
+        assertTrue(exists(knock))
+        assertEquals(listOf("/srv/project"), recentFolders.list(a.id))
     }
 
     @Test
