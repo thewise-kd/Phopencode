@@ -376,7 +376,7 @@ class DefaultProgressPresenter(
 
     /**
      * Stores [password] under a fresh reference, then the profile pointing at it. Returns the profile
-     * saved, or null with the error shown and the profile as it was.
+     * to connect, or null with the error shown if the save failed or the target changed.
      *
      * [password] is wiped as soon as the store has it, or the write failed: the connect reads it back
      * from the store, so nothing keeps it in memory while the connect waits, for example for a host
@@ -412,7 +412,10 @@ class DefaultProgressPresenter(
             withContext(NonCancellable) { settleFailedSave(ref) }
             throw e
         } catch (e: Exception) {
-            return settleFailedSave(ref) ?: storeFailed(e)
+            val stored = settleFailedSave(ref) ?: return storeFailed(e)
+            // A later edit can keep the new secret but change the server it would be sent to.
+            val expected = target.copy(opencodeCredential = ref)
+            return if (expected.matchesPasswordTarget(stored)) stored else stalePasswordPrompt()
         }
         if (saved != null) return saved
 
