@@ -4,6 +4,7 @@ import io.github.thewisekd.phopencode.core.model.PortKnockConfig
 import io.github.thewisekd.phopencode.core.model.PortKnockProtocol
 import io.github.thewisekd.phopencode.core.model.PortKnockStep
 import io.github.thewisekd.phopencode.core.model.SecretRef
+import io.github.thewisekd.phopencode.core.model.SshAuth
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
 import io.github.thewisekd.phopencode.core.ssh.api.SshConnectOptions
 import io.github.thewisekd.phopencode.core.ssh.api.SshConnector
@@ -15,6 +16,7 @@ import io.github.thewisekd.phopencode.core.storage_api.PortKnockCodec
 import io.github.thewisekd.phopencode.core.storage_api.SecretReadResult
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
+import io.github.thewisekd.phopencode.core.testing.storage.FakeProfileRepository
 import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -33,6 +35,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 class ConnectionPortKnockTest {
+    private val profiles = FakeProfileRepository()
     private val knockRef = SecretRef("knock")
     private val enabled = profile().copy(portKnock = knockRef)
     private val openOnly = PortKnockConfig(listOf(PortKnockStep(1234, PortKnockProtocol.UDP)))
@@ -45,6 +48,18 @@ class ConnectionPortKnockTest {
 
     private suspend fun Fixture.save(config: PortKnockConfig) {
         PortKnockCodec.encode(config).use { secrets.put(knockRef, it) }
+    }
+
+    /** Like the form: write a fresh secret, save its reference, then remove the superseded one. */
+    private suspend fun Fixture.editKnock(config: PortKnockConfig?) {
+        val old = profiles.list().single()
+        val next = config?.let {
+            val ref = SecretRef("knock-${connector.attempts.size}")
+            PortKnockCodec.encode(it).use { value -> secrets.put(ref, value) }
+            ref
+        }
+        profiles.save(old.copy(portKnock = next))
+        old.portKnock?.let { secrets.delete(it) }
     }
 
     /** Record even calls a real session would silently ignore when there are no close steps. */
@@ -129,8 +144,8 @@ class ConnectionPortKnockTest {
     }
 
     @Test
-    fun `even the immediate retry after approving a dropped handshake reads the secret again`() = runTest {
-        val fx = Fixture(this, wrapConnector = { real ->
+    fun `the immediate retry after approving a dropped handshake uses the rotated reference`() = runTest {
+        val fx = Fixture(this, profiles = profiles, wrapConnector = { real ->
             object : SshConnector {
                 var first = true
                 override suspend fun connect(
@@ -149,9 +164,10 @@ class ConnectionPortKnockTest {
         })
         fx.seedSecrets()
         fx.save(openOnly)
+        profiles.save(enabled)
         fx.manager.connect(enabled)
         runCurrent()
-        fx.save(both)
+        fx.editKnock(both)
         assertTrue(fx.manager.approveHostKey(SERVER_KEY))
         runCurrent()
         assertEquals(listOf(openOnly, both), fx.connector.attempts.map { it.options.portKnock })
@@ -161,32 +177,96 @@ class ConnectionPortKnockTest {
     @Test
     fun `drops automatic retries network return and foreground resume read fresh options without closing`() = runTest {
         val options = ConnectionOptions(reconnect = ReconnectPolicy(maxAttempts = 1))
-        val fx = Fixture(this, options = options, wrapConnector = ::recording)
+        val fx = Fixture(this, options = options, wrapConnector = ::recording, profiles = profiles)
         fx.seedSecrets()
         fx.trustServerKey()
         fx.save(both)
+        profiles.save(enabled)
         fx.manager.connect(enabled)
         runCurrent()
         fx.connector.failNext(SshException.Timeout())
+        fx.editKnock(openOnly)
         fx.connector.sessions.single().loseConnection()
-        fx.save(openOnly)
         advanceTimeBy(2.seconds)
         runCurrent()
         assertEquals(ConnectionState.Error(ConnectionError.Timeout), fx.manager.state.value)
-        fx.save(both)
+        fx.editKnock(both)
         fx.manager.appForegrounded()
         runCurrent()
         val network = Any()
         fx.manager.networkLost(network)
         fx.manager.reconnect()
         runCurrent()
-        fx.save(openOnly)
+        fx.editKnock(null)
         fx.manager.networkAvailable(network)
         runCurrent()
         assertIs<ConnectionState.Connected>(fx.manager.state.value)
-        assertEquals(listOf(both, openOnly, both, openOnly), fx.connector.attempts.map { it.options.portKnock })
+        assertEquals(listOf(both, openOnly, both, null), fx.connector.attempts.map { it.options.portKnock })
         fx.manager.disconnect()
         assertTrue(closed.isEmpty())
+    }
+
+    @Test
+    fun `a run started without knocks picks up enabling without switching credentials`() = runTest {
+        val fx = Fixture(this, profiles = profiles)
+        fx.seedSecrets()
+        fx.trustServerKey()
+        profiles.save(profile())
+        fx.manager.connect(profile())
+        runCurrent()
+        profiles.save(profile(auth = SshAuth.Password(SecretRef("other-login")), opencodeCredential = SecretRef("other-api")))
+        fx.editKnock(both)
+        fx.connector.sessions.single().loseConnection()
+        advanceTimeBy(2.seconds)
+        runCurrent()
+        assertIs<ConnectionState.Connected>(fx.manager.state.value)
+        assertEquals(listOf(null, both), fx.connector.attempts.map { it.options.portKnock })
+    }
+
+    @Test
+    fun `reconnect stops if the saved SSH target changed or the profile was deleted even with the old secret intact`() = runTest {
+        val fx = Fixture(this, profiles = profiles)
+        fx.seedSecrets()
+        fx.trustServerKey()
+        fx.save(openOnly)
+        val otherRef = SecretRef("other-knock")
+        val edited = enabled.copy(portKnock = otherRef)
+        PortKnockCodec.encode(both).use { fx.secrets.put(otherRef, it) }
+        val edits = listOf(
+            edited.copy(host = OTHER_HOST),
+            edited.copy(port = OTHER_PORT),
+            edited.copy(username = "another"),
+            edited.copy(id = otherProfile().id),
+        )
+        for (changed in edits) {
+            profiles.save(enabled)
+            fx.manager.connect(enabled)
+            runCurrent()
+            val attempts = fx.connector.attempts.size
+            profiles.delete(enabled.id)
+            profiles.save(changed)
+            fx.connector.sessions.last().loseConnection()
+            advanceTimeBy(2.seconds)
+            runCurrent()
+            assertEquals(ConnectionState.Error(ConnectionError.InvalidProfile), fx.manager.state.value)
+            assertEquals(attempts, fx.connector.attempts.size)
+        }
+    }
+
+    @Test
+    fun `the initial attempt cannot fall back to a stale secret when the profile or new secret cannot be read`() = runTest {
+        val fx = Fixture(this, profiles = profiles)
+        fx.seedSecrets()
+        fx.save(both)
+        profiles.save(enabled.copy(portKnock = SecretRef("missing")))
+        fx.manager.connect(enabled)
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.SecretMissing), fx.manager.state.value)
+        profiles.unavailable = true
+        fx.manager.connect(enabled)
+        runCurrent()
+        assertEquals(ConnectionState.Error(ConnectionError.StorageUnavailable), fx.manager.state.value)
+        assertTrue(fx.connector.attempts.isEmpty())
     }
 
     @Test

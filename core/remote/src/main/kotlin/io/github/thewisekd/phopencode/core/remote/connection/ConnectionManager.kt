@@ -24,6 +24,7 @@ import io.github.thewisekd.phopencode.core.storage_api.HostKeyFingerprint
 import io.github.thewisekd.phopencode.core.storage_api.HostKeyUpdate
 import io.github.thewisekd.phopencode.core.storage_api.KnownHostsStore
 import io.github.thewisekd.phopencode.core.storage_api.PortKnockCodec
+import io.github.thewisekd.phopencode.core.storage_api.ProfileRepository
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import java.io.IOException
@@ -144,6 +145,8 @@ internal val FOREGROUND_PROBE_TIMEOUT: Duration = 10.seconds
  * @param diagnostics Off by default. When on, see [lastEnd]; the traces may hold an address or a
  *   path, from a failure's message, but never a credential (see [Diagnostics]).
  * @param endLog Where each recorded end is logged while [diagnostics] are on.
+ * @param profiles Refreshes the saved knock reference before each SSH attempt. Without a repository,
+ *   callers supply a fixed profile through [connect].
  */
 class ConnectionManager(
     private val connector: SshConnector,
@@ -155,6 +158,7 @@ class ConnectionManager(
     private val options: ConnectionOptions = ConnectionOptions(),
     val diagnostics: Diagnostics = Diagnostics.Off,
     private val endLog: ConnectionEndLog = ConnectionEndLog.JavaLogging,
+    private val profiles: ProfileRepository? = null,
 ) : ConnectionSignals {
     private val lock = Any()
     private val scopeJob: Job = requireNotNull(scope.coroutineContext[Job]) { "The scope has no Job" }
@@ -1533,6 +1537,22 @@ class ConnectionManager(
             }
         }
 
+        /** Edits rotate the knock reference. Keep the run's login and never mix SSH targets. */
+        private suspend fun currentKnockRef(target: SshTarget): SecretRef? {
+            val repository = profiles ?: return profile.portKnock
+            val saved = try {
+                repository.list().singleOrNull { it.id == profile.id }
+            } catch (_: IOException) {
+                throw ConnectionException(ConnectionError.StorageUnavailable)
+            }
+            if (saved == null || saved.host != target.host || saved.port != target.port ||
+                saved.username != target.username
+            ) {
+                throw ConnectionException(ConnectionError.InvalidProfile)
+            }
+            return saved.portKnock
+        }
+
         private suspend fun readKnock(ref: SecretRef): PortKnockConfig {
             val value = secrets.readOrNull(ref) ?: throw ConnectionException(ConnectionError.SecretMissing)
             return value.use {
@@ -1552,7 +1572,7 @@ class ConnectionManager(
             var retried = false
             while (true) {
                 val verifier = Verifier(attempt, profile)
-                val knock = profile.portKnock?.let { readKnock(it) }
+                val knock = mapFailures { currentKnockRef(target)?.let { readKnock(it) } }
                 val ssh = options.ssh.copy(portKnock = knock)
                 val credential = secrets.sshCredential(profile.auth)
                 try {
