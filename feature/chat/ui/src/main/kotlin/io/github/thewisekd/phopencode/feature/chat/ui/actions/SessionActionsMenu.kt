@@ -55,7 +55,7 @@ private const val DISABLED_ALPHA = 0.38f
 /** The menu's "Live preview" action (P13.16). Kept here, as this task owns only this file of the menu. */
 internal const val ACTIONS_PREVIEW_TAG: String = "actions:preview"
 
-/** The bar is a plain row, so its actions cannot rely on an inherited content color. */
+/** Keep disabled actions visible against the chat bar's surface. */
 @Composable
 internal fun topBarActionColors(): IconButtonColors = IconButtonDefaults.iconButtonColors(
     contentColor = MaterialTheme.colorScheme.onSurfaceVariant,

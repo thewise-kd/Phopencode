@@ -21,7 +21,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -175,6 +181,7 @@ fun ChatScreen(
         if (status.blocksChat) {
             StatusBanner(status, onStatusIntent, Modifier.fillMaxSize().testTag(ChatSlotTags.STATUS))
         } else {
+            val showInteractions = hasInteractions(forms, permissions)
             ChatColumn(
                 top = {
                     ChatHeader(status, onStatusIntent) {
@@ -187,8 +194,8 @@ fun ChatScreen(
                             onSubagentIntent = onSubagentIntent,
                             actions = actions,
                             onActionsIntent = onActionsIntent,
-                            hasPendingCards = forms.cards.isNotEmpty() || permissions.cards.isNotEmpty() ||
-                                forms.error != null || permissions.error != null,
+                            showInteractions = showInteractions,
+                            emptyTimeline = timeline.isEmpty,
                         )
                     }
                 },
@@ -212,7 +219,9 @@ fun ChatScreen(
                         },
                     )
                 },
-                interactions = { Interactions(forms, onFormIntent, permissions, onPermissionIntent) },
+                interactions = {
+                    if (showInteractions) Interactions(forms, onFormIntent, permissions, onPermissionIntent)
+                },
                 bottom = {
                     CommandPalette(palette, onPaletteIntent, Modifier.fillMaxWidth().testTag(ChatSlotTags.PALETTE))
                     AttachmentChips(
@@ -246,7 +255,7 @@ private fun ChatHeader(status: StatusState, onStatusIntent: (StatusIntent) -> Un
         bar()
         StatusBanner(status, onStatusIntent, Modifier.fillMaxWidth().testTag(ChatSlotTags.STATUS))
     }) { (top, strip), constraints ->
-        val bannerRoom = (constraints.maxHeight - TOP_BAR_HEIGHT.roundToPx()).coerceAtLeast(0)
+        val bannerRoom = (constraints.maxHeight - top.minIntrinsicHeight(constraints.maxWidth)).coerceAtLeast(0)
         val banner = strip.measure(constraints.copy(maxHeight = bannerRoom))
         val toolbar = top.measure(constraints.copy(maxHeight = constraints.maxHeight - banner.height))
         layout(constraints.maxWidth, toolbar.height + banner.height) {
@@ -270,7 +279,8 @@ private fun TopBar(
     onSubagentIntent: (SubagentIntent) -> Unit,
     actions: ActionsState,
     onActionsIntent: (ActionsIntent) -> Unit,
-    hasPendingCards: Boolean,
+    showInteractions: Boolean,
+    emptyTimeline: Boolean,
 ) {
     val spacing = PhopencodeTheme.spacing
     val colors = MaterialTheme.colorScheme
@@ -313,7 +323,23 @@ private fun TopBar(
             }
             Box { SessionActionStatus(actions, Modifier.padding(horizontal = spacing.sm)) }
         },
-    ) { (navigation, heading, count, buttons, progress), constraints ->
+        measurePolicy = TopBarMeasurePolicy(spacing.touchTarget, showInteractions, emptyTimeline),
+    )
+}
+
+private class TopBarMeasurePolicy(
+    private val touchTarget: Dp,
+    private val showInteractions: Boolean,
+    private val emptyTimeline: Boolean,
+) : MeasurePolicy {
+    // The banner can scroll, but the title and usage line must both fit at the current font scale.
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int {
+        val (_, heading) = measurables
+        return maxOf(TOP_BAR_HEIGHT.roundToPx(), heading.maxIntrinsicHeight(width))
+    }
+
+    override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+        val (navigation, heading, count, buttons, progress) = measurables
         // fillMaxWidth fixes the viewport; horizontalScroll relaxes only its maximum.
         val viewport = constraints.minWidth
         val loose = constraints.copy(minWidth = 0)
@@ -325,12 +351,18 @@ private fun TopBar(
         val minHeading = maxOf(heading.maxIntrinsicHeight(maxOf(target, viewport - leading)), back.height, badge.height)
         val preferredHeight = TOP_BAR_HEIGHT.roundToPx()
         val headingHeight = maxOf(preferredHeight, minHeading)
-        val wrapBudget = constraints.maxHeight - TIMELINE_MIN_HEIGHT.roundToPx() - spacing.touchTarget.roundToPx()
+        val timelineBudget = constraints.maxHeight - TIMELINE_MIN_HEIGHT.roundToPx()
+        val wrapBudget = timelineBudget - touchTarget.roundToPx()
         val status = progress.measure(loose.copy(maxWidth = viewport))
         val inlineSpace = viewport - leading - trailing.width - status.width
         val wrap = inlineSpace < minOf(viewport / 2, PREFERRED_TITLE_WIDTH.roundToPx()) &&
             headingHeight + maxOf(trailing.height, status.height) <= wrapBudget
-        val statusBudget = if (wrap || hasPendingCards) wrapBudget else constraints.maxHeight
+        // Only the empty welcome can give up its last space to a status row. Otherwise scroll the bar sideways.
+        val statusBudget = when {
+            wrap || showInteractions -> wrapBudget
+            emptyTimeline -> constraints.maxHeight
+            else -> timelineBudget
+        }
         val controlsHeight = if (wrap) headingHeight + trailing.height else maxOf(minHeading, trailing.height)
         val statusSpace = viewport - trailing.width - (if (wrap) 0 else leading + target)
         val separateStatus = status.width > 0 && status.width > statusSpace && controlsHeight + status.height <= statusBudget
@@ -339,14 +371,14 @@ private fun TopBar(
         val fixedWidth = leading + if (wrap) 0 else actionsWidth
         val width = maxOf(viewport, fixedWidth + target, actionsWidth)
         val titleWidth = width - fixedWidth
-        val titleRoom = constraints.maxHeight - statusHeight
+        val titleRoom = if (separateStatus) statusBudget - statusHeight else constraints.maxHeight
         val label = heading.measure(
             Constraints.fixedWidth(titleWidth).copy(minHeight = minOf(preferredHeight, titleRoom), maxHeight = titleRoom),
         )
         val actionsHeight = if (separateStatus) trailing.height else maxOf(trailing.height, status.height)
         val firstHeight = maxOf(back.height, label.height, badge.height, if (wrap) 0 else actionsHeight)
         val height = firstHeight + (if (wrap) actionsHeight else 0) + statusHeight
-        layout(width, height) {
+        return layout(width, height) {
             back.placeRelative(0, (firstHeight - back.height) / 2)
             label.placeRelative(back.width, (firstHeight - label.height) / 2)
             badge.placeRelative(back.width + label.width, (firstHeight - badge.height) / 2)
@@ -443,7 +475,9 @@ fun ChildSessionScreen(
                         userActions = NoUserActions,
                     )
                 },
-                interactions = { Interactions(forms, onFormIntent, permissions, onPermissionIntent) },
+                interactions = {
+                    if (hasInteractions(forms, permissions)) Interactions(forms, onFormIntent, permissions, onPermissionIntent)
+                },
                 bottom = {},
             )
         }
@@ -537,6 +571,9 @@ private fun ChatTimeline(
     )
 }
 
+private fun hasInteractions(forms: FormsState, permissions: PermissionsState): Boolean =
+    forms.cards.isNotEmpty() || permissions.cards.isNotEmpty() || forms.error != null || permissions.error != null
+
 /**
  * The pending permission requests, then the pending forms, oldest first, each in its card's slot
  * and keyed by its ID, so a card keeps what it remembers as others come and go, with each list's
@@ -552,8 +589,6 @@ private fun Interactions(
 ) {
     val formsError = forms.error
     val permissionsError = permissions.error
-    val empty = forms.cards.isEmpty() && permissions.cards.isEmpty() && formsError == null && permissionsError == null
-    if (empty) return
     Column(
         Modifier
             .fillMaxWidth()

@@ -43,13 +43,18 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.github.thewisekd.phopencode.core.model.MessageId
 import io.github.thewisekd.phopencode.core.model.SessionId
+import io.github.thewisekd.phopencode.core.model.StructuredError
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatStatus
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ReasoningState
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.StatusState
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.TimelineItem
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.TimelineKey
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.TimelineState
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ToolState
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.UsageIntent
@@ -68,6 +73,9 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Sw
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.ActionsTags
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.SessionActionsMenu
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.assertTouchSizeIsAtLeast
+import io.github.thewisekd.phopencode.feature.chat.ui.status.HUGE_ERROR_TEXT
+import io.github.thewisekd.phopencode.feature.chat.ui.status.assertHugeFailureScrollsToItsEnd
+import io.github.thewisekd.phopencode.feature.chat.ui.timeline.timelineItemTag
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -123,17 +131,24 @@ abstract class ChatTopBarContract {
         }
     }
 
-    private fun setChat(initial: SubagentState, withBack: Boolean = true, fontScale: Float = 1f) {
+    private fun setChat(
+        initial: SubagentState,
+        withBack: Boolean = true,
+        fontScale: Float = 1f,
+        status: StatusState = StatusState(ChatStatus.Idle),
+        timeline: TimelineState = TimelineState(loading = false),
+        permissions: PermissionsState = PermissionsState(),
+    ) {
         subagents = mutableStateOf(initial)
         compose.setContent {
             ChatTheme(fontScale) {
                 ChatScreen(
                     route = route,
-                    status = StatusState(ChatStatus.Idle),
+                    status = status,
                     onStatusIntent = {},
                     usage = UsageState(),
                     onUsageIntent = { usageIntents += it },
-                    timeline = TimelineState(loading = false),
+                    timeline = timeline,
                     onTimelineIntent = {},
                     reasoning = ReasoningState(),
                     onReasoningIntent = {},
@@ -143,7 +158,7 @@ abstract class ChatTopBarContract {
                     onComposerIntent = {},
                     forms = FormsState(),
                     onFormIntent = {},
-                    permissions = PermissionsState(),
+                    permissions = permissions,
                     onPermissionIntent = {},
                     subagents = subagents.value,
                     onSubagentIntent = { subagentIntents += it },
@@ -313,16 +328,71 @@ abstract class ChatTopBarContract {
         }
     }
 
+    private fun lineHeights() = compose.onNodeWithTag(ChatSlotTags.USAGE, useUnmergedTree = true)
+        .fetchSemanticsNode().children.map { it.boundsInRoot.height }
+
     @Test
     @Config(qualifiers = "+w320dp-h640dp")
     fun `at double font size both heading lines fit with 272 dp above the composer`() {
         setChat(SubagentState(title = TITLE), fontScale = LARGE_FONT_SCALE)
-        fun lineHeights() = compose.onNodeWithTag(ChatSlotTags.USAGE, useUnmergedTree = true)
-            .fetchSemanticsNode().children.map { it.boundsInRoot.height }
         val natural = lineHeights()
         assertEquals(2, natural.size)
         leaveAboveComposer(272.dp)
         assertEquals(natural, lineHeights())
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
+    fun `a long failure scrolls below both full heading lines at double font size`() {
+        val failure = ChatStatus.Failed(StructuredError(type = "provider.transport", message = HUGE_ERROR_TEXT))
+        setChat(SubagentState(title = TITLE), fontScale = LARGE_FONT_SCALE, status = StatusState(failure))
+        val natural = lineHeights()
+        assertEquals(2, natural.size)
+        leaveAboveComposer(180.dp)
+        assertEquals(natural, lineHeights())
+        compose.assertHugeFailureScrollsToItsEnd()
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
+    fun `starting and finishing compaction keeps the latest message visible above the keyboard`() {
+        val running = SubagentNode(SessionId("ses_2"), status = SubagentStatus.Running)
+        val messages = (1..3).map {
+            val id = MessageId("msg_$it")
+            TimelineItem.User(TimelineKey.message(id), id, text = "Prompt $it")
+        }
+        setChat(
+            SubagentState(loading = false, title = TITLE, subagents = listOf(running)),
+            timeline = TimelineState(loading = false, items = messages),
+        )
+        for (width in listOf(320.dp, 288.dp)) {
+            leaveAboveComposer(72.dp, width)
+            for (busy in listOf(false, true, false)) {
+                actions.value = actions.value.copy(compacting = busy)
+                compose.onNodeWithTag(ChatSlotTags.TIMELINE).assertHeightIsAtLeast(16.dp)
+                compose.onNodeWithTag(timelineItemTag(messages.last().key)).assertIsDisplayed()
+                if (busy) {
+                    assertReadableStatus()
+                    buttons.forEach { (tag, _) ->
+                        compose.onNodeWithTag(tag).performScrollTo().assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp)
+                            .performTouchInput { click() }
+                    }
+                    compose.runOnIdle { assertEquals(buttons.map { it.second }, actionIntents) }
+                    actionIntents.clear()
+                } else {
+                    compose.onNodeWithTag(ActionsTags.STATUS).assertDoesNotExist()
+                }
+            }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
+    fun `a permission error without cards still gets space below a busy bar`() {
+        actions.value = actions.value.copy(compacting = true)
+        setChat(SubagentState(title = TITLE), permissions = PermissionsState(error = ChatFailure.Unreachable))
+        leaveAboveComposer(180.dp, 240.dp)
+        compose.onNodeWithTag(ChatSlotTags.PERMISSIONS_ERROR).assertIsDisplayed()
     }
 
     @Test
