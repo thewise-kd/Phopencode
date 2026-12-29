@@ -1,14 +1,18 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.BlendModeColorFilter
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.platform.InspectableValue
+import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsEqualTo
@@ -42,6 +46,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Su
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentStatus
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherState
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.ActionsTags
+import io.github.thewisekd.phopencode.feature.chat.ui.actions.SessionActionsMenu
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.assertTouchSizeIsAtLeast
 import org.junit.Rule
 import org.junit.Test
@@ -125,38 +130,59 @@ abstract class ChatTopBarContract {
             .assert(isHeading())
     }
 
-    /** Inspect the tint passed to the icon's painter, even on arm64 where native screenshots are unavailable. */
+    /** Inspect the composed modifiers even on arm64 where native screenshots are unavailable. */
+    private fun LayoutInfo.modifierNamed(name: String): InspectableValue = getModifierInfo()
+        .mapNotNull { it.modifier as? InspectableValue }
+        .single { it.nameFallback == name }
+
     private fun iconTint(tag: String): Color {
         val icon = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().children.single()
-        val filter = icon.layoutInfo.getModifierInfo()
-            .mapNotNull { it.modifier as? InspectableValue }
-            .flatMap { it.inspectableElements }
+        val filter = icon.layoutInfo.modifierNamed("paint").inspectableElements
             .single { it.name == "colorFilter" }.value as BlendModeColorFilter
         return filter.color
     }
 
-    private fun contrast(tint: Color): Float {
-        val bar = colors.surfaceContainerLow
+    /** The back button is a direct child of the row that paints the bar. */
+    private fun barBackground(): Color {
+        val back = compose.onNodeWithTag(ChatSlotTags.BACK).fetchSemanticsNode()
+        val row = checkNotNull(back.layoutInfo.parentInfo)
+        return row.modifierNamed("background").valueOverride as Color
+    }
+
+    private fun contrast(tint: Color, bar: Color): Float {
         val foreground = tint.compositeOver(bar).luminance()
         val background = bar.luminance()
         return (maxOf(foreground, background) + 0.05f) / (minOf(foreground, background) + 0.05f)
     }
 
     private fun checkIconColors(dark: Boolean) {
-        setChat(SubagentState(title = TITLE), dark = dark)
+        val previous = isDebugInspectorInfoEnabled
+        try {
+            isDebugInspectorInfoEnabled = true
+            setChat(SubagentState(title = TITLE), dark = dark)
+            checkIconColors()
+        } finally {
+            isDebugInspectorInfoEnabled = previous
+        }
+    }
+
+    private fun checkIconColors() {
+        val bar = barBackground()
+        assertEquals(colors.surfaceContainerLow, bar)
         val tags = listOf(ChatSlotTags.OPEN_FILES, ChatSlotTags.OPEN_GIT, ActionsTags.MENU_BUTTON)
         tags.forEach { tag ->
             val tint = iconTint(tag)
             assertEquals(colors.primary, tint, tag)
-            assertTrue(contrast(tint) >= 4.5f, "$tag lacks contrast")
+            assertTrue(contrast(tint, bar) >= 4.5f, "$tag lacks contrast")
         }
         assertEquals(colors.onSurface, iconTint(ChatSlotTags.BACK))
 
         actions.value = ActionsState()
         compose.waitForIdle()
+        assertEquals(bar, barBackground())
         tags.forEach { tag ->
-            val ratio = contrast(iconTint(tag))
-            assertTrue(ratio >= 3f && ratio < contrast(colors.primary), "$tag should be visible but muted: $ratio")
+            val ratio = contrast(iconTint(tag), bar)
+            assertTrue(ratio >= 3f && ratio < contrast(colors.primary, bar), "$tag should be visible but muted: $ratio")
         }
     }
 
@@ -165,6 +191,25 @@ abstract class ChatTopBarContract {
 
     @Test
     fun `dark mode distinguishes enabled and disabled icons on the bar`() = checkIconColors(dark = true)
+
+    @Test
+    fun `a busy status shrinks before the overflow button on a cramped menu`() {
+        compose.setContent {
+            PhopencodeTheme {
+                SessionActionsMenu(
+                    state = ActionsState(enabled = true, compacting = true),
+                    onIntent = {},
+                    modifier = Modifier.width(48.dp),
+                    buttonModifier = Modifier.width(36.dp),
+                )
+            }
+        }
+
+        compose.onNodeWithTag(ActionsTags.MENU_BUTTON)
+            .assertIsDisplayed().assertWidthIsEqualTo(36.dp).assertTouchSizeIsAtLeast(48.dp)
+        // Only 4 dp remain for the text after the button and the status's 8 dp start padding.
+        compose.onNodeWithTag(ActionsTags.STATUS).assertIsDisplayed().assertWidthIsEqualTo(4.dp)
+    }
 
     @Test
     @Config(qualifiers = "+w320dp-h640dp")
