@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="git_diff_refresh">Refresh</string>
+    <string name="git_diff_send_to_chat">Send to chat</string>
+    <string name="git_diff_send_file">Send file diff to chat</string>
+    <string name="git_diff_send_hunk">Send change at line %1$d to chat</string>
     <string name="git_diff_loading">Reading the diff…</string>
 
     <string name="git_diff_context_working">Working tree</string>

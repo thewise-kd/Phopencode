@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="git_diff_refresh">Yenile</string>
+    <string name="git_diff_send_to_chat">Sohbete gönder</string>
+    <string name="git_diff_send_file">Dosya farkını sohbete gönder</string>
+    <string name="git_diff_send_hunk">%1$d. satırdaki değişikliği sohbete gönder</string>
     <string name="git_diff_loading">Fark okunuyor…</string>
 
     <string name="git_diff_context_working">Çalışma ağacı</string>

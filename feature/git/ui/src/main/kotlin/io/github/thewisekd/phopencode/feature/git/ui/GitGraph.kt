@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.feature.git.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
@@ -11,11 +12,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
+import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
+import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
+import io.github.thewisekd.phopencode.core.navigation.SessionsRoute
+import io.github.thewisekd.phopencode.core.navigation.projectRelativePath
 import io.github.thewisekd.phopencode.feature.git.logic.contract.BranchEvent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.BranchIntent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.BranchesPresenter
@@ -24,6 +32,7 @@ import io.github.thewisekd.phopencode.feature.git.logic.contract.CommitDetailPre
 import io.github.thewisekd.phopencode.feature.git.logic.contract.CommitEvent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.CommitIntent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.CommitPresenter
+import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffContent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffEvent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffIntent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffPresenter
@@ -39,6 +48,7 @@ import io.github.thewisekd.phopencode.feature.git.logic.contract.StatusPresenter
 import io.github.thewisekd.phopencode.feature.git.ui.branch.BranchesScreen
 import io.github.thewisekd.phopencode.feature.git.ui.commit.CommitScreen
 import io.github.thewisekd.phopencode.feature.git.ui.diff.DiffScreen
+import io.github.thewisekd.phopencode.feature.git.ui.diff.diffPayload
 import io.github.thewisekd.phopencode.feature.git.ui.log.CommitDetailScreen
 import io.github.thewisekd.phopencode.feature.git.ui.log.LogScreen
 import io.github.thewisekd.phopencode.feature.git.ui.remote.RemoteScreen
@@ -70,6 +80,7 @@ import org.koin.mp.KoinPlatform
 fun NavGraphBuilder.gitGraph(navController: NavController) {
     composable<GitRoute.Status> { entry ->
         val route = entry.toRoute<GitRoute.Status>()
+        viewModel<GitChat> { GitChat(navController) }
         val status = rememberPresenter<StatusPresenter>(route)
         OnShown { again -> if (again) status.onIntent(StatusIntent.Refresh) }
         CollectEvents(status) { event ->
@@ -86,10 +97,12 @@ fun NavGraphBuilder.gitGraph(navController: NavController) {
         StatusScreen(route, state, status::onIntent)
     }
     composable<GitRoute.FileDiff> { entry ->
-        DiffDestination(entry.toRoute<GitRoute.FileDiff>(), navController)
+        val route = entry.toRoute<GitRoute.FileDiff>()
+        DiffDestination(route, route.directory, entry, navController)
     }
     composable<GitRoute.CommitFileDiff> { entry ->
-        DiffDestination(entry.toRoute<GitRoute.CommitFileDiff>(), navController)
+        val route = entry.toRoute<GitRoute.CommitFileDiff>()
+        DiffDestination(route, route.directory, entry, navController)
     }
     composable<GitRoute.Log> { entry ->
         val route = entry.toRoute<GitRoute.Log>()
@@ -157,7 +170,9 @@ fun NavGraphBuilder.gitGraph(navController: NavController) {
 
 /** The diff screen, for [route] a `GitRoute.FileDiff` or a `GitRoute.CommitFileDiff`. */
 @Composable
-private fun DiffDestination(route: GitRoute, navController: NavController) {
+private fun DiffDestination(route: GitRoute, directory: String, entry: NavBackStackEntry, navController: NavController) {
+    val owner = remember(entry) { navController.entryOrNull<GitRoute.Status>() ?: entry }
+    val chat = viewModel<GitChat>(viewModelStoreOwner = owner) { GitChat(navController) }
     val diff = rememberPresenter<DiffPresenter>(route)
     OnShown { again -> if (again) diff.onIntent(DiffIntent.Refresh) }
     CollectEvents(diff) { event ->
@@ -166,7 +181,46 @@ private fun DiffDestination(route: GitRoute, navController: NavController) {
         }
     }
     val state by diff.state.collectAsStateWithLifecycle()
-    DiffScreen(route, state, diff::onIntent)
+    val file = state.diff
+    val path = remember(file?.path, directory) { file?.let { projectRelativePath(directory, it.path) } }
+    val hunks = (file?.content as? DiffContent.Text)?.hunks.orEmpty()
+    DiffScreen(
+        route, state, diff::onIntent,
+        onSendToChat = if (path != null && hunks.isNotEmpty() && chat.available(navController)) {
+            { hunk ->
+                if (navController.currentBackStackEntry == entry && diff.state.value.diff === file) {
+                    chat.offer(navController, diffPayload(path, if (hunk == null) hunks else listOf(hunk)))
+                }
+            }
+        } else null,
+    )
+}
+
+/** Pin the chat and connection when Git opens, across history/detail screens and rotation. */
+private class GitChat(nav: NavController) : ViewModel() {
+    private val store = KoinPlatform.getKoin().getOrNull<ChatHandoffStore>()
+    private val scope = store?.scope()
+    private val chatId = if (nav.previousBackStackEntry?.destination?.hasRoute<SessionsRoute.SessionList>() == true) {
+        null
+    } else nav.entryOrNull<ChatRoute.Chat>()?.id
+
+    fun available(nav: NavController): Boolean =
+        scope != null && scope === store?.scope() && chatId != null && nav.entryOrNull<ChatRoute.Chat>()?.id == chatId
+
+    fun offer(nav: NavController, payload: ChatHandoffPayload) {
+        val chat = nav.entryOrNull<ChatRoute.Chat>() ?: return
+        if (chat.id != chatId || store == null) return
+        val sessionId = chat.toRoute<ChatRoute.Chat>().sessionId
+        if (store.offer(sessionId, payload, scope) && !nav.popBackStack<ChatRoute.Chat>(inclusive = false)) {
+            store.clear(sessionId, scope)
+        }
+    }
+}
+
+private inline fun <reified T : Any> NavController.entryOrNull(): NavBackStackEntry? = try {
+    getBackStackEntry<T>()
+} catch (_: IllegalArgumentException) {
+    null
 }
 
 /** Whether the destination was shown before; lives as long as its back stack entry. */

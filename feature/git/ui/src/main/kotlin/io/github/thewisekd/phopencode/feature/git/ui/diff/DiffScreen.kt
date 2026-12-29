@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
 import io.github.thewisekd.phopencode.core.ui.component.EmptyState
 import io.github.thewisekd.phopencode.core.ui.component.ErrorBanner
@@ -73,6 +75,7 @@ private const val SHORT_HASH = 7
  *   [DiffIntent.Refresh].
  * - A header gives the path (and the old path of a rename or copy), the change kind, where the
  *   change is (working tree, staged, or a commit) and the counts of added and deleted lines.
+ * - When available, [onSendToChat] takes one hunk, or null for all hunks in this file.
  * - Each hunk starts with its `@@` header. Each line shows its old and new numbers in two gutters, a
  *   `+`, `-`, space or `\` marker and its text in a monospace font on a background by its kind. The
  *   marker carries the meaning as much as the colour, and each row tells TalkBack its kind, number
@@ -92,6 +95,7 @@ fun DiffScreen(
     state: DiffState,
     onIntent: (DiffIntent) -> Unit,
     modifier: Modifier = Modifier,
+    onSendToChat: ((DiffHunk?) -> Unit)? = null,
 ) {
     PhopencodeScaffold(
         title = fileName(state.target.path),
@@ -104,13 +108,13 @@ fun DiffScreen(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            Body(state, onIntent)
+            Body(state, onIntent, onSendToChat)
         }
     }
 }
 
 @Composable
-private fun ColumnScope.Body(state: DiffState, onIntent: (DiffIntent) -> Unit) {
+private fun ColumnScope.Body(state: DiffState, onIntent: (DiffIntent) -> Unit, onSendToChat: ((DiffHunk?) -> Unit)?) {
     val diff = state.diff
     val error = state.error
     if (error != null) {
@@ -135,7 +139,7 @@ private fun ColumnScope.Body(state: DiffState, onIntent: (DiffIntent) -> Unit) {
         Box(Modifier.padding(horizontal = spacing.lg, vertical = spacing.sm)) { banner() }
     }
     when {
-        diff != null -> DiffBody(state.target, diff, Modifier.weight(1f).fillMaxWidth())
+        diff != null -> DiffBody(state.target, diff, Modifier.weight(1f).fillMaxWidth(), onSendToChat)
         else -> Text(
             text = stringResource(R.string.git_diff_loading),
             modifier = Modifier
@@ -151,7 +155,7 @@ private fun ColumnScope.Body(state: DiffState, onIntent: (DiffIntent) -> Unit) {
 
 /** The header and the content, in one list that scrolls down and, for its lines, sideways. */
 @Composable
-private fun DiffBody(target: DiffTarget, diff: GitFileDiff, modifier: Modifier) {
+private fun DiffBody(target: DiffTarget, diff: GitFileDiff, modifier: Modifier, onSendToChat: ((DiffHunk?) -> Unit)?) {
     val code = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
     val hunks = (diff.content as? DiffContent.Text)?.hunks.orEmpty()
     val scroll = rememberSideScroll(diff, hunks, code)
@@ -174,8 +178,8 @@ private fun DiffBody(target: DiffTarget, diff: GitFileDiff, modifier: Modifier) 
             modifier = Modifier.fillMaxSize().testTag(DiffTags.LIST),
             state = rememberLazyListState(),
         ) {
-            item(key = "header") { Header(target, diff) }
-            content(diff.content, hunks, scroll, gutter, code)
+            item(key = "header") { Header(target, diff, onSendToChat) }
+            content(diff.content, hunks, scroll, gutter, code, onSendToChat)
         }
     }
 }
@@ -186,10 +190,18 @@ private fun LazyListScope.content(
     scroll: SideScroll,
     gutter: GutterWidth,
     code: TextStyle,
+    onSendToChat: ((DiffHunk?) -> Unit)?,
 ) {
     when (content) {
         is DiffContent.Text -> hunks.forEachIndexed { h, hunk ->
-            item(key = "hunk:$h", contentType = "hunk") { HunkHeader(h, hunk, code) }
+            item(key = "hunk:$h", contentType = "hunk") {
+                HunkHeader(h, hunk, code)
+                if (onSendToChat != null) {
+                    SendToChat(DiffTags.sendHunk(h), stringResource(R.string.git_diff_send_hunk, hunk.newStart)) {
+                        onSendToChat(hunk)
+                    }
+                }
+            }
             itemsIndexedLines(h, hunk.lines, scroll, gutter, code)
         }
         DiffContent.Binary -> item(key = "binary") {
@@ -229,7 +241,7 @@ private fun LazyListScope.itemsIndexedLines(
 }
 
 @Composable
-private fun Header(target: DiffTarget, diff: GitFileDiff) {
+private fun Header(target: DiffTarget, diff: GitFileDiff, onSendToChat: ((DiffHunk?) -> Unit)?) {
     val spacing = PhopencodeTheme.spacing
     val colors = MaterialTheme.colorScheme
     Column(
@@ -270,6 +282,21 @@ private fun Header(target: DiffTarget, diff: GitFileDiff) {
             )
             Counts(diff.additions, diff.deletions)
         }
+        if (onSendToChat != null) {
+            SendToChat(DiffTags.SEND_FILE, stringResource(R.string.git_diff_send_file)) { onSendToChat(null) }
+        }
+    }
+}
+
+@Composable
+private fun SendToChat(tag: String, description: String, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .testTag(tag)
+            .semantics { contentDescription = description },
+    ) {
+        Text(stringResource(R.string.git_diff_send_to_chat))
     }
 }
 
@@ -304,13 +331,8 @@ private fun contextLabel(target: DiffTarget): String = when (target) {
 private fun HunkHeader(index: Int, hunk: DiffHunk, code: TextStyle) {
     val spacing = PhopencodeTheme.spacing
     val description = stringResource(R.string.git_diff_hunk, hunk.newStart, hunk.oldStart)
-    val header = buildString {
-        append("@@ -").append(hunk.oldStart).append(',').append(hunk.oldCount)
-        append(" +").append(hunk.newStart).append(',').append(hunk.newCount).append(" @@")
-        hunk.section?.let { append(' ').append(it) }
-    }
     Text(
-        text = header,
+        text = hunk.header(),
         modifier = Modifier
             .fillMaxWidth()
             .testTag(DiffTags.hunk(index))
@@ -430,13 +452,6 @@ private fun lineDescription(line: DiffLine, noNewline: String): String {
         DiffLineKind.Context -> stringResource(R.string.git_diff_line_context, line.newNumber ?: 0, text)
         DiffLineKind.NoNewline -> noNewline
     }
-}
-
-private fun DiffLineKind.marker(): String = when (this) {
-    DiffLineKind.Added -> "+"
-    DiffLineKind.Deleted -> "-"
-    DiffLineKind.Context -> " "
-    DiffLineKind.NoNewline -> "\\"
 }
 
 /** Tabs become spaces, since a tab has no fixed width in a text field. */
