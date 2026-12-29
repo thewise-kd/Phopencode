@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -17,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
@@ -63,6 +65,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Sw
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherState
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.MessageActions
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.SessionActionsMenu
+import io.github.thewisekd.phopencode.feature.chat.ui.actions.topBarActionColors
 import io.github.thewisekd.phopencode.feature.chat.ui.composer.Composer
 import io.github.thewisekd.phopencode.feature.chat.ui.form.FormCard
 import io.github.thewisekd.phopencode.feature.chat.ui.form.FormListError
@@ -255,6 +258,7 @@ private fun TopBar(
     onActionsIntent: (ActionsIntent) -> Unit,
 ) {
     val spacing = PhopencodeTheme.spacing
+    val colors = MaterialTheme.colorScheme
     // The buttons are only as wide as [TOP_BAR_BUTTON_WIDTH] in the layout, so the title gets most
     // of the bar; Compose still extends each tap to the full 48 dp target.
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
@@ -263,12 +267,17 @@ private fun TopBar(
                 .fillMaxWidth()
                 .heightIn(min = TOP_BAR_HEIGHT)
                 .height(IntrinsicSize.Min)
+                .background(colors.surfaceContainerLow)
                 .padding(start = if (onBack == null) spacing.xs else 0.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (onBack != null) {
                 IconButton(onClick = onBack, modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.BACK)) {
-                    Icon(imageVector = PhopencodeIcons.Back, contentDescription = stringResource(UiR.string.ui_common_navigate_back))
+                    Icon(
+                        imageVector = PhopencodeIcons.Back,
+                        contentDescription = stringResource(UiR.string.ui_common_navigate_back),
+                        tint = colors.onSurface,
+                    )
                 }
             }
             UsageBar(
@@ -298,9 +307,11 @@ private fun TopBar(
 @Composable
 private fun FolderButtons(actions: ActionsState, onActionsIntent: (ActionsIntent) -> Unit) {
     val known = actions.directory != null
+    val colors = topBarActionColors()
     IconButton(
         onClick = { onActionsIntent(ActionsIntent.OpenFiles) },
         enabled = known,
+        colors = colors,
         modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_FILES),
     ) {
         Icon(imageVector = PhopencodeIcons.Folder, contentDescription = stringResource(R.string.chat_actions_open_files))
@@ -308,6 +319,7 @@ private fun FolderButtons(actions: ActionsState, onActionsIntent: (ActionsIntent
     IconButton(
         onClick = { onActionsIntent(ActionsIntent.OpenGit) },
         enabled = known,
+        colors = colors,
         modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_GIT),
     ) {
         Icon(imageVector = PhopencodeIcons.Git, contentDescription = stringResource(R.string.chat_actions_open_git))

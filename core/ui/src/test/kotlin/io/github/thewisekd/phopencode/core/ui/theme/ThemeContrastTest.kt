@@ -29,7 +29,7 @@ private fun relativeLuminance(color: Color): Double {
     return 0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
 }
 
-private fun contrast(first: Color, second: Color): Double {
+internal fun contrast(first: Color, second: Color): Double {
     val a = relativeLuminance(first)
     val b = relativeLuminance(second)
     return (max(a, b) + 0.05) / (min(a, b) + 0.05)
