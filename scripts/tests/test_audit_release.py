@@ -1560,19 +1560,47 @@ class PortKnockNetworkRules(AuditCase):
     def setUp(self):
         super().setUp()
         self.make_clean_repo()
+        self.source = (REPO_ROOT / PORT_KNOCKER).read_text(encoding="utf-8")
 
     def test_reviewed_knocks_pass_only_at_the_exact_path(self):
-        source = (REPO_ROOT / PORT_KNOCKER).read_text(encoding="utf-8")
-        self.track(PORT_KNOCKER, source)
+        self.track(PORT_KNOCKER, self.source)
         self.assert_clean()
-        for path in (
+        probe_line = self.source.count("\n", 0, self.source.index("DatagramSocket().useCancellable")) + 1
+        paths = (
             PORT_KNOCKER.replace("PortKnocker.kt", "Other.kt"),
             PORT_KNOCKER.replace("/knock/", "/connect/"),
-        ):
-            self.track(path, "fun knock() = java.net.DatagramSocket()\nfun listen() = java.net.ServerSocket(0)\n")
-            result = self.check()
-            self.assert_problem(f"{path}:1", "listening socket", result)
-            self.assert_problem(f"{path}:2", "listening socket", result)
+        )
+        for path in paths:
+            self.track(path, self.source)
+        result = self.check()
+        for path in paths:
+            with self.subTest(path=path):
+                self.assert_problem(f"{path}:{probe_line}", "listening socket", result)
+
+    def test_ssh_code_outside_knocker_rejects_bare_listeners(self):
+        path = PORT_KNOCKER.replace("PortKnocker.kt", "Other.kt")
+        self.track(path, "fun knock() = java.net.DatagramSocket()\nfun listen() = java.net.ServerSocket(0)\n")
+        result = self.check()
+        self.assert_problem(f"{path}:1", "listening socket", result)
+        self.assert_problem(f"{path}:2", "listening socket", result)
+
+    def test_knocker_cannot_rebind_the_resolved_ssh_address(self):
+        source = self.source.replace("knock(address:", "knock(sshAddress:").replace(
+            "val steps =", "val address = InetAddress.getLoopbackAddress()\n        val steps ="
+        )
+        self.track(PORT_KNOCKER, source)
+        self.assert_problem(PORT_KNOCKER, "D10")
+
+    def test_knocker_cannot_exchange_tcp_data_or_pass_the_connected_socket_on(self):
+        connect = "socket.connect(target, TCP_TIMEOUT_MILLIS)"
+        self.assertIn(connect, self.source)
+        for use in ("socket.getOutputStream().write(1)", "socket.getInputStream().read()", "handOff(socket)"):
+            with self.subTest(use=use):
+                source = self.source.replace(connect, f"{connect}\n                            {use}")
+                if use == "handOff(socket)":
+                    source += "\nprivate fun handOff(value: Closeable) = println(value)\n"
+                self.track(PORT_KNOCKER, source)
+                self.assert_problem(PORT_KNOCKER, "D10")
 
     def test_knocker_rejects_listeners_and_non_ephemeral_or_inbound_udp(self):
         samples = (

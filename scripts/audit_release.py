@@ -107,6 +107,7 @@ public too. Locations are `path` or `path:line` in the working tree, and
      only as `ServerSocket(port, backlog, 127.0.0.1)` with the address built from its bytes:
      another address, a later `bind`, a constructor reference or an alias is reported.
      Only PORT_KNOCKER (D10) may open a datagram socket: ephemeral, for outbound knocks only.
+     Any change to that file requires a fresh review of the outbound probes and their target.
    - A URL literal in main code or resources (comments and XML namespaces aside; assets are
      data that is shown or parsed, never fetched) names 127.0.0.1, a reserved domain, a
      templated host (see url_host: a templated port, path or user does not count), or a host
@@ -1508,6 +1509,9 @@ _PREVIEW_UI = f"feature/preview/ui/{_PACKAGE}/feature/preview/ui"
 # 127.0.0.1 in its constructor, see audit_preview_bridge.
 PREVIEW_BRIDGE = f"{_PREVIEW_LOGIC}/transport/LoopbackBridge.kt"
 PORT_KNOCKER = f"core/ssh/{_PACKAGE}/core/ssh/knock/PortKnocker.kt"
+# Update only after reviewing the whole file for D10: the resolved SSH address, connect-only
+# TCP, empty outbound UDP and prompt socket cleanup. Pin the raw source, before masking literals.
+PORT_KNOCKER_SHA256 = "9b6aec87cfbd87476b16ed38cc9f8174245afe72f98d4ca0e9de734d798e3e0a"
 WEB_DATA_WIPE = f"app/{_PACKAGE}/di/AppModules.kt"
 URI_PARSERS = (
     f"core/markdown/{_PACKAGE}/core/markdown/LinkPolicy.kt",
@@ -2108,8 +2112,14 @@ def audit_preview_bridge(path, code, neighbours=()):
     return problems
 
 
-def audit_port_knocker(code):
+def audit_port_knocker(root, code):
     """D10: allow only the reviewed outbound probes, never a listener or explicit bind."""
+    if hashlib.sha256(read_bytes(root, PORT_KNOCKER) or b"").hexdigest() == PORT_KNOCKER_SHA256:
+        return
+    yield f"{PORT_KNOCKER}: source changed; review D10 outbound probes before updating PORT_KNOCKER_SHA256"
+
+    # Give line-specific diagnostics too. Matching call forms alone cannot prove where
+    # the address came from or how the connected socket is used.
     # Remove only plain imports and the reviewed call forms. Aliases, constructor references
     # and calls with other arguments stay visible, as do calls inside the socket lambdas.
     imports = "|".join(map(re.escape, NETWORK_SCOPES[PORT_KNOCKER]))
@@ -2190,7 +2200,7 @@ def audit_app_network(root, files, test_support):
                 ]
                 problems.extend(audit_preview_bridge(path, code, neighbours))
             elif path == PORT_KNOCKER:
-                problems.extend(audit_port_knocker(code))
+                problems.extend(audit_port_knocker(root, code))
             else:
                 for match in LISTENING_API.finditer(code):
                     problems.append(
