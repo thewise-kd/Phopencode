@@ -1,15 +1,21 @@
 package io.github.thewisekd.phopencode.core.storage.repo
 
+import androidx.datastore.core.DataStoreFactory
+import androidx.datastore.core.Serializer
 import io.github.thewisekd.phopencode.core.model.SecretRef
 import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.model.SshAuth
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.core.testing.storage.FakeSecretStore
+import java.io.OutputStream
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -69,6 +75,73 @@ class ProfileFileTest {
         val second = stores.reopen(first) { stores.profiles(it) }
 
         assertEquals(listOf(passwordProfile, keyProfile), DataStoreProfileRepository(second.store).list())
+    }
+
+    @Test
+    fun `cancellation before a save leaves the file unchanged`() = runTest {
+        val repository = DataStoreProfileRepository(stores.profiles().store)
+        launch {
+            cancel()
+            repository.save(passwordProfile)
+        }.join()
+
+        assertEquals(emptyList(), repository.list())
+    }
+
+    @Test
+    fun `cancellation during a rotation waits for the new reference to commit`() {
+        val rotated = passwordProfile.copy(opencodeCredential = SecretRef("ref-new"))
+        checkCancelledWrite(listOf(rotated)) {
+            assertEquals(rotated, update(passwordProfile.id) { rotated })
+        }
+    }
+
+    @Test
+    fun `cancellation during a conditional deletion waits for the removal to commit`() {
+        checkCancelledWrite(emptyList()) {
+            assertTrue(deleteIfUnchanged(passwordProfile))
+        }
+    }
+
+    private fun checkCancelledWrite(
+        expected: List<ServerProfile>,
+        mutate: suspend DataStoreProfileRepository.() -> Unit,
+    ) = runTest {
+        val writing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val serializer = object : Serializer<List<ServerProfile>> by ProfileFileSerializer {
+            override suspend fun writeTo(t: List<ServerProfile>, output: OutputStream) {
+                if (t == expected) {
+                    writing.complete(Unit)
+                    release.await()
+                }
+                ProfileFileSerializer.writeTo(t, output)
+            }
+        }
+        val file = stores.newFile(TestStores.PROFILES)
+        val store = DataStoreFactory.create(serializer = serializer, scope = stores.scope()) { file }
+        val repository = DataStoreProfileRepository(store)
+        repository.save(passwordProfile)
+        var returned = false
+        val caller = launch {
+            repository.mutate()
+            returned = true
+        }
+        val stoppedWaiting = try {
+            writing.await()
+            caller.cancel()
+            testScheduler.runCurrent()
+            // A cleanup read can still see the old references while the writer owns the temp file.
+            assertEquals(listOf(passwordProfile), repository.list())
+            caller.isCompleted
+        } finally {
+            release.complete(Unit)
+        }
+        caller.join()
+        // Queue behind the pending write to check its outcome even if the caller abandoned it.
+        assertEquals(expected, store.updateData { it })
+        assertFalse(stoppedWaiting, "caller stopped waiting before the write settled")
+        assertTrue(returned)
     }
 
     @Test
