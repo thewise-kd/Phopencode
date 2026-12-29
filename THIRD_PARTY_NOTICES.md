@@ -52,6 +52,7 @@ Foundation at https://www.eclipse.org. The full license text is
 | `androidx.arch.core:core-common` | 2.2.0 | Apache-2.0 |
 | `androidx.arch.core:core-runtime` | 2.2.0 | Apache-2.0 |
 | `androidx.autofill:autofill` | 1.0.0 | Apache-2.0 |
+| `androidx.biometric:biometric` | 1.4.0 | Apache-2.0 |
 | `androidx.collection:collection-jvm` | 1.6.0 | Apache-2.0 |
 | `androidx.collection:collection-ktx` | 1.6.0 | Apache-2.0 |
 | `androidx.compose.animation:animation-android` | 1.12.1 | Apache-2.0 |

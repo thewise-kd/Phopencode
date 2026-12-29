@@ -48,6 +48,7 @@ android {
 }
 
 dependencies {
+    implementation(libs.androidx.biometric)
     implementation(libs.androidx.webkit)
     implementation(project(":core:navigation"))
     implementation(project(":core:storage"))
