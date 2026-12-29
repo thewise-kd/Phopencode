@@ -619,17 +619,26 @@ class ConnectionManager(
     }
 
     /**
-     * Ends the connection and returns to [ConnectionState.Idle] once every connection has finished
-     * its cleanup. Only this explicit stop requests a configured close knock on the current SSH
-     * session. After [close], it waits for the close to finish instead.
+     * Explicit user disconnect: requests the configured close knock on the current SSH session,
+     * then stops the connection as [stopForCleanup] does.
      */
-    suspend fun disconnect() {
+    suspend fun disconnect() = endConnection(userRequested = true)
+
+    /**
+     * Ends the connection without a close knock, returns to [ConnectionState.Idle] and waits for
+     * every connection to finish cleanup. After [close], waits for the close to finish instead.
+     */
+    suspend fun stopForCleanup() = endConnection(userRequested = false)
+
+    private suspend fun endConnection(userRequested: Boolean) {
         var ended: Throwable? = null
         val stopping = synchronized(lock) {
             if (closed) null else {
                 // The end first, so that a collector woken by the state reads it.
-                ended = recordEnd { ConnectionEndTrace("disconnect() called") }
-                current?.requestCloseKnock()
+                ended = recordEnd {
+                    ConnectionEndTrace(if (userRequested) "disconnect() called" else "stopForCleanup() called")
+                }
+                if (userRequested) current?.requestCloseKnock()
                 current = null
                 // An observer of Idle may synchronously start another connection. It must see the
                 // close claimed, and must not be among the runs this disconnect stops.

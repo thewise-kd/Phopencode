@@ -1,5 +1,8 @@
 package io.github.thewisekd.phopencode.feature.connect.logic.progress
 
+import io.github.thewisekd.phopencode.core.model.PortKnockConfig
+import io.github.thewisekd.phopencode.core.model.PortKnockProtocol
+import io.github.thewisekd.phopencode.core.model.PortKnockStep
 import io.github.thewisekd.phopencode.core.model.SecretRef
 import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
@@ -9,6 +12,7 @@ import io.github.thewisekd.phopencode.core.remote.detect.BinaryLookup
 import io.github.thewisekd.phopencode.core.remote.detect.ServerLookup
 import io.github.thewisekd.phopencode.core.remote.detect.ServerSource
 import io.github.thewisekd.phopencode.core.storage_api.HostEndpoint
+import io.github.thewisekd.phopencode.core.storage_api.PortKnockCodec
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressAction
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ProgressError
@@ -26,6 +30,7 @@ import kotlin.test.assertTrue
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
@@ -795,6 +800,36 @@ class DefaultProgressPresenterTest {
         fx.awaitEnded(scope)
 
         assertEquals(ConnectionState.Idle, fx.connectionState)
+    }
+
+    @Test
+    fun `ending the screen during discovery only knocks close if the user pressed Cancel`() = runProgressTest {
+        val ref = SecretRef("knock")
+        val config = PortKnockConfig(
+            openSteps = listOf(PortKnockStep(4321, PortKnockProtocol.TCP)),
+            closeSteps = listOf(PortKnockStep(2345, PortKnockProtocol.UDP)),
+        )
+        for (cancel in listOf(false, true)) {
+            val fx = ProgressFixture(this)
+            fx.seed(profile().copy(portKnock = ref))
+            fx.trust()
+            PortKnockCodec.encode(config).use { fx.secrets.put(ref, it) }
+            fx.tools.discoveryGate = CompletableDeferred()
+            val scope = fx.screenScope()
+            val presenter = fx.presenter(scope)
+            runCurrent()
+            assertIs<ConnectionState.Server>(fx.connectionState)
+            assertTrue(fx.connector.sessions.single().connected.value)
+
+            // Queue teardown first so it must honour an explicit Cancel even if it wins the race.
+            scope.cancel()
+            if (cancel) presenter.onIntent(ProgressIntent.Cancel)
+            fx.awaitEnded(scope)
+
+            assertEquals(ConnectionState.Idle, fx.connectionState)
+            assertFalse(fx.connector.sessions.single().connected.value)
+            assertEquals(if (cancel) 1 else 0, fx.closeKnocks.get(), "cancel=$cancel")
+        }
     }
 
     @Test

@@ -80,7 +80,7 @@ import kotlinx.coroutines.yield
  * - A connection that stood, or stands right now, is kept: the next screens use it.
  * - An unfinished connect of this presenter (SSH, host approval, server or API step) is
  *   disconnected, so that no attempt goes on, or waits for a host key decision, with no screen to
- *   show it. Leaving the screen is a cancel.
+ *   show it. Only an explicit Cancel requests a close knock.
  * - A connect that failed has nothing open, and nothing is done.
  * - No connect of this presenter starts afterwards, even one already past its cancellation.
  * - After a Cancel, this presenter's connect is disconnected even if it stood, exactly once,
@@ -466,7 +466,7 @@ class DefaultProgressPresenter(
      * decided here always hits this presenter's own connect and never a newer one.
      */
     private suspend fun release(cancelling: Boolean) = connectLock.withLock {
-        val disconnect = synchronized(owners) {
+        val userCancelled = synchronized(owners) {
             if (!cancelling) left = true
             // Recorded before the Cancel's own cleanup was launched: whichever cleanup comes first
             // honours it, and the other finds nothing left to do.
@@ -475,12 +475,13 @@ class DefaultProgressPresenter(
             owners.remove(connection)
             val current = connection.state.value
             if (cancel) {
-                current !is ConnectionState.Idle && current !is ConnectionState.Closed
-            } else {
-                !stood && current.isUnfinished()
+                if (current is ConnectionState.Idle || current is ConnectionState.Closed) return@withLock
+            } else if (stood || !current.isUnfinished()) {
+                return@withLock
             }
+            cancel
         }
-        if (disconnect) connection.disconnect()
+        if (userCancelled) connection.disconnect() else connection.stopForCleanup()
     }
 
     private fun ConnectionState.isUnfinished(): Boolean =
