@@ -1,14 +1,19 @@
 package io.github.thewisekd.phopencode.feature.connect.logic.serverform
 
+import io.github.thewisekd.phopencode.core.model.PortKnockConfig
+import io.github.thewisekd.phopencode.core.model.PortKnockStep
 import io.github.thewisekd.phopencode.core.model.SecretRef
 import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.model.SshAuth
+import io.github.thewisekd.phopencode.core.storage_api.PortKnockCodec
 import io.github.thewisekd.phopencode.core.storage_api.ProfileRepository
 import io.github.thewisekd.phopencode.core.storage_api.SecretReadResult
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyIndex
+import io.github.thewisekd.phopencode.feature.connect.logic.contract.KnockForm
+import io.github.thewisekd.phopencode.feature.connect.logic.contract.KnockStepInput
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormAuthMethod
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormError
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormEvent
@@ -87,6 +92,9 @@ class DefaultServerFormPresenter(
     @Volatile
     private var original: ServerProfile? = null
 
+    /** Reuse the stored reference when only unrelated fields changed. */
+    private var originalKnock: PortKnockConfig? = null
+
     /** False while the server to edit has not been read, or could not be. */
     @Volatile
     private var editable: Boolean = serverId == null
@@ -117,6 +125,13 @@ class DefaultServerFormPresenter(
             is ServerFormIntent.PortChanged -> edit(ServerFormField.Port) { copy(port = intent.port) }
             is ServerFormIntent.OpencodePortChanged ->
                 edit(ServerFormField.OpencodePort) { copy(opencodePort = intent.port) }
+            is ServerFormIntent.KnockChanged -> {
+                val knock = intent.knock.copy(
+                    openSteps = intent.knock.openSteps.toList(),
+                    closeSteps = intent.knock.closeSteps.toList(),
+                )
+                mutableState.update { it.copy(knock = knock, knockInvalid = false) }
+            }
             is ServerFormIntent.UsernameChanged ->
                 edit(ServerFormField.Username) { copy(username = intent.username) }
             is ServerFormIntent.AuthMethodChanged -> mutableState.update {
@@ -180,7 +195,14 @@ class DefaultServerFormPresenter(
             val passwordRef = (profile.auth as? SshAuth.Password)?.secretRef
             val storedPassword = passwordRef != null && isReadable(passwordRef)
             val storedOpencode = profile.opencodeCredential?.let { isReadable(it) } ?: false
+            val knock = profile.portKnock?.let { ref ->
+                // Never present a failed read as disabled: saving would discard the reference.
+                val result = secrets.read(ref)
+                check(result is SecretReadResult.Found)
+                result.value.use(PortKnockCodec::decode)
+            }
             original = profile
+            originalKnock = knock
             editable = true
             mutableState.update {
                 it.copy(
@@ -195,6 +217,7 @@ class DefaultServerFormPresenter(
                     },
                     storedPassword = storedPassword,
                     storedOpencodePassword = storedOpencode,
+                    knock = knock?.toForm() ?: KnockForm(),
                 )
             }
             return true
@@ -252,12 +275,13 @@ class DefaultServerFormPresenter(
     }
 
     private suspend fun write(form: ServerFormState, taken: Taken) {
-        val profile = validate(form, hasNewPassword = taken.login.copy != null, clearOpencode = taken.clearOpencode)
-            ?: return
-        val written = store(profile, taken.login.copy, taken.opencode.copy) ?: return
+        val knock = if (form.knock.enabled) form.knock.toConfigOrNull() else null
+        val profile = validate(form, taken, knock) ?: return
+        val written = store(profile, taken.login.copy, taken.opencode.copy, knock) ?: return
         taken.close()
         val old = original
         original = written
+        originalKnock = knock
         publishSaved(written, taken)
         forgetSuperseded(old, written)
         eventChannel.trySend(ServerFormEvent.Saved(written.id))
@@ -290,8 +314,8 @@ class DefaultServerFormPresenter(
      */
     private suspend fun validate(
         form: ServerFormState,
-        hasNewPassword: Boolean,
-        clearOpencode: Boolean,
+        taken: Taken,
+        knock: PortKnockConfig?,
     ): ServerProfile? {
         val errors = mutableMapOf<ServerFormField, ServerFormFieldError>()
         fun <T> Checked<T>.valueFor(field: ServerFormField): T? = when (this) {
@@ -311,7 +335,7 @@ class DefaultServerFormPresenter(
             ServerFormAuthMethod.Password -> {
                 val storedRef = (old?.auth as? SshAuth.Password)?.secretRef?.takeIf { form.storedPassword }
                 when {
-                    hasNewPassword -> SshAuth.Password(PENDING)
+                    taken.login.copy != null -> SshAuth.Password(PENDING)
                     storedRef != null -> SshAuth.Password(storedRef)
                     else -> {
                         errors[ServerFormField.Password] = ServerFormFieldError.Required
@@ -342,9 +366,12 @@ class DefaultServerFormPresenter(
                 }
             }
         }
-        mutableState.update { it.copy(fieldErrors = errors.toMap()) }
+        val knockInvalid = form.knock.enabled && knock == null
+        mutableState.update {
+            it.copy(fieldErrors = errors.toMap(), knockInvalid = knockInvalid && it.knock == form.knock)
+        }
         if (host == null || port == null || username == null || auth == null) return null
-        if (opencodePort !is Checked.Valid) return null
+        if (opencodePort !is Checked.Valid || knockInvalid) return null
         return ServerProfile(
             id = old?.id ?: newProfileId(),
             name = form.name.trim().ifEmpty { host },
@@ -352,9 +379,10 @@ class DefaultServerFormPresenter(
             port = port,
             username = username,
             auth = auth,
-            opencodeCredential = if (clearOpencode) null else old?.opencodeCredential,
+            opencodeCredential = if (taken.clearOpencode) null else old?.opencodeCredential,
             lastUsedAt = old?.lastUsedAt,
             opencodePort = opencodePort.value,
+            portKnock = if (knock != null) old?.portKnock else null,
         )
     }
 
@@ -363,7 +391,12 @@ class DefaultServerFormPresenter(
      * profile written, or null with [ServerFormError.SaveFailed] shown and nothing left behind that
      * the stored profile could point at.
      */
-    private suspend fun store(draft: ServerProfile, login: SecretValue?, opencode: SecretValue?): ServerProfile? {
+    private suspend fun store(
+        draft: ServerProfile,
+        login: SecretValue?,
+        opencode: SecretValue?,
+        knock: PortKnockConfig?,
+    ): ServerProfile? {
         val created = mutableListOf<SecretRef>()
         suspend fun putNew(value: SecretValue): SecretRef {
             val ref = SecretRef(newId())
@@ -375,6 +408,11 @@ class DefaultServerFormPresenter(
             draft.copy(
                 auth = if (login != null) SshAuth.Password(putNew(login)) else draft.auth,
                 opencodeCredential = if (opencode != null) putNew(opencode) else draft.opencodeCredential,
+                portKnock = if (knock != null && (draft.portKnock == null || knock != originalKnock)) {
+                    PortKnockCodec.encode(knock).use { putNew(it) }
+                } else {
+                    draft.portKnock
+                },
             )
         } catch (e: CancellationException) {
             withContext(NonCancellable) { deleteQuietly(created) }
@@ -428,18 +466,25 @@ class DefaultServerFormPresenter(
             }
         }
         opencodeCredential?.let(::add)
+        portKnock?.let(::add)
     }
 
-    /** Deletes the password secrets [old] had and [saved] no longer refers to. Never a key's. */
+    /** Deletes profile-owned secrets [saved] no longer refers to. Never a key's. */
     private suspend fun forgetSuperseded(old: ServerProfile?, saved: ServerProfile) {
         if (old == null) return
-        val superseded = buildList {
-            val oldPassword = (old.auth as? SshAuth.Password)?.secretRef
-            if (oldPassword != null && oldPassword != (saved.auth as? SshAuth.Password)?.secretRef) add(oldPassword)
-            val oldOpencode = old.opencodeCredential
-            if (oldOpencode != null && oldOpencode != saved.opencodeCredential) add(oldOpencode)
+        val owned = listOfNotNull((old.auth as? SshAuth.Password)?.secretRef, old.opencodeCredential, old.portKnock)
+        val superseded = owned - saved.secretRefs()
+        if (superseded.isEmpty()) return
+        val inUse = try {
+            profiles.list().flatMap { it.secretRefs() }.toSet() +
+                keyIndex.list().flatMap { listOfNotNull(it.privateKeyRef, it.passphraseRef) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The save committed. Prefer an orphan to breaking another profile or key.
+            return
         }
-        deleteQuietly(superseded)
+        deleteQuietly(superseded - inUse)
     }
 
     private suspend fun deleteQuietly(refs: List<SecretRef>) {
@@ -466,6 +511,30 @@ class DefaultServerFormPresenter(
         /** Stands in for the reference of a secret not written yet; never saved. */
         val PENDING = SecretRef("")
     }
+}
+
+private fun PortKnockConfig.toForm(): KnockForm = KnockForm(
+    enabled = true,
+    openSteps = openSteps.map { KnockStepInput(it.port.toString(), it.protocol) },
+    closeSteps = closeSteps.map { KnockStepInput(it.port.toString(), it.protocol) },
+    stepDelayMillis = stepDelayMillis.toString(),
+    postKnockDelayMillis = postKnockDelayMillis.toString(),
+)
+
+/** Reject the whole sequence on a bad field; dropping a single step changes the secret. */
+private fun KnockForm.toConfigOrNull(): PortKnockConfig? {
+    if (openSteps.size !in 1..PortKnockConfig.MAX_STEPS || closeSteps.size > PortKnockConfig.MAX_STEPS) return null
+
+    fun steps(inputs: List<KnockStepInput>): List<PortKnockStep>? = inputs.map { input ->
+        PortKnockStep(input.portOrNull() ?: return null, input.protocol)
+    }
+
+    return PortKnockConfig(
+        openSteps = steps(openSteps) ?: return null,
+        closeSteps = steps(closeSteps) ?: return null,
+        stepDelayMillis = stepDelayOrNull() ?: return null,
+        postKnockDelayMillis = postKnockDelayOrNull() ?: return null,
+    )
 }
 
 /** What one save took from the form's typed secrets. Closing wipes the copies; again does nothing. */

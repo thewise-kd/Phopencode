@@ -63,9 +63,8 @@ import io.github.thewisekd.phopencode.feature.connect.ui.R
  * Adding or editing a server (P4.7). Draws [state] and sends [onIntent]; the presenter validates and
  * saves. The root keeps the `placeholder:<route>` tag the app's navigation test looks for.
  *
- * The two password fields are the only text the screen holds itself, because the state never holds a
- * secret: they are masked, kept in memory only (never in saved state, so they do not outlive the
- * process or go into a saved bundle), and sent as typed with their intents.
+ * The two passwords are the only text the screen holds itself. They are masked and kept in memory
+ * only. Knock ports are also masked, but come from the presenter like the other fields.
  */
 @Composable
 fun ServerFormScreen(
@@ -274,6 +273,14 @@ private fun ServerForm(
             }
         }
 
+        KnockSection(
+            knock = state.knock,
+            invalid = state.knockInvalid,
+            enabled = enabled,
+            onChange = { onIntent(ServerFormIntent.KnockChanged(it)) },
+            onSave = save,
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = spacing.sm),
             horizontalArrangement = Arrangement.spacedBy(spacing.sm, Alignment.End),
@@ -315,7 +322,7 @@ private val SECRET_KEYBOARD = KeyboardOptions(
 private val SAVING_INDICATOR_SIZE = 20.dp
 
 @Composable
-private fun FormTextField(
+internal fun FormTextField(
     value: String,
     onValueChange: (String) -> Unit,
     label: String,
@@ -360,14 +367,14 @@ private fun AuthMethodChoice(
             label = stringResource(R.string.connect_serverform_auth_password),
             selected = selected == ServerFormAuthMethod.Password,
             enabled = enabled,
-            tag = ServerFormTags.AUTH_PASSWORD_OPTION,
+            modifier = Modifier.testTag(ServerFormTags.AUTH_PASSWORD_OPTION),
             onClick = { onIntent(ServerFormIntent.AuthMethodChanged(ServerFormAuthMethod.Password)) },
         )
         ChoiceRow(
             label = stringResource(R.string.connect_serverform_auth_key),
             selected = selected == ServerFormAuthMethod.Key,
             enabled = enabled,
-            tag = ServerFormTags.AUTH_KEY_OPTION,
+            modifier = Modifier.testTag(ServerFormTags.AUTH_KEY_OPTION),
             onClick = { onIntent(ServerFormIntent.AuthMethodChanged(ServerFormAuthMethod.Key)) },
         )
     }
@@ -390,7 +397,7 @@ private fun KeyChoice(state: ServerFormState, enabled: Boolean, onIntent: (Serve
                     detail = stringResource(R.string.connect_serverform_key_detail, key.type, key.fingerprint),
                     selected = key.id == state.selectedKey,
                     enabled = enabled,
-                    tag = ServerFormTags.key(key.id),
+                    modifier = Modifier.testTag(ServerFormTags.key(key.id)),
                     onClick = { onIntent(ServerFormIntent.KeySelected(key.id)) },
                 )
             }
@@ -416,21 +423,20 @@ private fun KeyChoice(state: ServerFormState, enabled: Boolean, onIntent: (Serve
 
 /** One choice of a group: the whole row is the touch target, at least 48dp tall. */
 @Composable
-private fun ChoiceRow(
+internal fun ChoiceRow(
     label: String,
     selected: Boolean,
     enabled: Boolean,
-    tag: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     detail: String? = null,
 ) {
     val spacing = PhopencodeTheme.spacing
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .heightIn(min = spacing.touchTarget)
-            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
-            .testTag(tag),
+            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(spacing.sm),
     ) {

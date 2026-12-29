@@ -1,10 +1,14 @@
 package io.github.thewisekd.phopencode.feature.connect.logic.serverform
 
 import app.cash.turbine.test
+import io.github.thewisekd.phopencode.core.model.PortKnockConfig
+import io.github.thewisekd.phopencode.core.model.PortKnockProtocol
+import io.github.thewisekd.phopencode.core.model.PortKnockStep
 import io.github.thewisekd.phopencode.core.model.SecretRef
 import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
 import io.github.thewisekd.phopencode.core.model.SshAuth
+import io.github.thewisekd.phopencode.core.storage_api.PortKnockCodec
 import io.github.thewisekd.phopencode.core.storage_api.ProfileRepository
 import io.github.thewisekd.phopencode.core.storage_api.SecretReadResult
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
@@ -15,6 +19,8 @@ import io.github.thewisekd.phopencode.core.storage_api.SshKeyIndex
 import io.github.thewisekd.phopencode.core.testing.storage.FakeProfileRepository
 import io.github.thewisekd.phopencode.core.testing.storage.FakeSecretStore
 import io.github.thewisekd.phopencode.core.testing.storage.FakeSshKeyIndex
+import io.github.thewisekd.phopencode.feature.connect.logic.contract.KnockForm
+import io.github.thewisekd.phopencode.feature.connect.logic.contract.KnockStepInput
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormAuthMethod
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormError
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormEvent
@@ -57,6 +63,20 @@ class DefaultServerFormPresenterTest {
     private val serverId = ServerProfileId("server-1")
     private val oldPasswordRef = SecretRef("old-password")
     private val oldOpencodeRef = SecretRef("old-opencode")
+    private val oldKnockRef = SecretRef("old-knock")
+    private val knockConfig = PortKnockConfig(
+        openSteps = listOf(PortKnockStep(31415, PortKnockProtocol.UDP), PortKnockStep(24680, PortKnockProtocol.TCP)),
+        closeSteps = listOf(PortKnockStep(54321, PortKnockProtocol.UDP)),
+        stepDelayMillis = 1234,
+        postKnockDelayMillis = 4321,
+    )
+    private val knockForm = KnockForm(
+        enabled = true,
+        openSteps = listOf(KnockStepInput("31415", PortKnockProtocol.UDP), KnockStepInput("24680")),
+        closeSteps = listOf(KnockStepInput("54321", PortKnockProtocol.UDP)),
+        stepDelayMillis = "1234",
+        postKnockDelayMillis = "4321",
+    )
     private val usedAt = Instant.parse("2026-10-01T10:00:00Z")
 
     private val key = SshKeyEntry(
@@ -899,7 +919,257 @@ class DefaultServerFormPresenterTest {
         assertEquals("new-login-secret", secretText((saved.auth as SshAuth.Password).secretRef))
     }
 
-    // Navigation
+    // Port knocking
+
+    private suspend fun seedKnockProfile(): ServerProfile {
+        seedPasswordProfile()
+        val profile = passwordProfile.copy(portKnock = oldKnockRef, opencodePort = 4096)
+        fakeProfiles.save(profile)
+        PortKnockCodec.encode(knockConfig).use { fakeSecrets.put(oldKnockRef, it) }
+        return profile
+    }
+
+    private suspend fun storedKnock(ref: SecretRef): PortKnockConfig =
+        assertIs<SecretReadResult.Found>(fakeSecrets.read(ref)).value.use(PortKnockCodec::decode)
+
+    @Test
+    fun `knocking starts off and saving an ordered sequence stores only its reference`() = runTest {
+        val presenter = presenter()
+        runCurrent()
+        val initial = presenter.state.value.knock
+        assertFalse(initial.enabled)
+        assertEquals(listOf(KnockStepInput("", PortKnockProtocol.TCP)), initial.openSteps)
+        assertTrue(initial.closeSteps.isEmpty())
+        assertEquals("150", initial.stepDelayMillis)
+        assertEquals("400", initial.postKnockDelayMillis)
+        presenter.fillValid()
+        presenter.onIntent(ServerFormIntent.PasswordChanged("new-login-secret"))
+        presenter.onIntent(ServerFormIntent.KnockChanged(knockForm))
+        presenter.onIntent(ServerFormIntent.Save)
+        presenter.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        runCurrent()
+
+        val saved = fakeProfiles.list().single()
+        assertEquals(knockConfig, storedKnock(saved.portKnock!!))
+        assertEquals("new-login-secret", secretText((saved.auth as SshAuth.Password).secretRef))
+        assertFalse(presenter.state.value.knock.enabled)
+        secrets.written.forEach { assertFailsWith<IllegalStateException> { it.revealBytes() } }
+    }
+
+    @Test
+    fun `editing loads knock steps without exposing them or rotating an unchanged secret`() = runTest {
+        val original = seedKnockProfile()
+        val presenter = presenter(serverId)
+        runCurrent()
+        val state = presenter.state.value
+        assertEquals(knockForm, state.knock)
+        val printed = listOf(state, state.knock, ServerFormIntent.KnockChanged(state.knock), state.knock.openSteps,
+            state.knock.closeSteps).joinToString()
+        for (text in listOf("31415", "24680", "54321", "1234", "4321", "TCP", "UDP")) {
+            assertFalse(text in printed)
+        }
+        assertFailsWith<IllegalStateException> { secrets.readValues.getValue(oldKnockRef).revealBytes() }
+        presenter.onIntent(ServerFormIntent.NameChanged("Renamed"))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+
+        assertEquals(original.copy(name = "Renamed"), fakeProfiles.list().single())
+        assertEquals(knockConfig, storedKnock(oldKnockRef))
+        assertEquals(0, secrets.putCalls)
+    }
+
+    @Test
+    fun `a missing unreadable or corrupt sequence fails loading and cannot be silently dropped`() = runTest {
+        seedPasswordProfile()
+        val profile = passwordProfile.copy(portKnock = oldKnockRef)
+        fakeProfiles.save(profile)
+        suspend fun checkLoadFailed() {
+            val presenter = presenter(serverId)
+            runCurrent()
+            assertEquals(ServerFormError.LoadFailed, presenter.state.value.error)
+            assertFalse(presenter.state.value.loading)
+            presenter.onIntent(ServerFormIntent.DismissError)
+            presenter.fillValid()
+            presenter.onIntent(ServerFormIntent.PasswordChanged("replacement"))
+            presenter.onIntent(ServerFormIntent.Save)
+            runCurrent()
+            assertEquals(0, profiles.saveCalls)
+            assertEquals(0, secrets.putCalls)
+            assertEquals(profile, fakeProfiles.list().single())
+        }
+        checkLoadFailed()
+        fakeSecrets.seedUnreadable(oldKnockRef)
+        checkLoadFailed()
+        SecretValue.ofText("corrupt").use { fakeSecrets.put(oldKnockRef, it) }
+        checkLoadFailed()
+        assertFailsWith<IllegalStateException> { secrets.readValues.getValue(oldKnockRef).revealBytes() }
+    }
+
+    @Test
+    fun `knock validation rejects malformed numbers and invalid ranges before writing anything`() = runTest {
+        val presenter = presenter()
+        runCurrent()
+        presenter.fillValid()
+        presenter.onIntent(ServerFormIntent.PasswordChanged("new-login-secret"))
+        val tooMany = List(9) { KnockStepInput("1") }
+        val malformed = listOf("", " 1", "1 ", "-1", "+1", "1.0", "1a", "١", "99999999999", "000001")
+        val invalid = buildList {
+            add(knockForm.copy(openSteps = emptyList()))
+            add(knockForm.copy(openSteps = tooMany))
+            add(knockForm.copy(closeSteps = tooMany))
+            for (port in malformed + listOf("0", "65536")) {
+                add(knockForm.copy(openSteps = knockForm.openSteps + KnockStepInput(port)))
+                add(knockForm.copy(closeSteps = listOf(KnockStepInput(port))))
+            }
+            for (delay in malformed) {
+                add(knockForm.copy(stepDelayMillis = delay))
+                add(knockForm.copy(postKnockDelayMillis = delay))
+            }
+            add(knockForm.copy(stepDelayMillis = "2001"))
+            add(knockForm.copy(postKnockDelayMillis = "5001"))
+        }
+        for (knock in invalid) {
+            presenter.onIntent(ServerFormIntent.KnockChanged(knock))
+            assertFalse(presenter.state.value.knockInvalid)
+            presenter.onIntent(ServerFormIntent.Save)
+            runCurrent()
+            assertTrue(presenter.state.value.knockInvalid)
+            assertTrue(presenter.state.value.fieldErrors.isEmpty())
+        }
+        assertEquals(0, profiles.saveCalls)
+        assertEquals(0, secrets.putCalls)
+    }
+
+    @Test
+    fun `knock limits are inclusive and a committed rotation survives a reported failure`() = runTest {
+        val original = seedKnockProfile()
+        val presenter = presenter(serverId)
+        runCurrent()
+        val limits = KnockForm(
+            enabled = true,
+            openSteps = List(8) { KnockStepInput("1") },
+            closeSteps = List(8) { KnockStepInput("65535", PortKnockProtocol.UDP) },
+            stepDelayMillis = "2000",
+            postKnockDelayMillis = "5000",
+        )
+        profiles.throwAfterSave = true
+        presenter.onIntent(ServerFormIntent.KnockChanged(limits))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+
+        val saved = fakeProfiles.list().single()
+        val ref = saved.portKnock!!
+        assertTrue(ref != oldKnockRef)
+        assertEquals(original.copy(portKnock = ref), saved)
+        assertEquals(
+            PortKnockConfig(
+                openSteps = List(8) { PortKnockStep(1, PortKnockProtocol.TCP) },
+                closeSteps = List(8) { PortKnockStep(65535, PortKnockProtocol.UDP) },
+                stepDelayMillis = 2000,
+                postKnockDelayMillis = 5000,
+            ),
+            storedKnock(ref),
+        )
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+        assertNull(presenter.state.value.error)
+    }
+
+    @Test
+    fun `failed knock writes roll back all new secrets and leave the form ready for retry`() = runTest {
+        val original = seedKnockProfile()
+        val presenter = presenter(serverId)
+        runCurrent()
+        val updated = KnockForm(true, listOf(KnockStepInput("1")), stepDelayMillis = "0", postKnockDelayMillis = "0")
+        presenter.onIntent(ServerFormIntent.KnockChanged(updated))
+        presenter.onIntent(ServerFormIntent.PasswordChanged("replacement"))
+        secrets.failPutNumber = 2
+        profiles.failSave = true
+        repeat(2) {
+            presenter.onIntent(ServerFormIntent.Save)
+            runCurrent()
+            assertEquals(ServerFormError.SaveFailed, presenter.state.value.error)
+            assertEquals(updated, presenter.state.value.knock)
+            assertEquals(original, fakeProfiles.list().single())
+            assertEquals(knockConfig, storedKnock(oldKnockRef))
+            assertEquals(3, fakeSecrets.entryCount)
+            secrets.written.forEach { assertFailsWith<IllegalStateException> { it.revealBytes() } }
+        }
+        assertEquals(1, profiles.saveCalls)
+        profiles.failSave = false
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        val saved = fakeProfiles.list().single()
+        assertEquals("replacement", secretText((saved.auth as SshAuth.Password).secretRef))
+        assertEquals(
+            PortKnockConfig(listOf(PortKnockStep(1, PortKnockProtocol.TCP)), stepDelayMillis = 0, postKnockDelayMillis = 0),
+            storedKnock(saved.portKnock!!),
+        )
+        assertEquals(3, fakeSecrets.entryCount)
+    }
+
+    @Test
+    fun `disabling and rotating a shared knock secret preserve it until the last profile drops it`() = runTest {
+        val original = seedKnockProfile()
+        val other = original.copy(id = ServerProfileId("server-2"))
+        fakeProfiles.save(other)
+        val first = presenter(serverId)
+        runCurrent()
+        first.onIntent(ServerFormIntent.KnockChanged(knockForm.copy(closeSteps = emptyList())))
+        first.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        val rotated = fakeProfiles.list().single { it.id == serverId }.portKnock!!
+        assertTrue(rotated != oldKnockRef)
+        assertEquals(knockConfig, storedKnock(oldKnockRef))
+
+        fakeProfiles.save(other.copy(portKnock = rotated))
+        first.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        first.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertNull(fakeProfiles.list().single { it.id == serverId }.portKnock)
+        assertTrue(storedKnock(rotated).closeSteps.isEmpty())
+
+        val second = presenter(other.id)
+        runCurrent()
+        second.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        second.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(rotated))
+    }
+
+    @Test
+    fun `when other references cannot be checked cleanup keeps the old secret without failing the save`() = runTest {
+        seedKnockProfile()
+        val presenter = presenter(serverId)
+        runCurrent()
+        profiles.failList = true
+        presenter.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertNull(fakeProfiles.list().single().portKnock)
+        assertNull(presenter.state.value.error)
+        assertEquals(knockConfig, storedKnock(oldKnockRef))
+    }
+
+    @Test
+    fun `disabling knocking ignores unfinished inputs and only deletes after saving the profile`() = runTest {
+        val original = seedKnockProfile()
+        val presenter = presenter(serverId)
+        runCurrent()
+        presenter.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        profiles.failSave = true
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertEquals(original, fakeProfiles.list().single())
+        assertEquals(knockConfig, storedKnock(oldKnockRef))
+
+        profiles.failSave = false
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertEquals(original.copy(portKnock = null), fakeProfiles.list().single())
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+        assertEquals("old-login-secret", secretText(oldPasswordRef))
+        assertEquals("old-opencode-secret", secretText(oldOpencodeRef))
+    }
 
     // Opencode port
 
@@ -1069,6 +1339,7 @@ private class ScriptedSecrets(private val fake: FakeSecretStore) : SecretStore {
     var failDelete = false
     var deleteGate: CompletableDeferred<Unit>? = null
     val written = mutableListOf<SecretValue>()
+    val readValues = mutableMapOf<SecretRef, SecretValue>()
 
     override suspend fun put(ref: SecretRef, value: SecretValue) {
         putCalls++
@@ -1079,7 +1350,7 @@ private class ScriptedSecrets(private val fake: FakeSecretStore) : SecretStore {
 
     override suspend fun read(ref: SecretRef): SecretReadResult {
         readCalls++
-        return fake.read(ref)
+        return fake.read(ref).also { if (it is SecretReadResult.Found) readValues[ref] = it.value }
     }
 
     override suspend fun delete(ref: SecretRef) {

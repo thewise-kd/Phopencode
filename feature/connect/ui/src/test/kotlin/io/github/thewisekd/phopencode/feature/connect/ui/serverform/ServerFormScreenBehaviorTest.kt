@@ -11,18 +11,25 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
+import io.github.thewisekd.phopencode.core.model.PortKnockProtocol
 import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
+import io.github.thewisekd.phopencode.feature.connect.logic.contract.KnockForm
+import io.github.thewisekd.phopencode.feature.connect.logic.contract.KnockStepInput
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormAuthMethod
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormError
 import io.github.thewisekd.phopencode.feature.connect.logic.contract.ServerFormIntent
@@ -115,6 +122,82 @@ class ServerFormScreenBehaviorTest {
             intents,
         )
         compose.onNodeWithTag(ServerFormTags.OPENCODE_PORT).assert(showsText("5000"))
+    }
+
+    @Test
+    fun `knocking starts off and edits send both ordered sequences and delays without revealing ports`() {
+        var state by mutableStateOf(loadedState())
+        compose.setForm({ state }) { intent ->
+            intents += intent
+            if (intent is ServerFormIntent.KnockChanged) state = state.copy(knock = intent.knock)
+        }
+        val header = compose.onNodeWithText("Port knocking (knockd)")
+        header.performScrollTo().assertTouchSizeIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed")).performClick()
+        val toggle = compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH)
+        toggle.performScrollTo().assertTouchSizeIsAtLeast(48.dp).assertIsOff().performClick()
+        assertEquals(ServerFormIntent.KnockChanged(KnockForm(enabled = true)), intents.single())
+        compose.onNodeWithContentDescription("Remove open step 1").assertDoesNotExist()
+        val first = compose.onNodeWithTag(ServerFormTags.knockPort(open = true, index = 0))
+        first.performScrollTo().assertTouchSizeIsAtLeast(48.dp).performTextInput("52001")
+        first.assert(isPassword).assert(showsText("•••••"))
+        compose.onAllNodes(showsText("52001"), useUnmergedTree = true).assertCountEquals(0)
+        compose.onNodeWithContentDescription("Open step 1: TCP").assertIsSelected()
+        val udp = compose.onNodeWithContentDescription("Open step 1: UDP")
+        udp.performScrollTo().assertTouchSizeIsAtLeast(48.dp).performClick()
+        udp.assertIsSelected()
+        compose.onNodeWithText("Add open step").performScrollTo().assertTouchSizeIsAtLeast(48.dp).performClick()
+        compose.onNodeWithTag(ServerFormTags.knockPort(open = true, index = 1)).performScrollTo().performTextInput("52002")
+        compose.onNodeWithText("Add close step").performScrollTo().assertTouchSizeIsAtLeast(48.dp).performClick()
+        compose.onNodeWithTag(ServerFormTags.knockPort(open = false, index = 0)).performScrollTo().performTextInput("52003")
+        compose.onNodeWithContentDescription("Close step 1: UDP").performScrollTo().performClick()
+        compose.onNodeWithTag(ServerFormTags.KNOCK_STEP_DELAY).performScrollTo().assert(showsText("150"))
+            .performTextReplacement("0")
+        compose.onNodeWithTag(ServerFormTags.KNOCK_POST_DELAY).performScrollTo().assert(showsText("400"))
+            .performTextReplacement("5000")
+        val second = KnockStepInput("52002")
+        val edited = KnockForm(
+            enabled = true,
+            openSteps = listOf(KnockStepInput("52001", PortKnockProtocol.UDP), second),
+            closeSteps = listOf(KnockStepInput("52003", PortKnockProtocol.UDP)),
+            stepDelayMillis = "0",
+            postKnockDelayMillis = "5000",
+        )
+        assertEquals(ServerFormIntent.KnockChanged(edited), intents.last())
+        header.performScrollTo().performClick()
+        first.assertDoesNotExist()
+        assertEquals(edited, state.knock)
+        header.performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Remove open step 1").performScrollTo().assertTouchSizeIsAtLeast(48.dp)
+            .performClick()
+        compose.onNodeWithContentDescription("Remove close step 1").performScrollTo().performClick()
+        assertEquals(edited.copy(openSteps = listOf(second), closeSteps = emptyList()), state.knock)
+        toggle.performScrollTo().assertIsOn().performClick()
+        first.assertDoesNotExist()
+        assertEquals(false, state.knock.enabled)
+    }
+
+    @Test
+    fun `both saved sequences stop at eight steps and the editor locks during save`() {
+        val steps = List(8) { KnockStepInput("51000", PortKnockProtocol.UDP) }
+        val knock = KnockForm(enabled = true, openSteps = steps, closeSteps = steps)
+        var state by mutableStateOf(loadedState(isNew = false).copy(knock = knock))
+        compose.setForm({ state })
+        compose.onNodeWithText("Port knocking (knockd)").performScrollTo().performClick()
+        compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH).assertIsOn()
+        compose.onNodeWithContentDescription("Open step 8: UDP").assertIsSelected()
+        compose.onNodeWithText("Add open step").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Close step 8: UDP").assertIsSelected()
+        compose.onNodeWithText("Add close step").assertIsNotEnabled()
+        state = state.copy(saving = true, knock = knock.copy(closeSteps = steps.take(1)))
+        compose.waitForIdle()
+        compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH).assertIsNotEnabled()
+        compose.onNodeWithTag(ServerFormTags.knockPort(open = true, index = 0)).assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Open step 1: TCP").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Remove close step 1").assertIsNotEnabled()
+        compose.onNodeWithText("Add close step").assertIsNotEnabled()
+        compose.onNodeWithTag(ServerFormTags.KNOCK_STEP_DELAY).assertIsNotEnabled()
+        compose.onNodeWithTag(ServerFormTags.KNOCK_POST_DELAY).assertIsNotEnabled()
     }
 
     @Test
