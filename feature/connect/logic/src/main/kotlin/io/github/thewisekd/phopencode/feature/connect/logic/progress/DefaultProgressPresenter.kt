@@ -137,6 +137,10 @@ class DefaultProgressPresenter(
 
     private val connectedSent = AtomicBoolean(false)
 
+    /** The connect that asked for a password, also when the user reopens its prompt. */
+    @Volatile
+    private var passwordTarget: ServerProfile? = null
+
     /**
      * Only while diagnostics are on: the host and user name of the profile last connected, which
      * the debug detail masks. Never set otherwise.
@@ -272,7 +276,7 @@ class DefaultProgressPresenter(
                 }
                 else -> {
                     approvalShown = false
-                    follow(state)
+                    follow(state, profile)
                 }
             }
         }
@@ -282,7 +286,7 @@ class DefaultProgressPresenter(
      * Shows [state]; true once the connect has ended, standing or failed. A changed host key is
      * shown but followed on, as accepting it makes the manager connect again.
      */
-    private fun follow(state: ConnectionState): Boolean = when (state) {
+    private fun follow(state: ConnectionState, profile: ServerProfile): Boolean = when (state) {
         is ConnectionState.Ssh -> show(ProgressStep.Ssh).let { false }
         // Only a connection that stood reconnects, even if its Connected state was conflated away.
         is ConnectionState.Reconnecting -> {
@@ -301,7 +305,9 @@ class DefaultProgressPresenter(
         }
         // The manager records why it ended before it publishes the end, so this is the end's own.
         is ConnectionState.Error -> {
-            fail(progressFailure(state.error)) { connection.lastEnd }
+            val failure = progressFailure(state.error)
+            if (failure.asksPassword) passwordTarget = profile
+            fail(failure) { connection.lastEnd }
             state.error !is ConnectionError.HostKeyChanged
         }
         // Someone else disconnected; connecting again is up to the user.
@@ -382,6 +388,8 @@ class DefaultProgressPresenter(
      */
     private suspend fun storePassword(password: SecretValue): ServerProfile? {
         val profile = loadProfile() ?: return null
+        val target = passwordTarget
+        if (target == null || !target.matchesPasswordTarget(profile)) return stalePasswordPrompt()
         val ref = SecretRef(newId())
         try {
             try {
@@ -396,21 +404,32 @@ class DefaultProgressPresenter(
             deleteQuietly(ref)
             return storeFailed(e)
         }
-        try {
-            return checkNotNull(profiles.update(serverId) { current ->
-                // Keep concurrent knock and metadata edits, but never attach the password to a
-                // different target or overwrite a concurrent credential change.
-                val expected = profile.copy(
-                    name = current.name, lastUsedAt = current.lastUsedAt, portKnock = current.portKnock,
-                )
-                if (current == expected) current.copy(opencodeCredential = ref) else null
-            })
+        val saved = try {
+            profiles.update(serverId) { current ->
+                if (target.matchesPasswordTarget(current)) current.copy(opencodeCredential = ref) else null
+            }
         } catch (e: CancellationException) {
             withContext(NonCancellable) { settleFailedSave(ref) }
             throw e
         } catch (e: Exception) {
             return settleFailedSave(ref) ?: storeFailed(e)
         }
+        if (saved != null) return saved
+
+        // A rejected update wrote nothing. loadProfile reports a deletion or a failed read itself.
+        withContext(NonCancellable) { deleteQuietly(ref) }
+        loadProfile() ?: return null
+        return stalePasswordPrompt()
+    }
+
+    /** Preserve concurrent knock and metadata edits, but never replace another target's credential. */
+    private fun ServerProfile.matchesPasswordTarget(current: ServerProfile): Boolean =
+        current == copy(name = current.name, lastUsedAt = current.lastUsedAt, portKnock = current.portKnock)
+
+    private fun stalePasswordPrompt(): ServerProfile? {
+        passwordTarget = null
+        fail(ProgressFailure(ProgressError.Disconnected, setOf(ProgressAction.Retry)))
+        return null
     }
 
     /**

@@ -621,6 +621,86 @@ class DefaultProgressPresenterTest {
     }
 
     @Test
+    fun `a target change during password storage requires a new connect before password entry`() = runProgressTest {
+        val fx = ProgressFixture(this)
+        val original = profile(opencodeCredential = null)
+        val replacement = original.copy(name = "Replacement", opencodePort = 4096)
+        fx.seed(original)
+        fx.trust()
+        val presenter = fx.presenter(secretStore = object : SecretStore by fx.secrets {
+            override suspend fun put(ref: SecretRef, value: SecretValue) {
+                fx.secrets.put(ref, value)
+                fx.profiles.save(replacement)
+            }
+        })
+        runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+
+        assertNull(fx.storedText(SecretRef("new-ref-1")))
+        assertEquals(ProgressError.Disconnected, presenter.state.value.error)
+        assertEquals(setOf(ProgressAction.Retry), presenter.state.value.actions)
+        presenter.onIntent(ProgressIntent.EnterServerPassword)
+        assertFalse(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+        assertEquals(replacement, fx.storedProfile())
+        assertEquals(1, fx.connector.attempts.size)
+
+        presenter.onIntent(ProgressIntent.Retry)
+        runCurrent()
+        assertEquals(2, fx.connector.attempts.size)
+        assertEquals(replacement.name, presenter.state.value.serverName)
+        assertTrue(presenter.state.value.askingServerPassword)
+    }
+
+    @Test
+    fun `a deletion during password storage invalidates the prompt and discards the password`() = runProgressTest {
+        val fx = ProgressFixture(this)
+        fx.seed(profile(opencodeCredential = null))
+        fx.trust()
+        val presenter = fx.presenter(secretStore = object : SecretStore by fx.secrets {
+            override suspend fun put(ref: SecretRef, value: SecretValue) {
+                fx.secrets.put(ref, value)
+                fx.profiles.delete(SERVER_ID)
+            }
+        })
+        runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+
+        assertNull(fx.storedProfile())
+        assertNull(fx.storedText(SecretRef("new-ref-1")))
+        assertEquals(ProgressError.InvalidProfile, presenter.state.value.error)
+        assertEquals(emptySet(), presenter.state.value.actions)
+        assertFalse(presenter.state.value.askingServerPassword)
+        assertEquals(1, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `a password prompt cannot save to a target edited before submission`() = runProgressTest {
+        val fx = ProgressFixture(this)
+        fx.seed(profile(opencodeCredential = null))
+        fx.trust()
+        val presenter = fx.presenter()
+        runCurrent()
+        assertTrue(presenter.state.value.askingServerPassword)
+
+        val replacement = profile(opencodeCredential = null).copy(host = "replacement.example")
+        fx.profiles.save(replacement)
+        presenter.onIntent(ProgressIntent.SubmitServerPassword(OTHER_PASSWORD))
+        runCurrent()
+
+        assertEquals(replacement, fx.storedProfile())
+        assertNull(fx.storedText(SecretRef("new-ref-1")))
+        assertEquals(setOf(ProgressAction.Retry), presenter.state.value.actions)
+        assertFalse(presenter.state.value.askingServerPassword)
+        assertEquals(1, fx.connector.attempts.size)
+    }
+
+    @Test
     fun `a rejected password is asked for again and the old one is replaced`() = runProgressTest {
         val fx = ready()
         fx.clients.serverPassword = OTHER_PASSWORD
