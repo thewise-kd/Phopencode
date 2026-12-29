@@ -1562,8 +1562,14 @@ class ConnectionManager(
             return saved.portKnock
         }
 
-        private suspend fun readKnock(ref: SecretRef): PortKnockConfig {
-            val value = secrets.readOrNull(ref) ?: throw ConnectionException(ConnectionError.SecretMissing)
+        private suspend fun readKnock(target: SshTarget): PortKnockConfig? {
+            val ref = currentKnockRef(target) ?: return null
+            val value = secrets.readOrNull(ref) ?: run {
+                // A save may have retired this secret after lookup. Revalidate the target once.
+                val updated = currentKnockRef(target) ?: return null
+                if (updated == ref) throw ConnectionException(ConnectionError.SecretMissing)
+                secrets.readOrNull(updated) ?: throw ConnectionException(ConnectionError.SecretMissing)
+            }
             return value.use {
                 try {
                     PortKnockCodec.decode(it)
@@ -1581,7 +1587,7 @@ class ConnectionManager(
             var retried = false
             while (true) {
                 val verifier = Verifier(attempt, profile)
-                val knock = mapFailures { currentKnockRef(target)?.let { readKnock(it) } }
+                val knock = mapFailures { readKnock(target) }
                 val ssh = options.ssh.copy(portKnock = knock)
                 val credential = secrets.sshCredential(profile.auth)
                 try {

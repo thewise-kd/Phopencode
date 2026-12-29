@@ -29,6 +29,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -60,6 +61,33 @@ class ConnectionPortKnockTest {
         }
         profiles.save(old.copy(portKnock = next))
         old.portKnock?.let { secrets.delete(it) }
+    }
+
+    private suspend fun TestScope.editDuringReconnect(edit: suspend Fixture.() -> Unit): Fixture {
+        val resume = CompletableDeferred<Unit>()
+        var reads = 0
+        val fx = Fixture(this, profiles = profiles, wrapSecrets = { store ->
+            object : SecretStore by store {
+                override suspend fun read(ref: SecretRef): SecretReadResult {
+                    if (ref == knockRef && ++reads == 2) resume.await()
+                    return store.read(ref)
+                }
+            }
+        })
+        fx.seedSecrets()
+        fx.trustServerKey()
+        fx.save(openOnly)
+        profiles.save(enabled)
+        fx.manager.connect(enabled)
+        runCurrent()
+        fx.connector.sessions.single().loseConnection()
+        advanceTimeBy(2.seconds)
+        assertEquals(2, reads)
+        fx.edit()
+        resume.complete(Unit)
+        runCurrent()
+        assertEquals(2, reads, "Never retry the missing reference itself")
+        return fx
     }
 
     /** Record even calls a real session would silently ignore when there are no close steps. */
@@ -141,6 +169,50 @@ class ConnectionPortKnockTest {
         runCurrent()
         assertEquals(ConnectionState.Error(ConnectionError.SecretMissing), fx.manager.state.value)
         assertEquals(1, fx.connector.attempts.size)
+    }
+
+    @Test
+    fun `reconnect picks up rotation or disabling while the old knock read is in flight`() = runTest {
+        for (next in listOf(both, null)) {
+            val fx = editDuringReconnect { editKnock(next) }
+            assertIs<ConnectionState.Connected>(fx.manager.state.value)
+            assertEquals(listOf(openOnly, next), fx.connector.attempts.map { it.options.portKnock })
+            fx.manager.disconnect()
+        }
+    }
+
+    @Test
+    fun `refresh after a missing knock rejects an unchanged ref a deleted profile or a different target`() = runTest {
+        for (saved in listOf(enabled, null, profile().copy(host = OTHER_HOST))) {
+            val fx = editDuringReconnect {
+                if (saved == null) profiles.delete(enabled.id) else profiles.save(saved)
+                secrets.delete(knockRef)
+            }
+            val error = if (saved == enabled) ConnectionError.SecretMissing else ConnectionError.InvalidProfile
+            assertEquals(ConnectionState.Error(error), fx.manager.state.value)
+            assertEquals(1, fx.connector.attempts.size)
+        }
+    }
+
+    @Test
+    fun `a second missing knock in one attempt stops instead of chasing further edits`() = runTest {
+        val replacement = SecretRef("replacement")
+        val reads = mutableListOf<SecretRef>()
+        val fx = Fixture(this, profiles = profiles, wrapSecrets = { store ->
+            object : SecretStore by store {
+                override suspend fun read(ref: SecretRef): SecretReadResult {
+                    reads += ref
+                    profiles.save(enabled.copy(portKnock = if (ref == knockRef) replacement else null))
+                    return store.read(ref)
+                }
+            }
+        })
+        profiles.save(enabled)
+        fx.manager.connect(enabled)
+        runCurrent()
+        assertEquals(listOf(knockRef, replacement), reads)
+        assertEquals(ConnectionState.Error(ConnectionError.SecretMissing), fx.manager.state.value)
+        assertTrue(fx.connector.attempts.isEmpty())
     }
 
     @Test
