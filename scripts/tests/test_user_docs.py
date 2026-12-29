@@ -1,5 +1,5 @@
 """P12.6: the user documentation exists in English and Turkish, the two languages have the same
-structure, every relative link resolves, and the version numbers they state match the code.
+structure, every relative link resolves, and versions match the code requirements and published APK.
 
 Headings and links inside fenced code blocks and inline code are ignored. Anchors are checked
 against GitHub's heading IDs: lower case, punctuation other than `-` and `_` dropped, spaces
@@ -10,6 +10,10 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Update only after a stable APK is published. The build's versionName and changelog
+# are updated before signing, so neither proves that users can download that APK.
+PUBLISHED_TAG = "v0.2.0"
 
 # (English, Turkish) pairs, relative to the repository root.
 PAIRS = (
@@ -203,13 +207,14 @@ class FactsTest(unittest.TestCase):
 
 
 class ReleasedTest(unittest.TestCase):
-    """P12.10: the docs read correctly once v0.1.0 is published on GitHub Releases."""
+    """The release instructions and security policy track the published app version."""
 
     RELEASES = "https://github.com/thewise-kd/Phopencode/releases"
 
-    # Wording from before the first release, in English and Turkish, compared case-insensitively.
+    # Outdated release wording in English and Turkish, compared case-insensitively.
     STALE = (
         "no release yet",
+        "no releases yet",
         "no published release",
         "no published apk",
         "until a release is published",
@@ -227,14 +232,53 @@ class ReleasedTest(unittest.TestCase):
         "sayfasında yayımlanacak",
         "ilk sürümden önce",
         "v0.1.0 sürümünün kendisi",
+        "next release",
+        "unreleased",
+        "sonraki sürüm",
+        "gelecek sürüm",
     )
 
     def test_no_pre_release_wording(self):
-        for doc in all_docs():
+        for doc in [*all_docs(), "SECURITY.md"]:
             text = " ".join(read(doc).lower().replace(">", " ").split())
             for phrase in self.STALE:
                 with self.subTest(doc=doc, phrase=phrase):
                     self.assertFalse(phrase in text, "%s still says %r" % (doc, phrase))
+
+    def test_supported_versions_include_current_release(self):
+        section = read("SECURITY.md").split("## Supported versions\n", 1)[1].split("\n## ", 1)[0]
+        release = f"[{PUBLISHED_TAG}]({self.RELEASES}/tag/{PUBLISHED_TAG})"
+        self.assertIn(release, "\n".join(prose_lines(section)))
+
+    def test_install_checksums_use_current_apk(self):
+        apk = f"Phopencode-{PUBLISHED_TAG}.apk"
+        for doc in PAIRS[1]:
+            with self.subTest(doc=doc):
+                text = read(doc)
+                self.assertIn("sha256sum -c " + apk + ".sha256", text)
+                self.assertIn("shasum -a 256 -c " + apk + ".sha256", text)
+                self.assertEqual(set(re.findall(r"Phopencode-v[\w.+-]+\.apk", text)), {apk})
+
+    def test_released_features_in_both_languages(self):
+        for english, turkish in PAIRS[:2]:
+            for doc, features in (
+                (english, ("live preview", "usage guide", "background", "**disconnect**", "**copy**", "same server")),
+                (turkish, ("canlı önizleme", "kullanım kılavuzu", "arka plan", "**bağlantıyı kes**",
+                           "**kopyala**", "aynı sunucu")),
+            ):
+                text = " ".join(read(doc).lower().split())
+                for feature in features:
+                    with self.subTest(doc=doc, feature=feature):
+                        self.assertIn(feature, text, "%s omits %s" % (doc, feature))
+
+    def test_security_models_cover_release_and_source_hardening(self):
+        for doc in PAIRS[2]:
+            text = read(doc)
+            for term in (f"**{PUBLISHED_TAG}**", "P16", "KeepAliveService", "TransferService", "guideSeen",
+                         "previewNoticeAccepted", "ServiceWorkerController", "Reporting-Endpoints",
+                         "report-uri", "FLAG_SECURE", "deleteAllData()", "io.heckel.ntfy"):
+                with self.subTest(doc=doc, term=term):
+                    self.assertTrue(term in text, "%s omits %s" % (doc, term))
 
     def test_readmes_link_releases_and_changelog(self):
         for readme in ("README.md", "README.tr.md"):
@@ -280,7 +324,7 @@ class EarlyStageTest(unittest.TestCase):
                 self.assertEqual(list(boxes)[:2], ["NOTE", "WARNING"], readme + ": WARNING must follow the NOTE box")
                 warning = boxes["WARNING"]
                 self.assertIn(self.ISSUES, links(warning))
-                self.assertIn("v0.1.0", warning)
+                self.assertIn(f"({PUBLISHED_TAG})", warning)
 
     def test_disclaimer_says_as_is_and_links_the_license(self):
         for readme, title in self.DISCLAIMERS.items():

@@ -55,11 +55,10 @@ You do not need root, `sudo` or any open port besides SSH.
 
 Releases are published on the
 [GitHub Releases page](https://github.com/thewise-kd/Phopencode/releases) of the repository,
-where the latest release is listed; [CHANGELOG.md](../CHANGELOG.md) lists the changes in each
-version. Each release carries two files:
+where the latest release is v0.2.0. See [CHANGELOG.md](../CHANGELOG.md) for the changes. Download:
 
-- `Phopencode-v<version>.apk`, the signed app;
-- `Phopencode-v<version>.apk.sha256`, the SHA-256 hash of that APK.
+- `Phopencode-v0.2.0.apk`, the signed app;
+- `Phopencode-v0.2.0.apk.sha256`, the SHA-256 hash of that APK.
 
 Download the APK only from there. The app is not on Google Play or any other store. You can also
 build the app from source as described in the [README](../README.md#building-from-source).
@@ -70,8 +69,8 @@ The hash proves that the download is complete and matches the file the release w
 On a computer, put both files in one folder and run:
 
 ```sh
-sha256sum -c Phopencode-v0.1.0.apk.sha256      # prints "Phopencode-v0.1.0.apk: OK"
-# macOS: shasum -a 256 -c Phopencode-v0.1.0.apk.sha256
+sha256sum -c Phopencode-v0.2.0.apk.sha256      # prints "Phopencode-v0.2.0.apk: OK"
+# macOS: shasum -a 256 -c Phopencode-v0.2.0.apk.sha256
 ```
 
 On the phone, a file manager or hash app that shows a file's SHA-256 does the same: the value
@@ -83,6 +82,12 @@ the app you installed; it refuses an update signed with another key.
 
 ### Install (sideload)
 
+> [!IMPORTANT]
+> **Upgrading from v0.1.0:** the signing key changed, so you must uninstall v0.1.0 before
+> installing v0.2.0. This deletes saved servers, SSH keys and settings. Make sure you have
+> another way to log in first. Add your servers again and import or generate keys; if you
+> generate a new key, add its public key to the server.
+
 1. Open the downloaded APK on the phone, from the browser's downloads or a file manager.
 2. Android asks you to allow that app to install unknown apps. Allow it for this install; you
    can turn it off again afterwards in the system settings (Apps, Special app access, Install
@@ -90,14 +95,12 @@ the app you installed; it refuses an update signed with another key.
 3. Confirm the installation. Google Play Protect may warn about an app from outside the store;
    that is expected for a sideloaded app.
 
-To update, install the newer APK over the old one in the same way. Your servers, keys and
-settings are kept. Uninstalling the app deletes all of them.
+For updates signed with the same key, install the newer APK over the old one to keep your data.
 
 ### First launch: the usage guide
 
-The first time you open the app, a short **Usage guide** opens above the server list. It is not
-part of v0.1.0; it is listed under *Unreleased* in [CHANGELOG.md](../CHANGELOG.md) and comes with
-the next release. Its pages tell you what the app does, what your server needs, how to add a
+The first time you open the app, a short **Usage guide** opens above the server list.
+Its pages tell you what the app does, what your server needs, how to add a
 server, and where to find sessions and chat, files and Git, notifications and the live preview.
 
 Move between the pages with **Back** and **Next**. **Skip**, on every page, and **Start**, on the
@@ -105,7 +108,7 @@ last one, both end the guide for good: you land on the server list, and the guid
 itself again, also after a restart.
 
 To read it again at any time, open **Settings** from the server list and tap **Usage guide**.
-**Delete all data** in **Settings** shows it again, as on a fresh install.
+**Delete all data** in **Settings** resets the guide for a fresh launch.
 
 ## 2. Add a server
 
@@ -178,6 +181,16 @@ After logging in, the app looks for a running `opencode serve` of your user:
 
 Then choose a project folder on the server, and the session list opens.
 
+### Staying connected and copying from chat
+
+The app keeps SSH connected in the background. On Android 13 or newer, allow notifications to
+see the connection status and **Disconnect** action. Denying permission hides the notification
+but does not disconnect you. If Android ends the app process, reopening the app tries to
+reconnect to the same server. If it cannot, you return to the server list.
+
+In chat, tap **Copy** in a prompt's actions to copy it as typed. Use the copy button below a
+finished answer for its Markdown, or long-press the answer to select just part of it.
+
 ## 4. Set up notifications (optional)
 
 ### What ntfy is
@@ -212,9 +225,9 @@ stays the same until you delete all app data.
 
 1. Connect to a server, open the session list's menu and choose **Notifications**.
 2. Install ntfy on the phone; **Get ntfy** opens ntfy's page on how to get the phone app.
-3. Tap **Subscribe in ntfy**. The ntfy app opens with your topic filled in; confirm the
-   subscription there. The app passes the topic to ntfy through an `ntfy://` link, so you never
-   type or copy it.
+3. Tap **Subscribe in ntfy**. In v0.2.0 Android opens the `ntfy://` link with the app that
+   handles it. The link contains your secret topic, so make sure you trust that app first.
+   Confirm the subscription in ntfy.
 
 ### Install the service on the server
 
@@ -279,8 +292,7 @@ one first.
 
 The live preview shows a web app that runs on your server, for example the dev server of the
 frontend that opencode is working on, in a screen of the app. It travels through the same SSH
-connection, so nothing new is exposed on the server's network. It is not part of v0.1.0; it is
-listed under *Unreleased* in [CHANGELOG.md](../CHANGELOG.md) and comes with the next release.
+connection, so nothing new is exposed on the server's network.
 
 ### Start the dev server yourself
 
@@ -387,16 +399,15 @@ phone, and goes back to mobile when you close it.
 - **Hot reload and request bodies work.** WebSocket connections on the page's own origin are
   passed through, so hot reload works, and so do forms and `fetch` calls that send a body (POST,
   PUT and the rest).
-- **The page can load nothing off its own origin.** Fonts, scripts, styles and images from a CDN
+- **Serve resources from the preview origin.** Fonts, scripts, styles and images from a CDN
   or any other address are refused, and each refused request shows in the console. Serve such
   files from the dev server itself while you preview.
 - **External links ask first.** When the page opens another `http` or `https` address, the app
   shows it in full and asks whether to open it outside the app, for example in your browser.
   Other kinds of links are refused.
-- **The preview leaves nothing behind.** The page has no access to files, the camera, the
-  microphone or the location, and cannot download files. Its cookies, storage, cache and history
-  are deleted when you close the preview, so a login or a value in `localStorage` does not
-  survive it.
+- **Close the preview when done.** The page has no access to files, the camera, the microphone
+  or the location, and cannot download files. Closing normally clears cookies, web storage,
+  cache and history. See [Known limits](SECURITY-MODEL.md#known-limits).
 
 ## What the app does on your server
 
@@ -453,9 +464,9 @@ fast-forward, and discarding changes needs your confirmation.
   [Remove the service](#remove-the-service)). The app's state folder,
   `~/.local/state/phopencode/`, can then be deleted by hand. A running `opencode serve` is yours
   to stop.
-- On the phone: **Delete all data** in **Settings** (opened from the server list) erases every
-  server, key, password and setting, and shows the usage guide and the live preview notice
-  again; uninstalling the app does the same.
+- On the phone: **Delete all data** in **Settings** (opened from the server list) erases saved
+  servers, keys, passwords and settings, including the usage guide and preview notice choices.
+  To remove the app and its private files, uninstall it. Delete downloaded files separately.
 
 Security questions are answered in [SECURITY-MODEL.md](SECURITY-MODEL.md). To report a
 vulnerability, follow [SECURITY.md](../SECURITY.md).

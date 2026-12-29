@@ -84,6 +84,14 @@ class CliContract(TempRepoCase):
 class AndroidImports(GitRepoCase):
     script = "check_boundaries.py"
 
+    def test_extra_closing_quotes_do_not_hide_the_next_import(self):
+        for count in (4, 5, 6, 7):
+            with self.subTest(count=count):
+                self.track(SOURCE, 'val x = """import android.os.Hidden' + '"' * count + '; import android.os.Bundle\n')
+                result = self.check()
+                self.assert_problem(f'{SOURCE}:1', 'android.os.Bundle', result)
+                self.assertNotIn('Hidden', result.stdout)
+
     def test_an_empty_repository_passes(self):
         self.assert_clean()
 
@@ -382,6 +390,15 @@ class UrlCredentials(GitRepoCase):
 class NtfyTopics(GitRepoCase):
     script = "check_boundaries.py"
 
+    def test_subscription_links_on_other_servers_are_redacted(self):
+        host = 'push.example.org:8443'
+        self.track('notes.txt', f'ntfy://{host}/<topic>\nNTFY://{host}/{MIXED}\n')
+        result = self.check()
+        self.assert_problem('notes.txt:2', 'ntfy', result)
+        self.assertNotIn('notes.txt:1:', result.stdout)
+        self.assertNotIn(MIXED, result.stdout + result.stderr)
+        self.assertNotIn(host, result.stdout + result.stderr)
+
     def host(self):
         return join("ntfy", ".sh")
 
@@ -432,6 +449,345 @@ class NtfyTopics(GitRepoCase):
 
 class PasswordAssignments(GitRepoCase):
     script = "check_boundaries.py"
+
+    def test_empty_values_do_not_consume_the_next_key(self):
+        self.track('.env.example', f'DB_{PASSWORD.upper()}=\nDB_HOST=localhost\n')
+        self.track('app.yml', f'{PASSWORD}:\nhost: localhost\n')
+        self.assert_clean()
+
+    def test_nested_yaml_and_indented_references_are_not_credentials(self):
+        self.track('app.yml', 'secret:\n  id: ${SECRET_ID}\n'
+                   'clientSecret:\n  - ${VALUE}\n'
+                   f'{PASSWORD}:\n  "${{DB_PASSWORD}}"\n'
+                   'apiKey:\n  ${API_KEY} # runtime\n')
+        self.track('client.ini', f'[auth]\n  {PASSWORD} =\n  host = localhost\n')
+        self.assert_clean()
+
+    def test_comment_only_ini_continuations_and_runtime_workflow_options(self):
+        self.track('client.cfg', f'[auth]\n{PASSWORD} =\n  # supplied at runtime\n  ; comment\nhost = localhost\n')
+        self.track('app.yaml', 'clientSecret:\n  - ${VALUE}\n  - "${ALT}"\n')
+        self.track('ci.yml', f"- run: 'db_{PASSWORD}=${{DB_PASSWORD}}'\n"
+                   f'- run: "db_{PASSWORD}=${{DB_PASSWORD}}"\n'
+                   f'- run: |\n    client --{PASSWORD}=$(openssl rand -hex 32)\n    client --{PASSWORD}=${{1}}\n')
+        self.track('start.sh', f'db_{PASSWORD}=${{PASSWORD}}"${{OTP}}"\n')
+        self.assert_clean()
+
+    def test_quoted_run_comment_cannot_borrow_a_value_from_the_next_key(self):
+        self.track('ci.yml', f"- run: 'echo ok' # no {PASSWORD}:\n  name: \"Check deployment\"\n")
+        self.assert_clean()
+
+    def test_workflow_escaped_quotes_around_runtime_references(self):
+        self.track('ci.yml', f'- run: "echo \\" # heading\\"; db_{PASSWORD}=\\"${{PREFIX}}\\" deploy"\n'
+                   f'- run: "db_{PASSWORD}=\\"${{PREFIX}}\\"${{OTP}} deploy"\n')
+        self.assert_clean()
+
+    def test_prose_does_not_set_shell_quote_state_for_documentation_examples(self):
+        for path in ('guide.md', 'README'):
+            self.track(path, "Here's how:\n```sh\n"
+                       f'export DB_{PASSWORD.upper()}=$(seed)\nexport db_{PASSWORD}=$(seed)\n```\n'
+                       f"# What's wrong with DB_{PASSWORD.upper()}=$(seed) ?\n")
+        self.assert_clean()
+
+    def test_multiline_source_templates_keep_literal_command_text(self):
+        self.track('settings.py', f"settings = '''[db]\nDB_{PASSWORD.upper()}=$({REAL_VALUE})\n'''\n")
+        result = self.check()
+        self.assert_problem('settings.py:2', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_whole_quoted_workflow_options_require_a_complete_actions_reference(self):
+        ref = '${{ secrets.DB_PASSWORD }}'
+        option = f'--{PASSWORD}='
+        self.track('ci.yml', f'run: |\n  client "{option}{ref}"\n  client \'{option}{ref}\'>out\n'
+                   f'  client "{option}{ref}{REAL_VALUE}"\n  client "{option}{ref}"{REAL_VALUE}\n'
+                   f'  client "{option}{ref}>{REAL_VALUE}"\n')
+        result = self.check()
+        for line in (2, 3):
+            self.assertNotIn(f'ci.yml:{line}:', result.stdout)
+        for line in (4, 5, 6):
+            self.assert_problem(f'ci.yml:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_shell_escapes_do_not_end_short_password_prefixes(self):
+        script = ''.join(f'  db_{PASSWORD}=ab\\{operator}{REAL_VALUE}\n' for operator in '&|; ')
+        self.track('start.sh', script)
+        self.track('ci.yml', 'run: |\n' + script)
+        result = self.check()
+        for line in range(1, 5):
+            self.assert_problem(f'start.sh:{line}', 'hard-coded', result)
+            self.assert_problem(f'ci.yml:{line + 1}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_shell_escaped_spaces_in_placeholder_words(self):
+        self.track('start.sh', f'db_{PASSWORD}=my\\ {PASSWORD}\ndb_{PASSWORD}="my {PASSWORD}"\n'
+                   f'db_{PASSWORD}=my\\ {PASSWORD}{REAL_VALUE}\ndb_{PASSWORD}=\\$VALUE\n'
+                   f'db_{PASSWORD}=abc\\ \ndb_{PASSWORD}=$1\\ \n')
+        result = self.check()
+        for line in (1, 2):
+            self.assertNotIn(f'start.sh:{line}:', result.stdout)
+        for line in (3, 4, 5, 6):
+            self.assert_problem(f'start.sh:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_unbraced_shell_positionals_are_one_digit(self):
+        option = f'client --{PASSWORD}='
+        self.track('start.sh', f'{option}$1>result.txt\n{option}$9<input.txt\n'
+                   f'{option}$12>result.txt\n{option}$1{REAL_VALUE}>result.txt\n'
+                   f'{option}$12\n{option}"$12"\n{option}"$1"\n')
+        result = self.check()
+        for line in (1, 2, 7):
+            self.assertNotIn(f'start.sh:{line}:', result.stdout)
+        for line in (3, 4, 5, 6):
+            self.assert_problem(f'start.sh:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_redirection_ends_a_shell_reference_word(self):
+        self.track('start.sh', f'client --{PASSWORD}="${{DB_PASSWORD}}">result.txt\n'
+                   f'db_{PASSWORD}="${{PREFIX}}"${{OTP}}<input.txt\n'
+                   f'db_{PASSWORD}=${{DB_PASSWORD}}>result.txt\n'
+                   f'db_{PASSWORD}=$VALUE>>result.txt\n'
+                   f'export "DB_{PASSWORD.upper()}=${{PREFIX}}">result.txt\n'
+                   f'export "DB_{PASSWORD.upper()}=$(seed)"<input.txt\n')
+        self.track('ci.yml', f'run: |\n  db_{PASSWORD}=${{1}}<input.txt\n'
+                   f'  client --{PASSWORD}=$(seed)>result.txt\n'
+                   f'  db_{PASSWORD}="$(seed)">result.txt\n')
+        self.assert_clean()
+
+    def test_an_embedded_script_can_have_a_reference_on_its_own_line(self):
+        self.track('ci.yml', "run: |\n  sh -c 'set -e\n"
+                   f'    db_{PASSWORD}="$VALUE"\n'
+                   f"    db_{PASSWORD}=$VALUE\n    exec client'\n")
+        self.assert_clean()
+
+    def test_crlf_ends_shell_words_but_a_lone_carriage_return_does_not(self):
+        script = (f'  db_{PASSWORD}="${{DB_PASSWORD}}"\r\n'
+                  f'  db_{PASSWORD}="${{PREFIX}}"${{OTP}}\r\n'
+                  f'  db_{PASSWORD}=$(seed)\r\n'
+                  f'  db_{PASSWORD}=${{1}}\r\n'
+                  f'  db_{PASSWORD}="$VALUE"\r{REAL_VALUE}\r\n'
+                  f'  db_{PASSWORD}=${{PREFIX}}\r{REAL_VALUE}\r\n'
+                  f'  db_{PASSWORD}=$(seed)\r{REAL_VALUE}\r\n')
+        self.track('ci.yml', ('run: |\r\n' + script).encode())
+        self.track('start.sh', script.encode())
+        result = self.check()
+        self.assertEqual([line.split(': ', 1)[0] for line in result.stdout.splitlines()],
+                         ['ci.yml:6', 'ci.yml:7', 'ci.yml:8', 'start.sh:5', 'start.sh:6', 'start.sh:7'])
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_redirection_inside_a_quoted_shell_word_is_literal(self):
+        self.track('start.sh', f'export "DB_{PASSWORD.upper()}=${{PREFIX}}>{REAL_VALUE}"\n'
+                   f'export "db_{PASSWORD}=$(seed)<{REAL_VALUE}"\n'
+                   f"export 'db_{PASSWORD}=$(seed)>{REAL_VALUE}'\n"
+                   f'db_{PASSWORD}=${{PREFIX}}\\>{REAL_VALUE}\n'
+                   f'db_{PASSWORD}=${{PREFIX}}>(cat){REAL_VALUE}\n'
+                   f'db_{PASSWORD}=${{PREFIX}}>out&&db_{PASSWORD}={REAL_VALUE}\n'
+                   f'client "--{PASSWORD}=$VALUE >{REAL_VALUE}"\n'
+                   f'export "DB_{PASSWORD.upper()}=$VALUE"{REAL_VALUE}>out\n')
+        self.track('ci.yml', f'run: |\n  client "--{PASSWORD}=${{PREFIX}}>{REAL_VALUE}"\n'
+                   f'  client "--{PASSWORD}=$(seed)>{REAL_VALUE}"\n')
+        self.track('guide.md', f'export "DB_{PASSWORD.upper()}=$(seed)>{REAL_VALUE}"\n')
+        result = self.check()
+        self.assert_problem('guide.md:1', 'hard-coded', result)
+        for path, lines in (('start.sh', range(1, 9)), ('ci.yml', (2, 3))):
+            for line in lines:
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_yaml_environment_entries_do_not_get_shell_exemptions(self):
+        key = f'DB_{PASSWORD.upper()}'
+        self.track('ci.yaml', f'run: {key}=$(seed)>result.txt\nenvironment:\n'
+                   f'  - {key}=$(seed)>{REAL_VALUE}\n'
+                   f'  - {key}=${{PREFIX}}<{REAL_VALUE}\n'
+                   f'  - {key}=$(seed)\n'
+                   f'  - {key}="$(seed)"\n'
+                   f'  - {key}="$VALUE">{REAL_VALUE}\n'
+                   f'  - {key}=${{PREFIX}} >{REAL_VALUE}\n'
+                   f'  - {key}="$VALUE" <{REAL_VALUE}\n')
+        result = self.check()
+        self.assertNotIn('ci.yaml:1:', result.stdout)
+        for line in range(3, 10):
+            self.assert_problem(f'ci.yaml:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_config_shebang_does_not_hide_multiline_or_redirected_literals(self):
+        self.track('.env', f'#!/bin/sh\ndb_{PASSWORD}="\n{REAL_VALUE}"\n'
+                   f'db_{PASSWORD}=${{PREFIX}}"{REAL_VALUE}"\n'
+                   f'DB_{PASSWORD.upper()}="$PREFIX"/{REAL_VALUE}\n'
+                   f'DB_{PASSWORD.upper()}="$VALUE">{REAL_VALUE}\n'
+                   f'DB_{PASSWORD.upper()}="$(seed)"\n')
+        self.track('data.yml', f'#!/bin/sh\n- DB_{PASSWORD.upper()}=$(seed)>{REAL_VALUE}\n')
+        result = self.check()
+        for line in (2, 4, 5, 6, 7):
+            self.assert_problem(f'.env:{line}', 'hard-coded', result)
+        self.assert_problem('data.yml:2', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_yaml_shebang_does_not_change_scalar_boundaries(self):
+        key = f'DB_{PASSWORD.upper()}'
+        entries = (f'- "{key}=${{DB_PASSWORD}}"\n'
+                   f"- '{key}=${{DB_PASSWORD}}'\n"
+                   f'- {key}="$VALUE"({REAL_VALUE})\n'
+                   f'- {key}=${{PREFIX}}"{REAL_VALUE}"\n'
+                   f'- {key}=${{PREFIX}}" {REAL_VALUE}"\n')
+        self.track('data.yml', '#!/bin/sh\n' + entries)
+        self.track('data.yaml', '# config\n' + entries)
+        result = self.check()
+        for path in ('data.yml', 'data.yaml'):
+            for line in (2, 3):
+                self.assertNotIn(f'{path}:{line}:', result.stdout)
+            for line in (4, 5, 6):
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_env_comment_requires_space_before_the_hash(self):
+        key = f'DB_{PASSWORD.upper()}'
+        self.track('.env.example', f'{key}= #optional\ndb_{PASSWORD} =\t#optional\n'
+                   f'db_{PASSWORD}=#{REAL_VALUE}\ndb_{PASSWORD} = "$VALUE",{REAL_VALUE}\n')
+        result = self.check()
+        for line in (1, 2):
+            self.assertNotIn(f'.env.example:{line}:', result.stdout)
+        for line in (3, 4):
+            self.assert_problem(f'.env.example:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_dotenv_comments_and_connection_strings_still_scan_nested_assignments(self):
+        self.track('.env.example', f'DB_{PASSWORD.upper()}= #old_{PASSWORD}={REAL_VALUE}\n'
+                   f'ConnectionStrings__Default="User Id=app;{PASSWORD.title()}= #{REAL_VALUE};"\n'
+                   f'  export db_{PASSWORD} = #optional\n')
+        self.track('.env.properties', f'db.{PASSWORD} = #{REAL_VALUE}\n')
+        result = self.check()
+        for location in ('.env.example:1', '.env.example:2', '.env.properties:1'):
+            self.assert_problem(location, 'hard-coded', result)
+        self.assertNotIn('.env.example:3:', result.stdout)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_quoted_arguments_in_toml_and_commented_yaml(self):
+        option = f'--{PASSWORD}=${{DB_PASSWORD}}'
+        key = f'db_{PASSWORD}'
+        self.track('app.toml', f'args = ["{option}"]\nmore = ["{option}{REAL_VALUE}"]\n'
+                   f'''quoted = ['--{PASSWORD}="${{DB_PASSWORD}}"']\n'''
+                   f'''suffix = ['--{PASSWORD}="${{DB_PASSWORD}}"{REAL_VALUE}']\n''')
+        self.track('data.yml', f'# - "{key}=${{DB_PASSWORD}}"\n# - "{key}={REAL_VALUE}"\n'
+                   f"# Don't use client --{PASSWORD}=${{PREFIX}}' {REAL_VALUE}'\n")
+        result = self.check()
+        for path in ('app.toml', 'data.yml'):
+            self.assertNotIn(f'{path}:1:', result.stdout)
+            self.assert_problem(f'{path}:2', 'hard-coded', result)
+        self.assertNotIn('app.toml:3:', result.stdout)
+        self.assert_problem('app.toml:4', 'hard-coded', result)
+        self.assert_problem('data.yml:3', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_env_literals_keep_embedded_hash_and_collection_punctuation(self):
+        entries = (f'db_{PASSWORD}=abc#{REAL_VALUE}\n'
+                   f'DB_{PASSWORD.upper()}="$VALUE",{REAL_VALUE}\n'
+                   f'db_{PASSWORD}="$VALUE"]{REAL_VALUE}\n'
+                   f'db_{PASSWORD}="$VALUE"}}{REAL_VALUE}\n'
+                   f'db_{PASSWORD}=$VALUE # from environment\n')
+        self.track('.env', '#!/bin/sh\n' + entries)
+        self.track('deploy.env', '# config\n' + entries)
+        result = self.check()
+        for path in ('.env', 'deploy.env'):
+            for line in range(2, 6):
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+            self.assertNotIn(f'{path}:6:', result.stdout)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_quoted_deployment_commands_end_at_the_yaml_scalar_quote(self):
+        ref = '${{ secrets.DB_PASSWORD }}'
+        self.track('deploy.yml', f'args: "--user=ci --{PASSWORD}={ref}"\n'
+                   f'args: \'client --{PASSWORD}="{ref}"\'\n'
+                   f'args: "--user=ci --{PASSWORD}={ref}{REAL_VALUE}"\n'
+                   f'args: \'client --{PASSWORD}="{ref}"{REAL_VALUE}\'\n')
+        self.track('ci.yml', 'run: client "--api-key=$(seed)"\n'
+                   'run: client "--api-key=$(seed)">out\n'
+                   f'run: client "--api-key=$(seed)"{REAL_VALUE}\n'
+                   f'run: client "--api-key=$(seed)>{REAL_VALUE}"\n')
+        result = self.check()
+        for path in ('deploy.yml', 'ci.yml'):
+            for line in (1, 2):
+                self.assertNotIn(f'{path}:{line}:', result.stdout)
+            for line in (3, 4):
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
+    def test_workflow_options_and_indented_scalars_cannot_hide_literals(self):
+        for path, content, line in (
+            ('start.sh', f'db_{PASSWORD}="${{PREFIX}}"${{OTP}}\u00a0{REAL_VALUE}', 1),
+            ('ci.yml', f'run: "db_{PASSWORD}=\\"${{PREFIX}}\\"${{OTP}}{REAL_VALUE} deploy"', 1),
+            ('ci.yml', f'''run: 'echo '' # heading''; db_{PASSWORD}=${{PREFIX}}"{REAL_VALUE}" deploy' ''', 1),
+            ('ci.yml', f'''run: "echo \\" # heading\\"; db_{PASSWORD}=${{PREFIX}}'{REAL_VALUE}' deploy"''', 1),
+            ('ci.yml', f'run: "db_{PASSWORD}=\\"${{PREFIX}}\\"/{REAL_VALUE} deploy"', 1),
+            ('ci.yml', f"run: 'db_{PASSWORD}='' #{REAL_VALUE}'' deploy'", 1),
+            ('ci.yml', f"steps:\n  - run: 'echo ok' # db_{PASSWORD}={REAL_VALUE}", 2),
+            ('data.yml', f'clientSecret:\n  - "prod: {REAL_VALUE}"', 1),
+            ('data.yml', f"clientSecret:\n  - 'prod: {REAL_VALUE}'", 1),
+            ('ci.yml', f"- run: 'db_{PASSWORD}={REAL_VALUE}'", 1),
+            ('ci.yml', f'run: |\n  client --{PASSWORD}=${{1}}"{REAL_VALUE}"', 2),
+            ('ci.yml', f'run: |\n  client --{PASSWORD}=$(cat file){REAL_VALUE}', 2),
+            ('data.yml', f'clientSecret:\n  - ${{VALUE}}\n  - {REAL_VALUE}', 1),
+            ('client.ini', f'{PASSWORD} =\n  # comment\n  {REAL_VALUE}', 1),
+            ('start.sh', f'db_{PASSWORD}=${{PASSWORD}}"${{OTP}}"{REAL_VALUE}', 1),
+            ('ci.yml', f'run: |\n  client --{PASSWORD}={REAL_VALUE}', 2),
+            ('ci.yml', f'run: db_{PASSWORD}={REAL_VALUE}', 1),
+            ('data.yml', f'spring.datasource.{PASSWORD}: |\n  {REAL_VALUE}', 1),
+            ('data.yml', f'secret:\n  {PASSWORD}: {REAL_VALUE}', 2),
+            ('client.ini', f'[auth]\n{PASSWORD} =\n  {REAL_VALUE}', 2),
+            ('start.sh', f'db_{PASSWORD}="${{1}}"/{REAL_VALUE}', 1),
+            ('start.sh', f'db_{PASSWORD}=abc\\\n"{REAL_VALUE}"', 1),
+        ):
+            with self.subTest(path=path, line=line):
+                self.track(path, content + '\n')
+                result = self.check()
+                self.assert_problem(f'{path}:{line}', 'hard-coded', result)
+                self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+                self.track(path, '')
+
+    def test_shell_runtime_values_are_not_literals(self):
+        for value in ('\\\n"$(openssl rand -hex 32)"', '${1}', '"${12}"'):
+            self.track('start.sh', f'db_{PASSWORD}={value}\n')
+            self.assert_clean()
+        self.track('ci.yml', f'run: |\n  export db_{PASSWORD}=${{1}}\n')
+        self.assert_clean()
+        self.track('ci.yml', f'- run: db_{PASSWORD}=${{1}}\n')
+        self.assert_clean()
+
+    def test_run_block_does_not_hide_neighboring_config_or_joined_words(self):
+        self.track('ci.yml', f'- run: |\n    db_{PASSWORD}=${{1}}"{REAL_VALUE}"\n'
+                             f'  env:\n    db_{PASSWORD}: {REAL_VALUE}\n')
+        result = self.check()
+        for number in (2, 4):
+            self.assert_problem(f'ci.yml:{number}', 'hard-coded', result)
+
+    def test_lowercase_shell_and_multiline_assignments_are_redacted(self):
+        for path, assignment in (
+            ('start.sh', f'export db_{PASSWORD}={REAL_VALUE}'),
+            ('guide.md', f'export db_{PASSWORD}={REAL_VALUE}'),
+            ('start.sh', f'{PASSWORD}=\\\n{REAL_VALUE}'),
+            ('start.sh', f'db_{PASSWORD}=ab\\\n{REAL_VALUE}'),
+            ('start.sh', f'db_{PASSWORD}=${{1}}{REAL_VALUE}'),
+            ('start.sh', f'db_{PASSWORD}=${{1:-{REAL_VALUE}}}'),
+            ('start.sh', f'{PASSWORD}="\n{REAL_VALUE}\n"'),
+            ('ci.yml', f'run: client_api_key={REAL_VALUE}'),
+            ('settings.yml', f'{PASSWORD}:\n  {REAL_VALUE}'),
+            ('settings.yml', f'{PASSWORD}: |-\n  {REAL_VALUE}'),
+            ('settings.yml', f'{PASSWORD}: >-\n  my private {REAL_VALUE}'),
+            ('settings.yml', f'{PASSWORD}: |\n  my\n  {REAL_VALUE}'),
+            ('Main.kt', f'val {PASSWORD}: String =\n    "{REAL_VALUE}"'),
+            ('Main.kt', f'val {PASSWORD} = """\n{REAL_VALUE}\n"""'),
+            ('data.json', f'"{PASSWORD}":\n  "{REAL_VALUE}"'),
+        ):
+            with self.subTest(path=path):
+                self.track(path, 'first\n' + assignment + '\n')
+                result = self.check()
+                self.assert_problem(f'{path}:2', 'hard-coded', result)
+                self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+                self.track(path, '')
+
+    def test_multiline_quoted_workflow_secret_is_reported_on_the_assignment(self):
+        self.track('ci.yaml', f'- run: |\n    export db_{PASSWORD}="\n    {REAL_VALUE}"\n')
+        result = self.check()
+        self.assert_problem('ci.yaml:2', 'hard-coded', result)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
     def test_quoted_assignments_are_reported_without_echoing_the_value(self):
         for line in (

@@ -58,11 +58,11 @@ root yetkisi, `sudo` ya da SSH dışında açık bir port gerekmez.
 ### APK'yı indir
 
 Sürümler deponun [GitHub Releases sayfasında](https://github.com/thewise-kd/Phopencode/releases)
-yayımlanır; en son sürüm orada listelenir. Her sürümdeki değişiklikler
-[CHANGELOG.md](../CHANGELOG.md) dosyasındadır. Her sürümde iki dosya bulunur:
+yayımlanır. En son sürüm v0.2.0'dır. Değişiklikler [CHANGELOG.md](../CHANGELOG.md)
+dosyasındadır. Şu iki dosyayı indir:
 
-- `Phopencode-v<sürüm>.apk`, imzalı uygulama;
-- `Phopencode-v<sürüm>.apk.sha256`, o APK'nın SHA-256 özeti.
+- `Phopencode-v0.2.0.apk`, imzalı uygulama;
+- `Phopencode-v0.2.0.apk.sha256`, o APK'nın SHA-256 özeti.
 
 APK'yı yalnızca oradan indir. Uygulama Google Play'de ya da başka bir mağazada yoktur. İstersen
 uygulamayı [README](../README.tr.md#kaynak-koddan-derleme) dosyasında anlatıldığı gibi kaynak
@@ -74,8 +74,8 @@ koddan da derleyebilirsin.
 kanıtlar. Bir bilgisayarda iki dosyayı aynı klasöre koy ve şunu çalıştır:
 
 ```sh
-sha256sum -c Phopencode-v0.1.0.apk.sha256      # "Phopencode-v0.1.0.apk: OK" yazar
-# macOS: shasum -a 256 -c Phopencode-v0.1.0.apk.sha256
+sha256sum -c Phopencode-v0.2.0.apk.sha256      # "Phopencode-v0.2.0.apk: OK" yazar
+# macOS: shasum -a 256 -c Phopencode-v0.2.0.apk.sha256
 ```
 
 Telefonda, bir dosyanın SHA-256 değerini gösteren bir dosya yöneticisi ya da özet uygulaması da
@@ -87,6 +87,12 @@ olur; başka bir anahtarla imzalanmış güncellemeyi reddeder.
 
 ### Kur (sideload)
 
+> [!IMPORTANT]
+> **v0.1.0'dan geçiyorsan:** imzalama anahtarı değiştiği için v0.2.0'ı kurmadan önce
+> v0.1.0'ı kaldırman gerekir. Bu işlem kayıtlı sunucularını, SSH anahtarlarını ve ayarlarını
+> siler. Önce sunucuna başka bir yoldan girebildiğinden emin ol. Sunucularını yeniden ekle,
+> anahtarlarını içe aktar ya da yenilerini üret. Yeni anahtar üretirsen açık anahtarını sunucuya ekle.
+
 1. İndirilen APK'yı telefonda, tarayıcının indirilenlerinden ya da bir dosya yöneticisinden aç.
 2. Android, o uygulamanın bilinmeyen uygulamaları yüklemesine izin vermeni ister. Bu kurulum için
    izin ver; sonra sistem ayarlarından (Uygulamalar, Özel uygulama erişimi, Bilinmeyen
@@ -94,14 +100,12 @@ olur; başka bir anahtarla imzalanmış güncellemeyi reddeder.
 3. Kurulumu onayla. Google Play Protect, mağaza dışından gelen bir uygulama için uyarı verebilir;
    sideload edilen bir uygulama için bu beklenen bir durumdur.
 
-Güncellemek için yeni APK'yı aynı şekilde eskisinin üzerine kur. Sunucuların, anahtarların ve
-ayarların korunur. Uygulamayı kaldırmak hepsini siler.
+Aynı anahtarla imzalanmış güncellemelerde verilerini korumak için yeni APK'yı eskisinin üzerine kur.
 
 ### İlk açılış: kullanım kılavuzu
 
-Uygulamayı ilk açtığında sunucu listesinin üstünde kısa bir **Kullanım kılavuzu** açılır. Bu
-özellik v0.1.0'da yoktur; [CHANGELOG.md](../CHANGELOG.md) dosyasında *Unreleased* başlığı altında
-listelenir ve sonraki sürümle gelir. Sayfaları uygulamanın ne yaptığını, sunucunun neye ihtiyacı
+Uygulamayı ilk açtığında sunucu listesinin üstünde kısa bir **Kullanım kılavuzu** açılır.
+Sayfaları uygulamanın ne yaptığını, sunucunun neye ihtiyacı
 olduğunu, nasıl sunucu ekleneceğini ve oturumlarla sohbetin, dosyalarla Git'in, bildirimlerin ve
 canlı önizlemenin nerede olduğunu anlatır.
 
@@ -110,8 +114,8 @@ Sayfalar arasında **Geri** ve **İleri** ile gezin. Her sayfadaki **Atla** ve s
 başlasa da bir daha kendiliğinden açılmaz.
 
 Yeniden okumak için istediğin zaman sunucu listesinden **Ayarlar**'ı aç ve **Kullanım
-kılavuzu**'na dokun. **Ayarlar**'daki **Tüm verileri sil**, kılavuzu yeni kurulumdaki gibi
-yeniden gösterir.
+kılavuzu**'na dokun. **Ayarlar**'daki **Tüm verileri sil**, kılavuzun yeni bir açılışta
+tekrar görünmesini sağlar.
 
 ## 2. Sunucu ekle
 
@@ -185,6 +189,17 @@ Giriş yaptıktan sonra uygulama, kullanıcına ait çalışan bir `opencode ser
 
 Ardından sunucuda bir proje klasörü seç; oturum listesi açılır.
 
+### Bağlı kalma ve sohbetten kopyalama
+
+Uygulama SSH bağlantısını arka planda açık tutar. Android 13 ve üzerinde bağlantı durumunu ve
+**Bağlantıyı kes** seçeneğini görmek için bildirimlere izin ver. İzin vermezsen bildirim gizlenir
+ama bağlantı kesilmez. Android uygulama sürecini sonlandırırsa uygulamayı yeniden açtığında
+aynı sunucuya bağlanmayı dener. Bağlanamazsa sunucu listesine dönersin.
+
+Sohbette mesajını yazdığın gibi kopyalamak için mesajın işlem menüsünde **Kopyala**'ya dokun.
+Tamamlanan yanıtı Markdown olarak kopyalamak için altındaki kopyalama düğmesine dokun;
+yalnızca bir kısmını seçmek için yanıta uzun bas.
+
 ## 4. Bildirimleri ayarla (isteğe bağlı)
 
 ### ntfy nedir
@@ -220,9 +235,9 @@ olursun. Konu, tüm uygulama verisini silene kadar aynı kalır.
 1. Bir sunucuya bağlan, oturum listesinin menüsünü aç ve **Bildirimler**'i seç.
 2. ntfy'ı telefona kur; **ntfy'ı indir**, ntfy'ın telefon uygulamasının nasıl edinileceğini
    anlatan sayfasını açar.
-3. **ntfy'da abone ol**'a dokun. ntfy uygulaması konun doldurulmuş olarak açılır; aboneliği orada
-   onayla. Uygulama konuyu ntfy'a bir `ntfy://` bağlantısıyla iletir; onu hiç yazman ya da
-   kopyalaman gerekmez.
+3. **ntfy'da abone ol**'a dokun. v0.2.0'da Android, `ntfy://` bağlantısını bu tür bağlantıları
+   açan uygulamaya iletir. Bağlantı gizli konunu içerdiği için önce o uygulamaya güvendiğinden
+   emin ol. Aboneliği ntfy'da onayla.
 
 ### Servisi sunucuya kur
 
@@ -285,9 +300,7 @@ reddeder; yeniden kurulum da önce eskisini kaldırır.
 
 Canlı önizleme, sunucunda çalışan bir web uygulamasını, örneğin opencode'un üzerinde çalıştığı
 ön yüzün geliştirme sunucusunu, uygulamanın bir ekranında gösterir. Trafik aynı SSH bağlantısından
-geçer; sunucunun ağına yeni hiçbir şey açılmaz. Bu özellik v0.1.0'da yoktur;
-[CHANGELOG.md](../CHANGELOG.md) dosyasında *Unreleased* başlığı altında listelenir ve sonraki
-sürümle gelir.
+geçer; sunucunun ağına yeni hiçbir şey açılmaz.
 
 ### Geliştirme sunucusunu kendin başlat
 
@@ -397,15 +410,15 @@ Geçiş sayfayı yeniden yükler. Seçim önizleme açık kaldıkça, telefonu d
 - **Anında yenileme ve gövdeli istekler çalışır.** Sayfanın kendi kökenindeki WebSocket
   bağlantıları iletilir; bu yüzden anında yenileme çalışır. Gövde gönderen formlar ve `fetch`
   çağrıları (POST, PUT ve diğerleri) da çalışır.
-- **Sayfa kendi kökeni dışından hiçbir şey yükleyemez.** Bir CDN'den ya da başka bir adresten
+- **Kaynakları önizlemenin kendi kökeninden sun.** Bir CDN'den ya da başka bir adresten
   gelen yazı tipleri, betikler, stiller ve resimler reddedilir; reddedilen her istek konsolda
   görünür. Önizleme sırasında bu dosyaları geliştirme sunucusunun kendisinden sun.
 - **Dış bağlantılar önce sorar.** Sayfa başka bir `http` ya da `https` adresi açmak istediğinde
   uygulama adresin tamamını gösterir ve onu uygulama dışında, örneğin tarayıcında açıp
   açmayacağını sorar. Diğer türden bağlantılar reddedilir.
-- **Önizleme iz bırakmaz.** Sayfa dosyalara, kameraya, mikrofona ya da konuma erişemez ve dosya
-  indiremez. Çerezleri, depolaması, önbelleği ve geçmişi önizlemeyi kapattığında silinir; yani
-  bir oturum açma ya da `localStorage`'daki bir değer kapatmadan sonra kalmaz.
+- **İşin bitince önizlemeyi kapat.** Sayfa dosyalara, kameraya, mikrofona ya da konuma erişemez
+  ve dosya indiremez. Önizleme normal şekilde kapanınca çerezler, web depolaması, önbellek ve
+  geçmiş silinir. Bkz. [Bilinen sınırlar](SECURITY-MODEL.tr.md#bilinen-sınırlar).
 
 ## Uygulamanın sunucunda yaptıkları
 
@@ -464,9 +477,9 @@ onayını ister.
   [Servisi kaldır](#servisi-kaldır)). Ardından uygulamanın durum klasörü
   `~/.local/state/phopencode/` elle silinebilir. Çalışan bir `opencode serve` sürecini durdurmak
   sana kalmıştır.
-- Telefonda: **Ayarlar**'daki (sunucu listesinden açılır) **Tüm verileri sil**, her sunucuyu,
-  anahtarı, parolayı ve ayarı siler, kullanım kılavuzunu ve canlı önizleme notunu yeniden
-  gösterir; uygulamayı kaldırmak da aynısını yapar.
+- Telefonda: **Ayarlar**'daki (sunucu listesinden açılır) **Tüm verileri sil**, kayıtlı sunucuları,
+  anahtarları, parolaları ve kullanım kılavuzu ile önizleme notuna ilişkin tercihler dahil tüm
+  ayarları siler. Uygulamayı özel dosyalarıyla birlikte silmek için kaldır. İndirdiğin dosyaları ayrıca sil.
 
 Güvenlikle ilgili sorular [SECURITY-MODEL.tr.md](SECURITY-MODEL.tr.md) dosyasında yanıtlanır. Bir
 güvenlik açığı bildirmek için [SECURITY.md](../SECURITY.md) dosyasındaki adımları izle.

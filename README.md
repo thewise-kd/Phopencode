@@ -24,9 +24,12 @@
 > [build the app from source](#building-from-source).
 
 > [!WARNING]
-> **Early stage:** Phopencode is a new app at an early stage (v0.1.0). Expect bugs and missing
+> **Early stage:** Phopencode is a new app at an early stage (v0.2.0). Expect bugs and missing
 > features, and behaviour may change between versions. Please report problems on
 > [GitHub Issues](https://github.com/thewise-kd/Phopencode/issues).
+>
+> **Upgrading from v0.1.0?** The signing key changed. Uninstalling deletes your saved keys and
+> settings. Read the [installation instructions](docs/INSTALL.md#install-sideload) first.
 
 <!--
 Screenshots: none yet. Add them here once they exist, for example:
@@ -54,7 +57,7 @@ opening any port of your server to the internet.
 
 ## Features
 
-In this release ([CHANGELOG.md](CHANGELOG.md) lists every change):
+In v0.2.0 ([CHANGELOG.md](CHANGELOG.md) lists every change):
 
 **Connection and servers**
 
@@ -66,12 +69,16 @@ In this release ([CHANGELOG.md](CHANGELOG.md) lists every change):
 - Finds a running `opencode serve` (also in `~/.opencode/bin` when it is not on `PATH`) and starts
   one, bound to `127.0.0.1`, only when none runs.
 - Reconnects after a dropped connection; a folder picker over SFTP with recent folders.
+- Keeps SSH connected in the background. Tap **Disconnect** in the silent connection notification
+  to end it. If Android stops the app process, reopening the app tries to reconnect to the same
+  server or returns to the server list.
 
 **Sessions and chat**
 
 - Session list with search, status, token usage and cost; create (folder, agent, model, title),
   rename, archive and delete.
 - Live streaming chat with Markdown and highlighted code blocks.
+- **Copy** a prompt as typed or a finished answer as Markdown. Long-press an answer to select part of it.
 - Reasoning, tool call and token/context usage cards; a status banner for running, retrying and
   disconnected states.
 - Send while the agent is running (steer or queue) and stop it.
@@ -110,7 +117,7 @@ In this release ([CHANGELOG.md](CHANGELOG.md) lists every change):
 - A pending items screen that lists every question and permission request waiting in any
   session; tapping a notification opens it.
 
-**Live preview** (in the next release; listed under *Unreleased* in [CHANGELOG.md](CHANGELOG.md))
+**Live preview**
 
 - See a web app that runs on your server, such as a dev server you or opencode started on
   `127.0.0.1`, live on the phone through the SSH connection. Open it from the chat's session
@@ -119,9 +126,8 @@ In this release ([CHANGELOG.md](CHANGELOG.md) lists every change):
   cannot be opened.
 - Reload or pull to refresh, hot reload, a console panel with the page's messages and errors, and
   a mobile/desktop viewport toggle.
-- The page runs in an isolated WebView that loads nothing off its own origin, asks before opening
-  external links and forgets its data when the preview closes. The app never starts or stops the
-  dev server.
+- The page runs in an isolated WebView that restricts requests to the preview origin, asks before
+  opening external links and clears browsing data on close. The app never starts or stops the dev server.
 - A short notice, shown once before the first port list, with tips for a safe preview.
 
 **General**
@@ -130,8 +136,7 @@ In this release ([CHANGELOG.md](CHANGELOG.md) lists every change):
   dark or system theme.
 - Settings for the file size limit and deleting all app data; open source license notices.
 - A first-run usage guide that shows how to set up the server and use the app; it can be opened
-  again from the settings (in the next release; listed under *Unreleased* in
-  [CHANGELOG.md](CHANGELOG.md)).
+  again from the settings.
 
 ### Not included
 
@@ -162,7 +167,7 @@ managing MCP servers or provider credentials
   commands over SSH, with every argument shell-quoted.
 - Notifications, when you install them, come from a service on the server that watches opencode
   and posts fixed text to ntfy over HTTPS; the ntfy app on the phone shows them.
-- The live preview (next release) lists the server's listening ports read-only and reaches the
+- The live preview lists the server's listening ports read-only and reaches the
   port you pick through a tunnel pinned to that port on the server's loopback. While its screen
   is open, a temporary bridge on the phone's `127.0.0.1`, guarded by a per-session secret, feeds
   the page to an isolated WebView: the one exception to "no local port on the phone".
@@ -247,7 +252,7 @@ Features: `connect`, `sessions`, `chat`, `files`, `git`, `catalog`, `notify`, `s
   key in the Android Keystore; profiles hold no passwords. App data is excluded from cloud backup
   and device transfer.
 - **Nothing is exposed.** opencode listens on `127.0.0.1` only and is reached through the SSH
-  tunnel; the phone opens no local port. The one exception is the live preview (next release):
+  tunnel; the phone opens no local port. The one exception is the live preview:
   while its screen is open, a bridge listens on the phone's `127.0.0.1` and refuses every
   connection without that preview's random secret.
 - **The app does not take over your server.** It never uses `sudo`, never stops, kills or
@@ -256,7 +261,7 @@ Features: `connect`, `sessions`, `chat`, `files`, `git`, `catalog`, `notify`, `s
   failed to come up.
 - **Git is safe by default.** No force push, no `git reset --hard`, no `git clean`; pull is
   fast-forward only; discarding changes needs confirmation.
-- **Notifications stay private.** Their text is fixed, the ntfy topic is random and kept
+- **ntfy notifications use fixed text.** The ntfy topic is random and kept
   encrypted, and the service's settings file on the server is readable by your user only.
 - **No analytics or tracking.** Logs never contain passwords, keys or file contents, and the
   release build strips the calls to Android's log.

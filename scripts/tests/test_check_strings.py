@@ -58,6 +58,166 @@ class KeyParity(TempRepoCase):
         self.write(f"{VALUES}/{name}", english)
         self.write(f"{VALUES_TR}/{name}", turkish)
 
+    def test_literal_percentages_and_escaped_backslashes(self):
+        self.write_pair(resources(string('chat_form_item', '100% complete', ' formatted="false"')),
+                        resources(string('chat_form_item', 'Tamamlandı')))
+        self.assert_clean()
+        self.write_pair(resources(string('chat_form_item', '100% native')),
+                        resources(string('chat_form_item', 'Tamamen yerel')))
+        self.assert_clean()
+        self.write_pair(
+            resources(string('chat_form_item', '100% complete', ' formatted="false"'),
+                      string('chat_form_literal', r'\\u00251$s')),
+            resources(string('chat_form_item', '%100 tamamlandı', ' formatted="false"'),
+                      string('chat_form_literal', r'\\u00251$d')),
+        )
+        self.assert_clean()
+
+    def test_literal_percentage_dimensions_and_ranges(self):
+        for en, tr in (
+            ('Size: 50% x 100%', 'Boyut: %50 x %100'),
+            ('Size: 50% X 100%', 'Boyut: 50% X 100%'),
+            ('Size: 12.5%x80%', 'Boyut: %12,5 × %80'),
+            ('50% x 100% done', '%50 x %100 tamamlandı'),
+            ('50% x 100% (done)', '%50 x %100 (tamamlandı)'),
+            ('20% - 80% complete', '%20 - %80 tamamlandı'),
+            ('Battery: 20% - 80%', 'Pil: %20 - %80'),
+            ('Battery: 20% - 80%', 'Pil: 20% - 80%'),
+            ('Progress (100% (download complete))', 'İlerleme (%100 (indirme tamamlandı))'),
+            ('Progress (100% (done), 50% (downloading))', 'İlerleme (%100 (tamamlandı), %50 (indiriliyor))'),
+            ('1) 100% (done)', '1) %100 (tamamlandı)'),
+            ('N% of total', 'Toplamın yüzde N kadarı'),
+        ):
+            with self.subTest(en=en, tr=tr):
+                self.write_pair(resources(string('chat_form_item', en)), resources(string('chat_form_item', tr)))
+                self.assert_clean()
+
+    def test_mixed_format_attributes_keep_real_arguments_and_percent_escapes(self):
+        for en, tr, matches in (
+            ('Count: %d', 'Sayı: %d', True),
+            ('Count: %d', 'Sayı', False),
+            ('100% done', '%100 tamamlandı', True),
+            ('50% available', '%50 kullanılabilir', True),
+            ('100% (complete)', '%100 (tamamlandı)', True),
+            ('100% (done)', '%100 (tamamlandı)', True),
+            ('100% (download complete)', '%100 (indirme tamamlandı)', True),
+            ('100% (done, saved!)', '%100 (tamamlandı, kaydedildi!)', True),
+            ('100 % complete', '%100 tamamlandı', True),
+            ('% of total', 'Toplam yüzdesi', True),
+            ('% saved', 'Tasarruf', True),
+            ('2025% (dUSD', '2025', False),
+            ('2025% (dUSD', '2025% (d USD', True),
+            ('2025% (dUSD (net)', '2025 (net)', False),
+            ('Change (2025% (dUSD net)', 'Değişim (2025)', False),
+            ('Change (FY 2025% (dUSD net)', 'Değişim (FY 2025)', False),
+            ('Change (FY 2025% (dUSD net)', 'Değişim (FY 2025%1$ (dUSD net)', True),
+            ('1) Change (2025% (dUSD net)', '1) Değişim (2025)', False),
+            ('Change (2025% (dUSD net)', 'Değişim (2025%1$ (dUSD net)', True),
+            ('CPU0% dMHz', 'CPU0', False),
+            ('CPU0% dMHz', 'CPU0%1$ dMHz', True),
+            ('CPU0% xMHz', 'CPU0%1$ xMHz', True),
+            ('N% xMHz', 'N%1$ xMHz', True),
+            ('N% xms', 'N%1$ xms', True),
+            ('N% xms remaining', 'N%1$ xms kaldı', True),
+            ('N% xms remaining', 'Kalan', False),
+            ('N% dms', 'N%1$ dms', True),
+            ('50% x 100%-3%', 'Boyut', False),
+            ('50% x 100%-3%', '50%1$ x 100%%', True),
+            ('50% x 100%+d', '50%1$ x 100%2$+d', True),
+            ('50% x 100%+d', '50%1$ x 100%%', False),
+            ('50% x 100%%', '50%1$ x 100%%', True),
+            ('50% x 100%2$d', '50%1$ x 100%2$d', True),
+            ('20%-3% %1$d', '20%% %1$d', True),
+            ('Latency: % dms', 'Gecikme: % d ms', True),
+            ('Latency: % dms', 'Gecikme', False),
+            ('Latency', 'Gecikme: % dms', False),
+            ('%-3%%1$d', 'Hazır', False),
+            ('%-3%%1$d', '%1$d', True),
+            ('%%1$d', 'Hazır', True),
+        ):
+            disabled = ' formatted="false"'
+            for en_flag, tr_flag in ((disabled, ''), ('', disabled)):
+                with self.subTest(en=en, tr=tr, en_flag=en_flag):
+                    self.write_pair(resources(string('chat_form_item', en, en_flag)),
+                                    resources(string('chat_form_item', tr, tr_flag)))
+                    if matches:
+                        self.assert_clean()
+                    else:
+                        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
+    def test_missing_quantity_uses_other_format(self):
+        def plural(items):
+            return resources(f'<plurals name="chat_form_items">{items}</plurals>')
+        other = '<item quantity="other">%1$d</item>'
+        en = plural('<item quantity="one">%1$d</item>' + other)
+        self.write_pair(en, plural(other))
+        self.assert_clean()
+        self.write_pair(en, plural(other.replace('$d', '$s')))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(plural('<item quantity="one">%1$s</item>' + other), plural(other))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
+    def test_indexed_arguments_are_checked_even_when_compiler_format_checks_are_off(self):
+        def unchecked(text):
+            return resources(string('chat_form_item', text, ' formatted="false"'))
+        for translation in ('Sayı: %1$d', 'Sayı: %d'):
+            with self.subTest(translation=translation):
+                self.write_pair(unchecked('Count: %1$d'), unchecked(translation))
+                self.assert_clean()
+        self.write_pair(unchecked('%1$s'), unchecked('%1$d'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(unchecked('Ready'), unchecked('%-3%%1$d'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(unchecked('Count: %1$d'), unchecked('Sayı'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(unchecked('Count: %1$d'), unchecked('Sayı: %2$d'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        self.write_pair(unchecked('Ready'), unchecked('Hazır %1$ s'))
+        self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
+    def test_big_integer_space_sign_formats_are_arguments(self):
+        for conversion in ('o', 'x', 'X'):
+            with self.subTest(conversion=conversion):
+                indexed = resources(string('chat_form_item', f'Value: %1$ {conversion}'))
+                implicit = resources(string('chat_form_item', f'Değer: % {conversion}'))
+                self.write_pair(indexed, implicit)
+                self.assert_clean()
+                self.write_pair(resources(string('chat_form_item', 'Value')), implicit)
+                self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
+    def test_matching_invalid_formats_still_fail(self):
+        for token in ('% 10s', '% .2s', '%1$ s', '%1$+ x', '%1$ .2x', '%1$.2d'):
+            with self.subTest(token=token):
+                both = resources(string('chat_form_item', f'Value: {token}'))
+                self.write_pair(both, both)
+                self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+        both = resources(string('chat_form_item', '%1$ 2x %2$ .2f'))
+        self.write_pair(both, both)
+        self.assert_clean()
+
+    def test_format_parity_checks_index_conversion_and_count(self):
+        for en, tr in (('%1$s', ''), ('', '%d'), ('%1$s', '%2$s'), ('%d', '%s'),
+                       ('%d %s', '%s %d'), ('%1$s %1$s', '%1$s'), ('%1$tY', '%1$tm'),
+                       ('%1$d%%', '%1$d%'), (r'\u00251$s', r'\u00251$d'),
+                       ('Ready', 'Hazır: % 10s'), ('Ready', 'Hazır: % .2s'),
+                       ('Ready', 'Hazır %1$q'), ('Ready', 'Hazır %1$2n'), ('Ready', 'Hazır %1$0%'),
+                       ('%1$d%%', '%1$d%0%'), ('%1$d%n', '%1$d%2n')):
+            with self.subTest(en=en, tr=tr):
+                self.write_pair(resources(string('chat_form_item', en)), resources(string('chat_form_item', tr)))
+                self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
+    def test_indexed_formats_can_move_and_percent_escapes_are_not_arguments(self):
+        self.write_pair(resources(string('chat_form_item', '<b>%1$s</b> %2$04d %%s')),
+                        resources(string('chat_form_item', '%2$04d %1$s')))
+        self.assert_clean()
+
+    def test_formats_cannot_move_between_array_items_or_plural_quantities(self):
+        for tag, first, second in (('string-array', '', ''), ('plurals', ' quantity="one"', ' quantity="other"')):
+            with self.subTest(tag=tag):
+                body = f'<{tag} name="chat_form_item"><item{first}>%s</item><item{second}>%d</item></{tag}>'
+                self.write_pair(resources(body), resources(body.replace('%s', '%d').replace('>%d</item></', '>%s</item></')))
+                self.assert_problem(f'{VALUES_TR}/strings_chat_form.xml:3', 'format')
+
     def test_matching_keys_pass(self):
         self.write_pair(
             resources(string("chat_form_title"), string("chat_form_send")),
@@ -330,6 +490,15 @@ class HardCodedText(TempRepoCase):
         "turkish text": 'Text("Gönder")',
         "escaped turkish text": 'Text("G\\u00f6nder")',
         "template with words": 'Text("Hello $name")',
+        "template fallback": 'Text("${name ?: "Unnamed"}")',
+        "template then block": 'Text("${if (ready) { "Send" } else { name }}")',
+        "template else block": 'Text("${if (ready) { name } else { "Wait" }}")',
+        "multiple when selectors": 'Text("${when (n) { 0, 1 -> "Send"; else -> name }}")',
+        "template when block": 'Text("${when (n) { 0 -> { "Send" }; else -> name }}")',
+        "nested template": 'Text("""${"${ /* } */ "Send" }"}""")',
+        "inside template call": 'val x = "${Text("Send")}"',
+        "template in semantics": 'Box(Modifier.semantics { contentDescription = "${"Back"}" })',
+        "later template in semantics": 'Box(Modifier.semantics { contentDescription = "${name}${"Next"}" })',
         "raw string": 'Text("""Send""")',
         "concatenation": 'Text("Hello " + name)',
         "elvis fallback": 'Text(name ?: "Unnamed")',
@@ -363,6 +532,16 @@ class HardCodedText(TempRepoCase):
         "punctuation": 'Text("•")',
         "numbers": 'Text("123")',
         "only a template": 'Text("$name")',
+        "template argument": 'Text("${name.removePrefix("chat/")}")',
+        "template comparison": 'Text("${if (name == "chat") a else b}")',
+        "membership": 'Text("${"admin" in roles}")',
+        "negative membership": 'Text("${"admin" !in roles}")',
+        "when selector": 'Text("${when (n) { "x" -> name; else -> name.removePrefix("chat/") }}")',
+        "nested calls in branch": 'Text("${if (ready) { get("key") } else { name }}")',
+        "branch local": 'Text("${if (ready) { val tag = "item"; name } else { name }}")',
+        "typed branch local": 'Text("${if (ready) { val tag: String = "item"; name } else { name }}")',
+        "literal receiver": 'Text("${if (ready) { "admin".equals(role, ignoreCase = true) } else { false }}")',
+        "selector list": 'Text("${when (role) { "admin", "owner" -> name; else -> label }}")',
         "templates and punctuation": 'Text("${name.length} / $name")',
         "escapes": 'Text("\\n")',
         "format string": 'Text("%d".format(name.length))',

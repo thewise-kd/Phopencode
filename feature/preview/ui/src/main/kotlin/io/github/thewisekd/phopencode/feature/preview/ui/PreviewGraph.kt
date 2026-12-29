@@ -35,9 +35,7 @@ import org.koin.mp.KoinPlatform
  * events into navigation, and the screens never see [navController]:
  * - The port picker opens `PreviewRoute.Page(port)` above itself, so going back returns to the
  *   list, and goes back when closed.
- * - The page goes back when closed. A confirmed external address ([PageEvent.OpenExternal]) is
- *   handed to another app by the page screen's task (P13.13); until then the graph drops it, and
- *   the stub presenter never sends one.
+ * - The page goes back when closed. [PageScreen] opens external links on confirmation.
  *
  * The page presenter lives as long as its back stack entry: across rotation, so the viewport and
  * the console hold, and no longer, so its scope's end closes the tunnel and the bridge.
@@ -59,10 +57,7 @@ fun NavGraphBuilder.previewGraph(navController: NavController) {
         val route = entry.toRoute<PreviewRoute.Page>()
         val page = rememberPresenter<PagePresenter>(route)
         CollectEvents(page) { event ->
-            when (event) {
-                is PageEvent.OpenExternal -> Unit
-                PageEvent.Close -> navController.popBackStack()
-            }
+            if (event == PageEvent.Close) navController.popBackStack()
         }
         val state by page.state.collectAsStateWithLifecycle()
         PageScreen(route, state, page::onIntent, page::decide)

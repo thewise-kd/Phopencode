@@ -265,6 +265,18 @@ class RefusalTest(RelayCase):
 
 
 class ExistingModesTest(RelayCase):
+    def test_tar_receives_literal_file_names_even_for_option_like_paths(self):
+        self.standard_repo()
+        self.write('--checkpoint=1', 'ordinary file')
+        tar = self.stubs / 'tar'
+        tar.write_text('#!/bin/sh\ncase " $* " in\n'
+                       '  *" --verbatim-files-from "*"--files-from="*) ;;\n'
+                       '  *"--files-from="*) exit 1 ;;\nesac\nexec /usr/bin/tar "$@"\n')
+        tar.chmod(0o755)
+        result = self.relay(SECURITY, '--print-input')
+        self.assert_exit(result, 0)
+        self.assertIn('  ./--checkpoint=1', result.stdout)
+
     def test_uncommitted_review_still_sends_the_patch_with_untracked_files(self):
         self.standard_repo()
         result = self.relay(REVIEW, "--print-input")

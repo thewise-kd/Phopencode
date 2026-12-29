@@ -292,6 +292,8 @@ def _shape_problems(path, text):
 def _tree_files(root):
     """Returns the files below `root` and a problem for everything that cannot be walked."""
     files, problems = [], []
+    if Path(root).is_symlink():
+        return [], ["%s: symbolic link, so it was not checked" % root]
 
     def failed(error):
         problems.append("%s: folder is missing or unreadable" % error.filename)
@@ -299,9 +301,11 @@ def _tree_files(root):
     for folder, folders, names in os.walk(root, onerror=failed):
         for name in folders + names:
             path = Path(folder) / name
-            if path.is_file():
+            if path.is_symlink():
+                problems.append("%s: symbolic link, so it was not checked" % path)
+            elif path.is_file():
                 files.append(path)
-            elif path.is_symlink() or not path.is_dir():
+            elif not path.is_dir():
                 problems.append("%s: not a regular file or folder, so it was not checked" % path)
     return sorted(files), problems
 
@@ -1396,6 +1400,15 @@ def record_into(base, work_root, binary, output, selected):
         secrets=[server.password], run_start_ms=started, run_end_ms=int(time.time() * 1000),
         username=identity["username"], hostname=identity["hostname"],
         ports=[server.port, server.backend_port])
+    # Reject links before mkdir, write_text or write_flow's directory replacement.
+    if any(path.is_symlink() for path in (*reversed(output.parents), output)):
+        print("refusing a symbolic link in the fixture output path")
+        return 1
+    if output.exists():
+        files, problems = _tree_files(output)
+        if problems or any(path.stat().st_nlink != 1 for path in files):
+            print("refusing to replace an unsafe fixture tree")
+            return 1
     output.mkdir(parents=True, exist_ok=True)
     (output / "spec").mkdir(exist_ok=True)
     (output / "spec/openapi.json").write_text(masker.mask_static(spec), encoding="utf-8")
@@ -1406,7 +1419,8 @@ def record_into(base, work_root, binary, output, selected):
     if selected is None:
         (output / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
-    leaked = [str(p) for p in output.rglob("*") if p.is_file() and server.password in p.read_text(encoding="utf-8")]
+    files, _ = _tree_files(output)
+    leaked = [str(p) for p in files if server.password in p.read_text(encoding="utf-8")]
     problems = check_tree(output, identity)
     for line in problems:
         print(line, flush=True)
@@ -1946,6 +1960,42 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(record(self.args), 0)
         self.assert_empty()
 
+    def test_linked_output_is_refused_before_replacing_any_files(self):
+        self.fake_run()
+        target = self.work.parent / 'target'
+        target.mkdir()
+        manifest = target / 'manifest.json'
+        manifest.write_text('original')
+        Path(self.args.output).symlink_to(target)
+        self.assertEqual(record(self.args), 1)
+        self.assertEqual(manifest.read_text(), 'original')
+        self.assertFalse((target / 'spec').exists())
+
+    def test_linked_spec_directory_is_refused_before_writing(self):
+        self.fake_run()
+        output = Path(self.args.output)
+        output.mkdir()
+        target = self.work.parent / 'external'
+        target.mkdir()
+        spec = target / 'openapi.json'
+        spec.write_text('original')
+        (output / 'spec').symlink_to(target)
+        self.assertEqual(record(self.args), 1)
+        self.assertEqual(spec.read_text(), 'original')
+
+    def test_hard_linked_outputs_do_not_overwrite_another_recording(self):
+        self.fake_run()
+        output = Path(self.args.output)
+        (output / 'spec').mkdir(parents=True)
+        for path in ('spec/openapi.json', 'manifest.json'):
+            with self.subTest(path=path):
+                original = self.work.parent / Path(path).name
+                original.write_text('original')
+                os.link(original, output / path)
+                self.assertEqual(record(self.args), 1)
+                self.assertEqual(original.read_text(), 'original')
+                (output / path).unlink()
+
     def test_failure_at_each_stage(self):
         stages = {"wait_ready": mock.MagicMock(side_effect=RuntimeError("boot")),
                   "run_flows": mock.MagicMock(side_effect=RuntimeError("flows")),
@@ -2041,6 +2091,27 @@ class CheckRunTests(unittest.TestCase):
         (self.output / ".gitkeep").write_text("")
         self.assert_fails("no recorded flows")
 
+    def test_combined_mode_requires_a_recording_and_successful_self_tests(self):
+        args = ['--check', '--self-test', '--output', str(self.output)]
+        with mock.patch.object(sys.modules[__name__], 'DEFAULT_OUTPUT', self.output), \
+                mock.patch.object(sys.modules[__name__], 'self_test', return_value=0) as tests, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 1)  # Missing manifest
+            (self.output / 'manifest.json').write_text('{}')
+            self.assertEqual(main(args), 0)
+            tests.return_value = 1
+            self.assertEqual(main(args), 1)
+            tests.return_value = 0
+            shutil.rmtree(self.output / 'text')
+            self.assertEqual(main(args), 1)
+
+    def test_combined_mode_cannot_use_the_default_recording_for_an_incomplete_copy(self):
+        (self.output / 'manifest.json').write_text('{}')
+        with mock.patch.object(sys.modules[__name__], 'self_test', return_value=0) as tests, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['--check', '--self-test', '--output', str(self.output)]), 1)
+            tests.assert_not_called()
+
     def test_output_that_is_a_file_fails(self):
         target = self.folder / "plain"
         target.write_text("{}")
@@ -2070,6 +2141,15 @@ class CheckRunTests(unittest.TestCase):
         hidden.chmod(0)
         self.addCleanup(hidden.chmod, 0o755)
         self.assert_fails("hidden")
+
+    def test_symlink_to_a_regular_file_is_rejected_without_reading_it(self):
+        target = self.folder / 'outside.txt'
+        target.write_text('ordinary text')
+        link = self.output / 'linked.txt'
+        link.symlink_to(target)
+        files, problems = _tree_files(self.output)
+        self.assertNotIn(link, files)
+        self.assertTrue(any('linked.txt' in problem for problem in problems))
 
     def test_symlink_to_a_folder_is_a_problem(self):
         outside = self.folder / "outside"
@@ -2125,7 +2205,7 @@ def run_check(output):
     machine = machine_identity()
     output = Path(os.path.abspath(output))
     found = check_tree(output, machine) + check_tree(DOCS_DIR, machine)
-    if output.is_dir() and not any(output.rglob("events.jsonl")):
+    if not output.is_symlink() and output.is_dir() and not any(output.rglob("events.jsonl")):
         found.append("%s: no recorded flows" % output)
     for line in found:
         print(line)
@@ -2153,10 +2233,19 @@ def main(argv=None):
     parser.add_argument("--work-dir", default=None, help="parent of the temporary run folder")
     parser.add_argument("--binary", default=None, help="opencode binary")
     args = parser.parse_args(argv)
+    # FixtureTests exercise the repository recording, even from another cwd.
+    if args.check and args.self_test and Path(args.output).absolute() != DEFAULT_OUTPUT:
+        print("combined checks require the default recording; use --check alone for custom --output")
+        return 1
+    if args.check:
+        result = run_check(args.output)
+        if result or not args.self_test:
+            return result
+        if not (Path(args.output) / "manifest.json").is_file():
+            print("missing fixture manifest.json")
+            return 1
     if args.self_test:
         return self_test()
-    if args.check:
-        return run_check(args.output)
     if NETNS_MARKER not in os.environ:
         in_empty_netns(argv)
     try:

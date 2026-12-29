@@ -8,6 +8,9 @@ who gets hold of your phone, your server or your ntfy topic can do. Setup is des
 [INSTALL.md](INSTALL.md); vulnerabilities are reported as described in
 [SECURITY.md](../SECURITY.md).
 
+The latest published APK is **v0.2.0**. Items marked **P16** describe later changes in the
+source tree. They are not in that APK, even though the source still reports the same version.
+
 ## In short
 
 - The phone talks only to your server, and only over SSH. The opencode API is reached through
@@ -19,7 +22,8 @@ who gets hold of your phone, your server or your ntfy topic can do. Setup is des
   connection.
 - Passwords, private keys, key passphrases and the ntfy settings are encrypted on the phone with
   a key held in the Android Keystore, and nothing the app stores goes into a backup.
-- Notifications travel from your server through ntfy and carry fixed text only.
+- Agent notifications travel from your server through ntfy and carry fixed text only. The phone
+  also shows local connection and file transfer notifications.
 - There is no analytics, crash reporting, advertising or tracking of any kind.
 
 ## Threat model
@@ -62,6 +66,8 @@ Everything lives in the app's private storage, which other apps cannot read.
 | Approved host keys: host, port, SHA-256 fingerprint | DataStore file |
 | SSH key list: name, type, fingerprint, public key | DataStore file; it holds references to the private keys, never the keys |
 | Recent folders per server, and settings (language, theme, file size limit) | DataStore files |
+| Usage guide finished or skipped (`guideSeen`), first preview notice accepted (`previewNoticeAccepted`) | Two DataStore flags, both initially false |
+| Notification permission already requested (`keepalive_notifications_asked`), deliberate disconnect (`restore_disconnected`) | Markers in the no-backup folder |
 
 **Secrets.** Each secret is encrypted with AES-256-GCM using [Tink](https://developers.google.com/tink).
 The Tink keyset is itself encrypted with an AES-256-GCM key that lives in the Android Keystore
@@ -75,11 +81,38 @@ keys never reach a backup.
 
 **No copies of your work.** The app does not save your code, sessions or conversations on disk;
 it loads them from the server when it shows them. A file you download goes only where you choose
-in the system file picker.
+in the system file picker. Text you copy from chat goes to the Android clipboard.
 
-**Deleting.** **Settings**, **Delete all data** erases every server, key, password and setting,
-the ntfy topic included. Uninstalling the app does the same. Neither removes anything from your
-servers; see [INSTALL.md](INSTALL.md#removing-everything).
+**Screen capture (P16).** `MainActivity` sets `FLAG_SECURE` on its window. Android blocks
+screenshots and recording of that window and hides its contents in Recents. This does not
+protect copied text, notifications or an unlocked phone in someone else's hands.
+
+### Deleting local data
+
+Confirming **Settings → Delete all data** disconnects SSH before `deleteAllData()` clears
+secrets (including ntfy settings), profiles, approved host keys, the SSH key list, recent
+folders and preferences. Both guide and preview flags reset. The app does not erase completed
+downloads, the system clipboard, subscriptions in ntfy or anything on your servers. Remove the
+server helper first; see [INSTALL.md](INSTALL.md#removing-everything).
+
+**P16** extends this cleanup beyond v0.2.0:
+
+- Secrets come first. The app drops the cached Tink primitive and attempts to delete the Android
+  Keystore master key before touching the encrypted keyset, leftover `keyset*.tmp` files or
+  secret entries. Even an unreadable secrets directory cannot skip the key deletion attempt.
+- It clears the skill and registry caches, the app cache and the notification prompt marker.
+  It removes the disconnect marker only after storage was cleared successfully, so a restored
+  screen cannot automatically reconnect to a leftover profile after a storage failure.
+- It cancels and clears the transfer queue and waits for cleanup before releasing persisted
+  Storage Access Framework (SAF) URI permissions. A timeout counts as a failure.
+- Even with no preview open, it removes and flushes cookies, clears WebView storage and HTTP
+  cache, SSL decisions, saved HTTP authentication and form data. It waits for deletion callbacks;
+  older WebViews only allow checking that no storage origins remain, not that every file is gone.
+- If a step fails, other cleanup steps still run where possible. Deletion can be partial: retry
+  it if the app reports an error. If preferences were cleared, the app tries to restore the system
+  language even on partial failure. Only full success resets navigation and opens the usage guide
+  immediately. Notification taps during recovery wait until the guide closes and the server list
+  is back. The preview notice returns the next time you open the preview.
 
 ## What goes over the network
 
@@ -207,10 +240,11 @@ The preview's WebView is the only WebView in the app, and it is isolated from th
 - **No credentials.** The WebView never sees your SSH keys, passwords or ntfy settings. HTTP
   authentication requests, client certificate requests and pages with TLS errors are cancelled.
   Form data and passwords are not saved, and the autofill service is not offered the page.
-- **Nothing kept.** The page may use cookies and web storage while the preview is open. Closing
+- **On normal close.** The page may use cookies and web storage while the preview is open. Closing
   the preview clears its cookies, web storage, HTTP cache, history, form data and saved HTTP
   authentication, and destroys the WebView. Rotating the phone keeps the page; leaving the
-  screen does not.
+  screen does not. **P16** also clears browsing data before loading a new preview, in case
+  Android killed the previous process before cleanup.
 - **No debugging in releases.** The WebView can be debugged remotely only in a debug build of the
   app.
 
@@ -219,10 +253,14 @@ The preview's WebView is the only WebView in the app, and it is isolated from th
 The preview origin is `http://127.0.0.1:<bridge port>`. Everything the page loads must come from
 it:
 
-- **Refused in the WebView.** Every request the WebView makes is checked before it leaves. One
-  that is not on the preview origin, and is not `data:`, `about:blank`, `about:srcdoc` or a `blob:`
-  made on the origin, gets an empty 403 and is listed in the console as refused; the phone never
-  fetches it. Another port on the phone's loopback is off the origin too.
+- **Refused in the WebView.** The WebView checks intercepted requests against the preview origin.
+  It also allows `data:`, `about:blank`, `about:srcdoc` and `blob:` URLs made on the origin.
+  Other requests get an empty 403 and appear in the console as refused. Another port on the
+  phone's loopback is off the origin too.
+- **Service Workers (P16).** The process-wide `ServiceWorkerController` disables file and content
+  access. Worker requests use the same origin check as the active preview and get an empty 403
+  off-origin or without an active origin. Closing the owning preview blocks worker network loads.
+  If the WebView cannot install these controls, the preview does not open.
 - **An added `Content-Security-Policy`.** The bridge adds a policy to every response it relays
   and to its own answers. The WebView does not check a redirected sub-resource again, so this
   policy is what stops a redirect that leaves the origin:
@@ -234,7 +272,12 @@ it:
     `EventSource` and the hot reload WebSocket stay on it.
   - `form-action` allows only the origin.
 
-  The page's own policy, if it has one, is passed on unchanged and applies as well.
+  The page's own policy also applies. In v0.2.0 it passes through unchanged.
+- **Response headers (P16).** To prevent background reports, speculative requests and unwanted
+  changes to stored data, the bridge strips `Reporting-Endpoints`, `Report-To`, `NEL`, `Link`,
+  `Speculation-Rules`, `Clear-Site-Data` and `Content-Security-Policy-Report-Only`. It removes
+  `report-uri` and `report-to` from the server's `Content-Security-Policy`, retaining the other
+  directives and its own policy. It also drops `103 Early Hints`.
 - **Addresses on the server.** The dev server sees requests addressed to `localhost`, as from a
   browser on the server, and its redirects to its own `localhost` address are mapped back to the
   preview origin.
@@ -246,6 +289,10 @@ A link that leaves the preview origin is never loaded in the WebView. If it is a
 your browser only after you confirm. A frame that tries to leave the origin is refused without a
 dialog, and every other kind of address (`file:`, `content:`, `intent:`, `javascript:` and the
 rest) is refused.
+
+**P16** requires a user gesture for an external preview link. A second request cannot replace
+the address awaiting confirmation. Confirmed Markdown links, like preview links, use Android's
+`CATEGORY_BROWSABLE`.
 
 ### A hostile page on your server
 
@@ -268,7 +315,6 @@ It cannot:
 - read or change anything in the app: your servers, keys, passwords, chats or settings;
 - read files on the phone, use the camera, microphone or location, download files or open
   windows;
-- keep anything on the phone after you close the preview;
 - run commands on your server through the app.
 
 The bridge's secret guards the bridge against other apps, not against the page, which is the
@@ -286,6 +332,8 @@ could reach nothing beyond what it already reaches.
 
 ### Known limits
 
+- v0.2.0 lacks the P16 worker and response header checks above. Do not rely on the page's
+  request checks alone to prevent all network traffic. Preview only trusted projects.
 - The WebView cannot be built or tested without the Android SDK. The bridge, its secret check,
   the added policy and the address rules are covered by tests that run on any computer; the
   WebView's own behaviour, such as its settings, the refused requests and the data cleared on
@@ -313,12 +361,32 @@ could reach nothing beyond what it already reaches.
 
 ## Notifications
 
+### Local Android notifications
+
+Two non-exported foreground services run on the phone. Neither sends notifications to ntfy.
+On Android 13 or newer, denying notification permission hides them from the notification drawer
+but does not stop the services.
+
+- `KeepAliveService` (`specialUse`) helps keep SSH connected in the background. Its silent
+  notification shows connection status and **Disconnect**, never the server address or user name.
+  After process death Android can restore the profile ID from activity state. The app tries to
+  reconnect unless you disconnected deliberately; if it cannot, it returns to the server list.
+- `TransferService` (`dataSync`) runs while transfers are pending. Its private notification can
+  show a file name, progress and a cancel action, but no directory path. Android can show a
+  generic public version on the lock screen. The service stops when the queue is idle.
+
+### Agent notifications through ntfy
+
 - **Fixed text.** The service sends one of four fixed notices ("Answer needed", "Permission
   needed", "Session finished", "Session failed") and a fixed test notice. Nothing from your
   sessions, such as titles, paths, code or AI output, is put in a notification.
 - **A secret topic.** The topic is drawn on the phone from a secure random source, at least 128
-  bits, and is never logged or shown in full. The app hands it to the ntfy app through a
-  subscription link.
+  bits, and is never logged or shown in full by Phopencode. In v0.2.0 the app passes the topic
+  to Android's handler for `ntfy://` links. Another app could claim that scheme.
+- **Sharing the topic (P16).** The app asks before sharing and targets only the package
+  `io.heckel.ntfy`. A package name does not verify who signed the installed app. Confirm only
+  if you trust it. If opening it fails, the app offers ntfy's public download page without the
+  topic; it does not retry with another handler.
 - **Settings on the server.** The service's settings file, `~/.config/phopencode/notifyd.json`,
   holds the opencode address and password and the ntfy server and topic. It is written over SFTP
   with mode 0600, never passed on a command line or in an environment variable, and the service

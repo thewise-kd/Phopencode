@@ -16,4 +16,6 @@ Do not put real server addresses, keys, passwords or other secrets in a report. 
 
 ## Supported versions
 
-There are no releases yet. Reports against the latest commit on the default branch are welcome.
+The supported version is the latest published release, [v0.2.0](https://github.com/thewise-kd/Phopencode/releases/tag/v0.2.0).
+Reports against the latest commit on the default branch are also welcome. For a source build,
+include the commit ID: it may contain security changes made after the release.

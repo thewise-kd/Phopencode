@@ -9,6 +9,7 @@ String resources, in every `src/<set>/res/` that is not a test source set:
   `values-tr/`; an empty `strings_*.xml` stub needs one too,
 - the two files hold the same keys, except `translatable="false"` keys, which
   live in `values/` only,
+- format arguments match in both languages, per string, quantity or array item,
 - keys of `strings_<f>_<screen>.xml` start with `<f>_<screen>_`. A plain
   `strings.xml` has no prefix to follow, it is the module-level file.
 
@@ -44,7 +45,17 @@ COMPOSE_PACKAGES = (
     ["androidx", ".", "navigation", ".", "compose", "."],
 )
 ALLOW_COMMENT = re.compile(r"strings-ok:\s*\S")
-FORMAT_SPECIFIER = re.compile(r"%(?:\d+\$)?[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z%]")
+FORMAT_SPECIFIER = re.compile(
+    r"%(?:(\d+)\$)?([-#+ 0,(<]*\d*(?:\.\d+)?)([tT][HIklMSLNpzZsQBbhAaCYyjmdeRTrDFc]|[bBhHsScCdoxXeEfgGaA%n])"
+)
+RESOURCE_ESCAPE = re.compile(r"\\(?:\\|u([0-9a-fA-F]{4}))")
+INDEXED_FORMAT = re.compile(r'%\d+\$')
+NUMBER_PERCENT = re.compile(r'\b\d+%')
+PERCENTAGE_PAIR = re.compile(r'% *[-xX] *\d+(?:[.,]\d+)?%')
+SYMBOLIC_PERCENT = re.compile(r'\b[A-Za-z]% of\b')
+BIG_INTEGER_BASES = ('o', 'x', 'X')
+INTEGRAL_CONVERSIONS = ('d',) + BIG_INTEGER_BASES
+SIGNED_CONVERSIONS = INTEGRAL_CONVERSIONS + ('e', 'E', 'f', 'g', 'G', 'a', 'A')
 
 # The argument index that holds user-visible text in calls that take it by position.
 POSITIONAL_TEXT = {
@@ -85,7 +96,7 @@ OPERATORS = (
     "&&", "||",
 )
 
-Resource = namedtuple("Resource", "element name line translatable")
+Resource = namedtuple("Resource", "element name line translatable formats")
 
 
 class Token(namedtuple("Token", "kind text line")):
@@ -135,6 +146,96 @@ def is_shipped(relative_parts):
 # String resources
 
 
+def first_unclosed_parenthesis(text):
+    """Ignore stray closing delimiters such as list markers, but respect enclosing groups."""
+    openings = []
+    for position, char in enumerate(text):
+        if char == '(':
+            openings.append(position)
+        elif char == ')' and openings:
+            openings.pop()
+    return openings[0] if openings else len(text)
+
+
+def percentage_prose(match, after_number, unclosed):
+    """Distinguish a literal percentage from an implicit numeric space flag."""
+    text = match.string
+    # Preserve width-qualified percent escapes such as %-3%.
+    if match[3] == '%' and ' ' not in match[2]:
+        return False
+    # Apply the same prose test at the second percent of a dimension or range.
+    pair = after_number and PERCENTAGE_PAIR.match(text, match.start())
+    if pair:
+        match = FORMAT_SPECIFIER.match(text, pair.end() - 1)
+        if not match:
+            return True
+    explicit, flags, conversion = match.groups()
+    if explicit or not text[match.end():match.end() + 1].isalpha():
+        return False
+    if flags == ' (':
+        return after_number and match.end() < unclosed
+    if flags != ' ':
+        return False
+    # Keep "100% done", "% of total" and "N% of total" literal, but count "% dms".
+    if after_number or conversion not in BIG_INTEGER_BASES:
+        return after_number
+    return (not match.start() or not text[match.start() - 1].isalnum()
+            or SYMBOLIC_PERCENT.match(text, match.start() - 1) is not None)
+
+
+def format_arguments(text):
+    """Resolve Java Formatter's independent implicit, explicit and previous argument indices."""
+    arguments = []
+    invalid_escape = False
+    implicit, previous = 0, '0'
+    # A digit ending a label like CPU0 isn't a percentage number.
+    percentages = {m.end() - 1 for m in NUMBER_PERCENT.finditer(text)}
+    unclosed = first_unclosed_parenthesis(text)
+    for match in FORMAT_SPECIFIER.finditer(text):
+        explicit, flags, conversion = match.groups()
+        if percentage_prose(match, match.start() in percentages, unclosed):
+            invalid_escape = True
+            continue
+        # An index, width or precision rules out prose such as "% saved".
+        if ' ' in flags and conversion not in SIGNED_CONVERSIONS:
+            if explicit or any(char.isdigit() for char in flags):
+                return None
+            invalid_escape = True
+            continue
+        if conversion in SIGNED_CONVERSIONS and '+' in flags and ' ' in flags:
+            return None
+        if conversion in INTEGRAL_CONVERSIONS and '.' in flags:
+            return None
+        if conversion in ('%', 'n'):
+            if flags and (conversion == 'n' or not re.fullmatch(r'-?[1-9]\d*', flags)):
+                if explicit:
+                    return None
+                invalid_escape = True
+            continue
+        if '<' not in flags:
+            if not explicit:
+                implicit += 1
+            previous = explicit or str(implicit)
+        arguments.append((previous, flags.replace('<', ''), conversion))
+    # Plain prose may contain a percent. Once arguments are used every % must parse.
+    remaining = FORMAT_SPECIFIER.sub(' ', text)
+    if (arguments and (invalid_escape or '%' in remaining)) or INDEXED_FORMAT.search(remaining):
+        return None
+    return sorted(arguments)
+
+
+def formats_match(english, turkish):
+    # An explicit index in either translation establishes a runtime contract
+    # even with formatted="false". Compare both using the same indexing rules.
+    if not english[1] and not turkish[1]:
+        # Consume complete tokens: the percent in %-3% may precede another %.
+        if not any(any(m[1] for m in FORMAT_SPECIFIER.finditer(text))
+                   or INDEXED_FORMAT.search(FORMAT_SPECIFIER.sub(' ', text)) for text, _ in (english, turkish)):
+            return True
+    en, tr = format_arguments(english[0]), format_arguments(turkish[0])
+    return en is not None and en == tr
+
+
 def parse_resources(path):
     """Returns (resources, None), or (None, (line, message)) for a broken file.
 
@@ -143,23 +244,46 @@ def parse_resources(path):
     found = []
     depth = 0
     is_resources = False
+    current = None
+    formatted = False
+    item = None
+    chunks = []
     parser = xml.parsers.expat.ParserCreate()
 
     def start(name, attributes):
-        nonlocal depth, is_resources
+        nonlocal depth, is_resources, current, item, formatted
         if depth == 0:
             is_resources = name == "resources"
         elif depth == 1 and is_resources and name in STRING_ELEMENTS and "name" in attributes:
             translatable = attributes.get("translatable", "true") != "false"
-            found.append(Resource(name, attributes["name"], parser.CurrentLineNumber, translatable))
+            formatted = attributes.get("formatted", "true") != "false"
+            current = Resource(name, attributes["name"], parser.CurrentLineNumber, translatable, {})
+            found.append(current)
+            if name == 'string':
+                item = 0
+        elif depth == 2 and current and current.element != 'string' and name == 'item':
+            item = attributes.get('quantity', len(current.formats))
         depth += 1
 
+    def characters(data):
+        if item is not None:
+            chunks.append(data)
+
     def end(_name):
-        nonlocal depth
+        nonlocal depth, current, item
         depth -= 1
+        if current and item is not None and depth == (1 if current.element == 'string' else 2):
+            # Android interprets Unicode escapes after XML parsing; a doubled slash is literal.
+            decoded = RESOURCE_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else '\\', ''.join(chunks))
+            current.formats[item] = (decoded, formatted)
+            chunks.clear()
+            item = None
+        if depth == 1:
+            current = None
 
     parser.StartElementHandler = start
     parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
     try:
         parser.Parse(path.read_bytes(), True)
     except xml.parsers.expat.ExpatError as error:
@@ -236,6 +360,16 @@ def check_pair(file_name, english, turkish, english_name, turkish_name, problems
             problems.append(
                 (turkish_name, resource.line, f'key {resource.name} is translatable="false" in {ENGLISH}/')
             )
+        else:
+            for key in resource.formats.keys() | counterpart.formats.keys():
+                # Android falls back to 'other' for an absent plural quantity. Arrays
+                # have integer positions only, so a missing item has no arguments.
+                en = counterpart.formats.get(key, counterpart.formats.get('other', ('', False)))
+                tr = resource.formats.get(key, resource.formats.get('other', ('', False)))
+                if not formats_match(en, tr):
+                    problems.append((turkish_name, resource.line,
+                                     f"invalid or mismatched format specifiers for {resource.name}"))
+                    break
 
 
 def check_res_directory(res, root, problems):
@@ -277,7 +411,7 @@ def check_res_directory(res, root, problems):
 class Tokenizer:
     """Reads Kotlin into identifiers, strings and punctuation.
 
-    A string token's text is its literal part only: templates are dropped and
+    A string token's text is its literal part only: braced templates follow as separate groups and
     escapes decoded, so `"Hi $name\\n"` reads `Hi `. It never raises on broken
     source; an unterminated construct simply ends where the line or file does.
     """
@@ -298,7 +432,8 @@ class Tokenizer:
         self.line += self.source.count("\n", self.position, end)
         self.position = end
 
-    def run(self):
+    def run(self, template=False):
+        depth = 0
         while self.position < len(self.source):
             char = self.peek()
             line = self.line
@@ -308,17 +443,24 @@ class Tokenizer:
                 self.line_comment()
             elif self.source.startswith("/*", self.position):
                 self.block_comment()
-            elif self.source.startswith('"""', self.position):
-                self.tokens.append(Token("string", self.raw_string(), line))
             elif char == '"':
-                self.tokens.append(Token("string", self.plain_string(), line))
+                # Keep the literal in its original argument position. Reading it may
+                # emit groups of template tokens, including nested strings.
+                slot = len(self.tokens)
+                self.tokens.append(None)
+                text = self.raw_string() if self.source.startswith('"""', self.position) else self.plain_string()
+                self.tokens[slot] = Token("string", text, line)
             elif char == "'":
                 self.char_literal()
             elif char == "`":
                 self.tokens.append(Token("name", self.backtick_name(), line))
             elif char.isalnum() or char == "_":
                 self.tokens.append(Token("id", self.word(), line))
+            elif template and char == '}' and not depth:
+                self.advance()
+                break
             else:
+                depth += (char == '{') - (char == '}')
                 self.tokens.append(Token("op", self.operator(), line))
         return self.tokens, self.comments
 
@@ -376,21 +518,12 @@ class Tokenizer:
             self.advance()
 
     def template(self):
-        """Skips `$name` or `${...}`; a lone `$` is literal text and returns False."""
+        """Tokenizes `${...}` and skips `$name`; a lone `$` is literal text."""
         if self.peek(1) == "{":
+            self.tokens.append(Token('op', '${', self.line))
             self.advance(2)
-            depth = 1
-            while self.position < len(self.source) and depth:
-                char = self.peek()
-                if self.source.startswith('"""', self.position):
-                    self.raw_string()
-                elif char == '"':
-                    self.plain_string()
-                elif char == "'":
-                    self.char_literal()
-                else:
-                    depth += (char == "{") - (char == "}")
-                    self.advance()
+            self.run(template=True)
+            self.tokens.append(Token('op', '}$', self.line))
             return True
         if self.peek(1).isalpha() or self.peek(1) == "_":
             self.advance()
@@ -457,6 +590,9 @@ class Frame:
         self.index = 0
         self.argument = None
         self.at_start = True
+        self.template_target = None
+        self.in_template = False
+        self.when_body = False
 
     def grouped(self):
         """Returns the frame of a grouping `(`, which passes text to the same target."""
@@ -464,6 +600,7 @@ class Frame:
         frame.index = self.index
         frame.argument = self.argument
         frame.at_start = False
+        frame.in_template = self.in_template
         return frame
 
 
@@ -555,7 +692,18 @@ def text_target(tokens, index, frame):
     """Returns what the string at `index` is passed to, or None if it is not UI text."""
     before = tokens[index - 1].code if index else ""
     after = tokens[index + 1].code if index + 1 < len(tokens) else ""
-    if before in ("==", "!=") or after in ("==", "!="):
+    # A direct assignment in a conditional block is not its result. Named
+    # arguments of nested calls have their own call frame.
+    if frame.in_template and before == '=':
+        return None
+    if frame.when_body and after == ',':
+        return None
+    if (frame.in_template and after in ('.', '?.') and index + 3 < len(tokens)
+            and tokens[index + 2].code == 'equals' and tokens[index + 3].code == '('):
+        return None
+    if before in ("==", "!=", "in") or after in ("==", "!=", "in", "->"):
+        return None
+    if after == '!' and index + 2 < len(tokens) and tokens[index + 2].code == 'in':
         return None
     if frame.bracket == "{":
         if (
@@ -581,9 +729,36 @@ def text_target(tokens, index, frame):
     return None
 
 
+def conditional_block(tokens, index):
+    """Return the keyword of an if/when block, or None for a trailing lambda."""
+    if tokens[index - 1].code in ('else', 'when', '->'):
+        return tokens[index - 1].code
+    if tokens[index - 1].code != ')':
+        return None
+    depth = 0
+    for i in range(index - 1, 0, -1):
+        depth += (tokens[i].code == ')') - (tokens[i].code == '(')
+        if not depth:
+            owner = tokens[i - 1].code
+            return owner if owner in ('if', 'when') else None
+    return None
+
+
 def open_frame(tokens, index, enclosing):
     bracket = tokens[index].code
     previous = tokens[index - 1] if index else None
+    if bracket == '${':
+        frame = enclosing.grouped()
+        frame.in_template = True
+        if enclosing.bracket == '{':
+            frame.argument = enclosing.template_target
+        return frame
+    if bracket == '{' and enclosing.in_template:
+        kind = conditional_block(tokens, index)
+        if kind:
+            frame = enclosing.grouped()
+            frame.when_body = kind == 'when'
+            return frame
     if (
         bracket == "("
         and enclosing.bracket == "("
@@ -639,8 +814,9 @@ def find_hard_coded_text(source):
         frame = stack[-1]
         if token.kind == "string":
             frame.at_start = False
+            frame.template_target = text_target(tokens, index, frame)
             if has_words(token.text):
-                target = text_target(tokens, index, frame)
+                target = frame.template_target
                 if target and not ALLOW_COMMENT.search(comments.get(token.line, "")):
                     found.append(
                         (
@@ -649,13 +825,13 @@ def find_hard_coded_text(source):
                             "or `// strings-ok: <reason>` if it is never translated",
                         )
                     )
-        elif token.code in ("(", "[", "{"):
+        elif token.code in ("(", "[", "{", "${"):
             frame.at_start = False
             stack.append(open_frame(tokens, index, frame))
-        elif token.code in (")", "]", "}"):
+        elif token.code in (")", "]", "}", "}$"):
             if len(stack) > 1:
                 stack.pop()
-        elif token.code == "," and frame.bracket == "(":
+        elif token.code == "," and frame.bracket == "(" and not frame.when_body:
             frame.index += 1
             frame.argument = None
             frame.at_start = True

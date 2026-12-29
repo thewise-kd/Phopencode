@@ -3,7 +3,7 @@
 `.github/workflows/release.yml`, started by hand on a `v*` tag, turns that tag into a GitHub
 Release that carries the signed APK and its SHA-256. It builds `:app:assembleRelease` (R8, no
 signing config in Gradle), aligns the APK with `zipalign`, signs it with `apksigner` using the key
-from the repository's secrets, verifies it, and attaches `Phopencode-v<version>.apk` and
+from the protected `release` environment, verifies it, and attaches `Phopencode-v<version>.apk` and
 `Phopencode-v<version>.apk.sha256` to the release of that tag.
 
 GitHub Actions costs money, so for now no workflow starts on its own: pushing a `v*` tag no
@@ -64,7 +64,20 @@ it is signed with the same key as the installed app.
 - If the key leaks, anyone can sign an APK that installs as an update. Rotate it (see
   `apksigner rotate`) and tell users.
 
-## 3. Add the four repository secrets
+## 3. Protect the release environment and add the signing material
+
+Before the next release, the repository owner must configure GitHub manually:
+
+1. In **Settings → Environments**, create `release`. Under deployment branches and tags,
+   allow only selected **tags** matching `v*`, no branches. Configure required reviewers,
+   prevent self-review and disable administrator bypass. Restrict creation, changes and deletion
+   of release tags to trusted maintainers with a tag ruleset.
+2. In that environment's **Environment variables**, add `RELEASE_CERT_SHA256`. Copy the SHA-256
+   certificate fingerprint from the trusted local `keytool` output in step 1, removing colons
+   and spaces (exactly 64 hex digits, either case). Do not derive it from the build under review.
+3. Store the four secrets below as **Environment secrets** in `release` only. Remove any
+   repository-level copies and any organization-level access to the same values, so another
+   workflow cannot use them without approval.
 
 Encode the keystore as base64 on one line, next to the keystore and readable only by you:
 
@@ -80,15 +93,14 @@ need no checkout; replace `<owner>/<repo>` with this repository. Each command re
 from a file or a prompt, so it never lands in your shell history:
 
 ```sh
-gh secret set RELEASE_KEYSTORE_BASE64 --repo <owner>/<repo> \
+gh secret set RELEASE_KEYSTORE_BASE64 --env release --repo '<owner>/<repo>' \
   < ~/phopencode-signing/phopencode-release.jks.b64
-gh secret set RELEASE_KEYSTORE_PASSWORD --repo <owner>/<repo>   # paste at the prompt
-gh secret set RELEASE_KEY_ALIAS --repo <owner>/<repo>           # for example: phopencode
-gh secret set RELEASE_KEY_PASSWORD --repo <owner>/<repo>        # paste at the prompt
+gh secret set RELEASE_KEYSTORE_PASSWORD --env release --repo '<owner>/<repo>'   # paste at the prompt
+gh secret set RELEASE_KEY_ALIAS --env release --repo '<owner>/<repo>'           # for example: phopencode
+gh secret set RELEASE_KEY_PASSWORD --env release --repo '<owner>/<repo>'        # paste at the prompt
 ```
 
-Or in the web UI: the repository's Settings, Secrets and variables, Actions, New repository
-secret, once per name:
+Or in **Settings → Environments → release → Add environment secret**, once per name:
 
 | Secret | Value |
 | --- | --- |
@@ -109,8 +121,8 @@ When a secret is missing, the workflow fails with the name of that secret and pr
 ## 4. Cut a release
 
 1. Set `versionName` (and raise `versionCode`) in `app/build.gradle.kts` and update
-   `CHANGELOG.md`; commit and push to `master`.
-2. Tag that commit with `v` followed by exactly the `versionName`, and push the tag:
+   `CHANGELOG.md` through the normal review and merge process.
+2. Tag the reviewed release commit with `v` followed by exactly the `versionName`, and push the tag:
 
    ```sh
    git tag -a v0.1.0 -m "v0.1.0"
@@ -120,21 +132,22 @@ When a secret is missing, the workflow fails with the name of that secret and pr
 3. Pushing the tag starts nothing. Start the Release workflow by hand on that tag:
 
    ```sh
-   gh workflow run release.yml --ref v0.1.0 --repo <owner>/<repo>
-   gh run list --workflow release.yml --repo <owner>/<repo>   # follow the run
+    gh workflow run release.yml --ref v0.1.0 --repo '<owner>/<repo>'
+    gh run list --workflow release.yml --repo '<owner>/<repo>'   # follow the run
    ```
 
    Or on the Actions page: choose Release, then Run workflow, and pick the tag `v0.1.0` (not a
    branch) under "Use workflow from". Started on a branch, the jobs are skipped.
-4. The workflow stops when the tag does not match the `versionName` of the built APK, so a
-   mistyped tag publishes nothing. A tag with a suffix, such as `v0.2.0-rc.1`, is published as a
-   pre-release.
-5. When it finishes, the release page of the tag lists `Phopencode-v0.1.0.apk` and
-   `Phopencode-v0.1.0.apk.sha256`. Starting the workflow again on the same tag replaces the
-   files.
+4. A required reviewer must check the tag, commit, build scripts and workflow before approving
+   the deployment to `release`. The job runs boundary, string and full-history audit checks and
+   checks `versionName` against the tag before signing. Only a single signer matching
+   `RELEASE_CERT_SHA256` passes verification; a debug key fails even if pinned.
+5. The publishing job requires exactly `Phopencode-v0.1.0.apk` and `Phopencode-v0.1.0.apk.sha256`,
+   verifies the checksum file against the digest from the signing job and checks the APK itself.
+   Tags with a suffix such as `v0.2.0-rc.1` become pre-releases.
 
-The workflow never creates or moves tags. To redo a release after fixing the code, delete the
-release and the tag on GitHub and locally, then tag again.
+The workflow never creates or moves tags and refuses to overwrite an existing release. Inspect
+any partial release before retrying. For a code fix, publish a new version with a new tag.
 
 ## 5. Verify a downloaded APK
 

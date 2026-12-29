@@ -27,7 +27,7 @@ WRAPPERS = {
     "setsid", "stdbuf", "sudo", "timeout", "watch", "xargs",
 }
 GIT_VALUE_OPTIONS = {
-    "-c", "--attr-source", "--config-env", "--exec-path", "--git-dir",
+    "--attr-source", "--config-env", "--exec-path", "--git-dir",
     "--namespace", "--work-tree",
 }
 LOW_LEVEL_PUSH_COMMANDS = {"send-pack", "http-push"}
@@ -63,6 +63,7 @@ SECRET_NAME = re.compile(
     (?!\.env\.(example|sample|template)$)
     ( .*\.env | \.env\..+
     | local\.properties | (key|keystore|secrets?)\.properties
+    | notifyd\.json | google-services\.json
     | .+\.(jks|keystore|bks|p12|pfx|pem|key|ppk)
     | id_(rsa|dsa|ecdsa|ed25519)[\w-]*
     )
@@ -310,29 +311,34 @@ def commands_in(source, environment=None):
 
 
 def split_git(words):
-    """Returns the -C directories, a location override or None, the subcommand and its arguments."""
+    """Read global options once, including attached -Cdir and -cname=value forms."""
     directories = []
     override = None
+    push_override = False
     index = 1
     while index < len(words) and words[index].startswith("-"):
         option = words[index].partition("=")[0]
         if option in GIT_LOCATION_OPTIONS:
             override = f"`{option}`"
-        if words[index] == "-C":
-            directories.extend(words[index + 1 : index + 2])
-            index += 2
-        elif words[index] == "-c":
-            value = (words[index + 1 : index + 2] or [""])[0]
-            if "$" in value or LOCATION_CONFIG.match(value):
-                override = f"`-c {value}`"
-            index += 2
+        if words[index].startswith(("-C", "-c")):
+            flag, value = words[index][:2], words[index][2:]
+            index += 1
+            if not value and index < len(words):
+                value = words[index]
+                index += 1
+            if flag == "-C":
+                directories.append(value)
+            elif "$" in value or LOCATION_CONFIG.match(value):
+                override = "a location or computed `-c` option"
+            elif PUSH_CONFIG_OVERRIDE.match(value):
+                push_override = True
         elif words[index] in GIT_VALUE_OPTIONS:
             index += 2
         else:
             index += 1
     if index >= len(words):
-        return directories, override, None, []
-    return directories, override, words[index], words[index + 1 :]
+        return directories, override, None, [], push_override
+    return directories, override, words[index], words[index + 1 :], push_override
 
 
 def is_secret_path(path):
@@ -358,11 +364,28 @@ def run_git(directory, *arguments):
 
 def check_add(directory, arguments):
     """Blocks secrets and returns the paths this git add would stage."""
+    for index, option in enumerate(arguments):
+        if option == "--":
+            break
+        # The hook sees the tool event on stdin, not the pathspec stream Git will read.
+        name, equals, value = option.partition("=")
+        if name.startswith("--") and "--pathspec-from-file".startswith(name):
+            if not equals and index + 1 < len(arguments):
+                value = arguments[index + 1]
+            source = os.path.join(directory, value)
+            if (value == "-" or os.path.islink(source) or not os.path.isfile(source)
+                    or os.path.realpath(source).startswith(("/proc/", "/dev/"))):
+                deny("cannot check this git add pathspec; use a regular file.")
+        # Git accepts abbreviated long options. The probe must never update the index.
+        if option.startswith("--no-") and "--no-dry-run".startswith(option):
+            deny("cannot cancel `git add --dry-run` during the staging check.")
     named = [argument for argument in arguments if not argument.startswith("-")]
     for path in named:
         if is_secret_path(path):
             deny(f"`git add` names the secret file {path}.")
-    output = run_git(directory, "add", "--dry-run", *arguments) or b""
+    output = run_git(directory, "add", "--dry-run", *arguments)
+    if output is None:
+        deny("`git add --dry-run` failed; cannot verify the files to be staged.")
     paths = []
     for line in os.fsdecode(output).splitlines():
         match = re.fullmatch(r"add '(.*)'", line)
@@ -478,27 +501,6 @@ def is_local_tag(directory, name):
     return run_git(directory, "show-ref", "--verify", "--quiet", f"refs/tags/{name}") is not None
 
 
-def has_push_config_override(words):
-    """Detects `-c push.*` or `-c remote.*` options before the git subcommand."""
-    index = 1
-    while index < len(words) and words[index].startswith("-"):
-        if words[index] == "-c":
-            value = (words[index + 1 : index + 2] or [""])[0]
-            if PUSH_CONFIG_OVERRIDE.match(value):
-                return value
-            index += 2
-        elif words[index].startswith("-c") and len(words[index]) > 2:
-            value = words[index][2:]
-            if PUSH_CONFIG_OVERRIDE.match(value):
-                return value
-            index += 1
-        elif words[index] in GIT_VALUE_OPTIONS:
-            index += 2
-        else:
-            index += 1
-    return None
-
-
 def check_push_refspec(directory, refspec, cur_branch):
     if refspec == "tag":
         deny("pushing tags with git push is not allowed.")
@@ -530,13 +532,12 @@ def check_push_refspec(directory, refspec, cur_branch):
         deny(f"git push to `{branch_name}` is blocked. Push a feature or PR branch instead.")
 
 
-def check_push(directory, words, arguments):
+def check_push(directory, push_override, arguments):
     """Allows non-force pushes to non-protected feature/PR branches; blocks master/main/development, tags, deletes and force."""
     if "$" in directory:
         deny(f"cannot verify git push target: {directory} is computed at runtime. Spell it out.")
-    override = has_push_config_override(words)
-    if override:
-        deny(f"git push with `-c {override}` is not allowed.")
+    if push_override:
+        deny("git push with a push or remote `-c` override is not allowed.")
     positional = []
     index = 0
     end_of_options = False
@@ -590,7 +591,7 @@ def check_push(directory, words, arguments):
 
 
 def check_git(words, directory, pending_paths):
-    directories, _, subcommand, arguments = split_git(words)
+    directories, _, subcommand, arguments, push_override = split_git(words)
     for path in directories:
         directory = os.path.join(directory, os.path.expanduser(path))
     if subcommand is None:
@@ -603,7 +604,7 @@ def check_git(words, directory, pending_paths):
     if "alias." in command_text and "push" in command_text:
         deny("a git alias that pushes cannot be verified. Use `git push` on a feature or PR branch directly.")
     if subcommand == "push":
-        check_push(directory, words, arguments)
+        check_push(directory, push_override, arguments)
     elif subcommand == "add":
         pending_paths.extend(check_add(directory, arguments))
     elif subcommand == "commit":
