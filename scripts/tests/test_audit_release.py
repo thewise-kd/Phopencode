@@ -4,6 +4,7 @@ Every fake secret, address and SDK name is assembled at runtime and written only
 directories: this file is in the public repository, in check_boundaries' scan and in the audit's
 own history scan.
 """
+import hashlib
 import importlib.util
 import subprocess
 import sys
@@ -1601,6 +1602,22 @@ class PortKnockNetworkRules(AuditCase):
                     source += "\nprivate fun handOff(value: Closeable) = println(value)\n"
                 self.track(PORT_KNOCKER, source)
                 self.assert_problem(PORT_KNOCKER, "D10")
+
+    def test_matching_knocker_pin_still_checks_inbound_and_unreviewed_outbound_calls(self):
+        audit = load_audit()
+        source = self.source.replace(
+            "socket.send(DatagramPacket(ByteArray(0), 0, target))",
+            "val packet = DatagramPacket(ByteArray(1), 1, target)\n"
+            "                        socket.receive(packet)\n"
+            "                        socket.send(packet)",
+        )
+        path = self.track(PORT_KNOCKER, source)
+        audit.PORT_KNOCKER_SHA256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        problems = "\n".join(audit.audit_app_network(self.root, [PORT_KNOCKER], set()))
+        self.assertNotIn("source changed", problems)
+        for call, rule in (("socket.receive(packet)", "listening socket"), ("socket.send(packet)", "network API")):
+            line = source.count("\n", 0, source.index(call)) + 1
+            self.assertIn(f"{PORT_KNOCKER}:{line}: {rule}", problems)
 
     def test_knocker_rejects_listeners_and_non_ephemeral_or_inbound_udp(self):
         samples = (

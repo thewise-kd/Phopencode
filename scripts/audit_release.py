@@ -2114,11 +2114,10 @@ def audit_preview_bridge(path, code, neighbours=()):
 
 def audit_port_knocker(root, code):
     """D10: allow only the reviewed outbound probes, never a listener or explicit bind."""
-    if hashlib.sha256(read_bytes(root, PORT_KNOCKER) or b"").hexdigest() == PORT_KNOCKER_SHA256:
-        return
-    yield f"{PORT_KNOCKER}: source changed; review D10 outbound probes before updating PORT_KNOCKER_SHA256"
+    if hashlib.sha256(read_bytes(root, PORT_KNOCKER) or b"").hexdigest() != PORT_KNOCKER_SHA256:
+        yield f"{PORT_KNOCKER}: source changed; review D10 outbound probes before updating PORT_KNOCKER_SHA256"
 
-    # Give line-specific diagnostics too. Matching call forms alone cannot prove where
+    # Check socket use even when the pin matches. Matching call forms alone cannot prove where
     # the address came from or how the connected socket is used.
     # Remove only plain imports and the reviewed call forms. Aliases, constructor references
     # and calls with other arguments stay visible, as do calls inside the socket lambdas.
