@@ -6,6 +6,7 @@ import io.github.thewisekd.phopencode.core.api.FsApi
 import io.github.thewisekd.phopencode.core.api.OpencodeClient
 import io.github.thewisekd.phopencode.core.api.ServerEvent
 import io.github.thewisekd.phopencode.core.api.ServerInfo
+import io.github.thewisekd.phopencode.core.model.PortKnockConfig
 import io.github.thewisekd.phopencode.core.model.SecretRef
 import io.github.thewisekd.phopencode.core.model.ServerProfile
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
@@ -22,6 +23,7 @@ import io.github.thewisekd.phopencode.core.storage_api.HostKeyCheck
 import io.github.thewisekd.phopencode.core.storage_api.HostKeyFingerprint
 import io.github.thewisekd.phopencode.core.storage_api.HostKeyUpdate
 import io.github.thewisekd.phopencode.core.storage_api.KnownHostsStore
+import io.github.thewisekd.phopencode.core.storage_api.PortKnockCodec
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import java.io.IOException
@@ -192,6 +194,9 @@ class ConnectionManager(
      * meanwhile starts only after it, and [disconnect] and [close] wait for the run that writes.
      */
     private var storeWrite: CompletableDeferred<Unit>? = null
+
+    /** Guarded by [lock]. A new login must not open the firewall before an explicit close finishes. */
+    private var closingKnock: Job? = null
 
     /** Completes once the manager is closed and every run has completed. */
     private val fullyClosed = CompletableDeferred<Unit>()
@@ -611,7 +616,8 @@ class ConnectionManager(
 
     /**
      * Ends the connection and returns to [ConnectionState.Idle] once every connection has finished
-     * its cleanup. After [close], it waits for the close to finish instead.
+     * its cleanup. Only this explicit stop requests a configured close knock on the current SSH
+     * session. After [close], it waits for the close to finish instead.
      */
     suspend fun disconnect() {
         var ended: Throwable? = null
@@ -619,9 +625,13 @@ class ConnectionManager(
             if (closed) null else {
                 // The end first, so that a collector woken by the state reads it.
                 ended = recordEnd { ConnectionEndTrace("disconnect() called") }
-                mutableState.value = ConnectionState.Idle
+                current?.requestCloseKnock()
                 current = null
-                runs.toList()
+                // An observer of Idle may synchronously start another connection. It must see the
+                // close claimed, and must not be among the runs this disconnect stops.
+                val stopping = runs.toList()
+                mutableState.value = ConnectionState.Idle
+                stopping
             }
         }
         if (stopping == null) {
@@ -854,6 +864,12 @@ class ConnectionManager(
         /** Guarded by [lock]: the connection published as [ConnectionState.Connected], while it stands. */
         var live: Live? = null
 
+        /** Guarded by [lock]. Eligible from SSH login, even during server and API discovery. */
+        private var closeCandidate: SshSession? = null
+
+        /** Guarded by [lock]. Captured once by [disconnect], before either cleanup can close SSH. */
+        private var requestedKnock: SshSession? = null
+
         val kicks = Channel<Unit>(Channel.CONFLATED)
 
         /** Asks the drop watch to probe the standing connection; see [appForegrounded]. */
@@ -861,12 +877,14 @@ class ConnectionManager(
 
         /** The known-host write under way when this run was made; the run starts after it ends. */
         private val after: CompletableDeferred<Unit>?
+        private val afterKnock: Job?
 
         /** Lazy, so that a [stop] before [start] means it never runs. */
         private val job: Job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 // A connect never reads known hosts while an older run still writes them.
                 after?.await()
+                afterKnock?.join()
                 if (replacement == null || replaceKey(replacement)) execute(profile)
             } finally {
                 // Whatever ended the job, a stop, a stray cancellation or a failure while connected,
@@ -874,13 +892,15 @@ class ConnectionManager(
                 // [ended] publishes: [openSftp] and [withConnection] refuse, and its SFTP clients close.
                 synchronized(lock) { live }?.let(::endLive)
                 releaseAll()
+                finishCloseKnock()
             }
         }
 
         init {
-            after = synchronized(lock) {
+            synchronized(lock) {
                 runs += this
-                storeWrite
+                after = storeWrite
+                afterKnock = closingKnock
             }
             job.invokeOnCompletion { cause ->
                 if (cause != null) ended(cause)
@@ -891,6 +911,33 @@ class ConnectionManager(
         }
 
         suspend fun join() = job.join()
+
+        /** Called under [lock] only on the current run. A lost session is no longer eligible. */
+        fun requestCloseKnock() {
+            val session = closeCandidate ?: return
+            if (job.isActive && session.connected.value) {
+                requestedKnock = session
+                closingKnock = job
+            }
+        }
+
+        /** Part of the run's cleanup, so concurrent stops wait for the same bounded attempt. */
+        private suspend fun finishCloseKnock() {
+            val session = synchronized(lock) {
+                closeCandidate = null
+                requestedKnock
+            } ?: return
+            try {
+                withContext(NonCancellable) { session.knockClose() }
+            } catch (_: Exception) {
+                // Best effort. Neither diagnostics nor the next connection need this failure.
+            } finally {
+                synchronized(lock) {
+                    requestedKnock = null
+                    closingKnock = null
+                }
+            }
+        }
 
         /**
          * The job ended by something other than a normal return. A stop is expected. A cancellation
@@ -1099,7 +1146,10 @@ class ConnectionManager(
          * clients and preview tunnels close, newest first, before its session does.
          */
         private fun endLive(live: Live) {
-            synchronized(lock) { if (this.live === live) this.live = null }
+            synchronized(lock) {
+                if (this.live === live) this.live = null
+                closeCandidate = null
+            }
             live.gone.complete(Unit)
             synchronized(held) {
                 live.ended = true
@@ -1477,8 +1527,20 @@ class ConnectionManager(
                 }
                 throw IllegalStateException("ResolvedServer has no password")
             } catch (failure: Throwable) {
+                synchronized(lock) { closeCandidate = null }
                 release(session)
                 throw failure
+            }
+        }
+
+        private suspend fun readKnock(ref: SecretRef): PortKnockConfig {
+            val value = secrets.readOrNull(ref) ?: throw ConnectionException(ConnectionError.SecretMissing)
+            return value.use {
+                try {
+                    PortKnockCodec.decode(it)
+                } catch (_: IllegalArgumentException) {
+                    throw ConnectionException(ConnectionError.SecretUnreadable)
+                }
             }
         }
 
@@ -1490,9 +1552,19 @@ class ConnectionManager(
             var retried = false
             while (true) {
                 val verifier = Verifier(attempt, profile)
+                val knock = profile.portKnock?.let { readKnock(it) }
+                val ssh = options.ssh.copy(portKnock = knock)
                 val credential = secrets.sshCredential(profile.auth)
                 try {
-                    return hold(connector.connect(target, credential, verifier, options.ssh))
+                    // A replacement takes ownership before it cancels this job. Don't start a
+                    // knock for a superseded profile if a retry or a secret read just woke up.
+                    currentCoroutineContext().ensureActive()
+                    if (synchronized(lock) { current !== this }) throw CancellationException("Connection replaced")
+                    val session = hold(connector.connect(target, credential, verifier, ssh))
+                    if (!knock?.closeSteps.isNullOrEmpty()) {
+                        synchronized(lock) { closeCandidate = session }
+                    }
+                    return session
                 } catch (rejected: SshException.HostKeyRejected) {
                     throw ConnectionException(verifier.reason ?: ConnectionError.HostKeyRejected(rejected.hostKey), rejected)
                 } catch (failure: SshException) {

@@ -400,6 +400,33 @@ class DefaultServerListPresenterTest {
     }
 
     @Test
+    fun `deleting the last server using a port knock secret removes it`() = runTest {
+        val knock = SecretRef("shared-knock")
+        val a = profile("a").copy(portKnock = knock)
+        val b = profile("b").copy(portKnock = knock)
+        profiles.save(a)
+        profiles.save(b)
+        putSecret(knock)
+        val presenter = presenter()
+        runCurrent()
+
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+
+        assertEquals(listOf(b), profiles.list())
+        assertTrue(exists(knock))
+
+        presenter.onIntent(ServerListIntent.RequestDelete(b.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+
+        assertTrue(profiles.list().isEmpty())
+        assertFalse(exists(knock))
+        assertNull(presenter.state.value.error)
+    }
+
+    @Test
     fun `an unreadable secret of the deleted server is removed too`() = runTest {
         val password = SecretRef("a-password")
         val a = profile("a", auth = SshAuth.Password(password))

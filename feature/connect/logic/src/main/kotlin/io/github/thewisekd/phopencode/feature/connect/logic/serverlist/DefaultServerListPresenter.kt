@@ -186,6 +186,6 @@ class DefaultServerListPresenter(
             is SshAuth.Password -> listOf(auth.secretRef)
             is SshAuth.PrivateKey -> listOfNotNull(auth.keyRef, auth.passphraseRef)
         }
-        return authRefs + listOfNotNull(opencodeCredential)
+        return authRefs + listOfNotNull(opencodeCredential, portKnock)
     }
 }
