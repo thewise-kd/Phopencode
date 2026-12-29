@@ -14,6 +14,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonColors
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -53,6 +55,13 @@ private const val DISABLED_ALPHA = 0.38f
 /** The menu's "Live preview" action (P13.16). Kept here, as this task owns only this file of the menu. */
 internal const val ACTIONS_PREVIEW_TAG: String = "actions:preview"
 
+/** The bar is a plain row, so its actions cannot rely on an inherited content color. */
+@Composable
+internal fun topBarActionColors(): IconButtonColors = IconButtonDefaults.iconButtonColors(
+    contentColor = MaterialTheme.colorScheme.primary,
+    disabledContentColor = MaterialTheme.colorScheme.outline,
+)
+
 /**
  * The session's action menu (P7.15), at the end of the chat's top bar. Draws [state] and sends
  * every tap to [onIntent]; what shows next comes only from the state.
@@ -87,10 +96,12 @@ fun SessionActionsMenu(
     buttonModifier: Modifier = Modifier,
 ) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        state.statusRes()?.let { Status(it) }
+        // Reserve the button's width before measuring the status on narrow screens.
+        state.statusRes()?.let { Status(it, Modifier.weight(1f, fill = false)) }
         IconButton(
             onClick = { onIntent(ActionsIntent.OpenMenu) },
             enabled = state.enabled,
+            colors = topBarActionColors(),
             modifier = buttonModifier.testTag(ActionsTags.MENU_BUTTON),
         ) {
             Icon(imageVector = PhopencodeIcons.MoreVert, contentDescription = stringResource(R.string.chat_actions_menu_open))
@@ -116,14 +127,14 @@ private fun ActionsState.statusRes(): Int? = when {
 }
 
 @Composable
-private fun Status(@StringRes text: Int) {
+private fun Status(@StringRes text: Int, modifier: Modifier) {
     Text(
         text = stringResource(text),
         style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
+        modifier = modifier
             .padding(start = PhopencodeTheme.spacing.sm)
             .widthIn(max = STATUS_MAX_WIDTH)
             .testTag(ActionsTags.STATUS)

@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.core.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -18,11 +19,14 @@ fun PhopencodeTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
+    val colors = if (darkTheme) DarkColorScheme else LightColorScheme
     CompositionLocalProvider(
+        // MainActivity paints the background without a Surface to supply the foreground.
+        LocalContentColor provides colors.onBackground,
         LocalPhopencodeStatusColors provides if (darkTheme) DarkStatusColors else LightStatusColors,
     ) {
         MaterialTheme(
-            colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme,
+            colorScheme = colors,
             shapes = PhopencodeShapes,
             typography = PhopencodeTypography,
             content = content,

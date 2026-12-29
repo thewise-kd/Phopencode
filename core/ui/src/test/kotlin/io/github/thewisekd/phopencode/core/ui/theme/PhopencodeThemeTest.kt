@@ -1,12 +1,15 @@
 package io.github.thewisekd.phopencode.core.ui.theme
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.Shapes
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
@@ -19,8 +22,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import io.github.thewisekd.phopencode.core.ui.component.PhopencodeScaffold
+import io.github.thewisekd.phopencode.core.ui.component.textColor
+import io.github.thewisekd.phopencode.core.ui.icon.PhopencodeIcons
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,6 +37,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 private const val SCREEN_TAG = "theme-test-screen"
 private const val SCREEN_TEXT = "Sample"
@@ -130,6 +138,71 @@ class PhopencodeThemeTest {
 
         assertScheme(DarkColorScheme)
         compose.runOnIdle { assertSame(DarkStatusColors, status) }
+    }
+
+    @Test
+    fun `an icon button on the bare activity background stays visible across theme changes`() {
+        var dark by mutableStateOf(true)
+        var tint = Color.Unspecified
+        compose.setContent {
+            PhopencodeTheme(darkTheme = dark) {
+                // Like MainActivity, paint the background without a Surface supplying its own content color.
+                Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                    IconButton(onClick = {}) {
+                        tint = LocalContentColor.current
+                        Icon(PhopencodeIcons.Folder, contentDescription = "Files")
+                    }
+                }
+            }
+        }
+
+        fun checkIcon(colors: ColorScheme) {
+            compose.onNodeWithContentDescription("Files").assertIsDisplayed()
+            compose.runOnIdle {
+                val ratio = contrast(tint, colors.background)
+                assertTrue(ratio >= 4.5, "Files contrast is $ratio:1 on the activity background")
+                assertEquals(colors.onBackground, tint)
+            }
+        }
+        checkIcon(DarkColorScheme)
+        dark = false
+        checkIcon(LightColorScheme)
+        dark = true
+        checkIcon(DarkColorScheme)
+    }
+
+    @Test
+    fun `top bar actions and title stay legible when the theme changes`() {
+        var dark by mutableStateOf(false)
+        var tint = Color.Unspecified
+        compose.setContent {
+            PhopencodeTheme(darkTheme = dark) {
+                PhopencodeScaffold(
+                    title = SCREEN_TEXT,
+                    onBack = {},
+                    actions = {
+                        IconButton(onClick = {}) {
+                            tint = LocalContentColor.current
+                            Icon(PhopencodeIcons.Git, contentDescription = "Git")
+                        }
+                    },
+                ) {}
+            }
+        }
+
+        fun checkBar(colors: ColorScheme) {
+            compose.onNodeWithContentDescription("Git").assertIsDisplayed()
+            val title = compose.onNodeWithText(SCREEN_TEXT, useUnmergedTree = true).textColor()
+            compose.runOnIdle {
+                assertEquals(colors.primary, tint)
+                assertEquals(colors.onSurface, title)
+                assertTrue(contrast(tint, colors.surfaceContainerLow) >= 4.5)
+                assertTrue(contrast(title, colors.surfaceContainerLow) >= 4.5)
+            }
+        }
+        checkBar(LightColorScheme)
+        dark = true
+        checkBar(DarkColorScheme)
     }
 
     @Test
