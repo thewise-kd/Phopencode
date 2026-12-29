@@ -130,7 +130,13 @@ class DefaultServerFormPresenter(
                     openSteps = intent.knock.openSteps.toList(),
                     closeSteps = intent.knock.closeSteps.toList(),
                 )
-                mutableState.update { it.copy(knock = knock, knockInvalid = false) }
+                mutableState.update {
+                    it.copy(
+                        knock = knock,
+                        knockInvalid = false,
+                        knockNeedsRepair = it.knockNeedsRepair && knock.enabled && knock.toConfigOrNull() == null,
+                    )
+                }
             }
             is ServerFormIntent.UsernameChanged ->
                 edit(ServerFormField.Username) { copy(username = intent.username) }
@@ -195,12 +201,7 @@ class DefaultServerFormPresenter(
             val passwordRef = (profile.auth as? SshAuth.Password)?.secretRef
             val storedPassword = passwordRef != null && isReadable(passwordRef)
             val storedOpencode = profile.opencodeCredential?.let { isReadable(it) } ?: false
-            val knock = profile.portKnock?.let { ref ->
-                // Never present a failed read as disabled: saving would discard the reference.
-                val result = secrets.read(ref)
-                check(result is SecretReadResult.Found)
-                result.value.use(PortKnockCodec::decode)
-            }
+            val knock = profile.portKnock?.let { readKnock(it) }
             original = profile
             originalKnock = knock
             editable = true
@@ -217,7 +218,9 @@ class DefaultServerFormPresenter(
                     },
                     storedPassword = storedPassword,
                     storedOpencodePassword = storedOpencode,
-                    knock = knock?.toForm() ?: KnockForm(),
+                    // A blank enabled step blocks unrelated saves until replaced or explicitly disabled.
+                    knock = knock?.toForm() ?: KnockForm(enabled = profile.portKnock != null),
+                    knockNeedsRepair = profile.portKnock != null && knock == null,
                 )
             }
             return true
@@ -228,6 +231,19 @@ class DefaultServerFormPresenter(
             return false
         }
     }
+
+    /** Only missing or unusable values can be repaired here. Storage outages still fail the load. */
+    private suspend fun readKnock(ref: SecretRef): PortKnockConfig? =
+        when (val result = secrets.read(ref)) {
+            SecretReadResult.NotFound, SecretReadResult.Unreadable -> null
+            is SecretReadResult.Found -> result.value.use { value ->
+                try {
+                    PortKnockCodec.decode(value)
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+        }
 
     /** Whether [ref] holds a secret that can be decrypted. The value read is wiped at once. */
     private suspend fun isReadable(ref: SecretRef): Boolean =

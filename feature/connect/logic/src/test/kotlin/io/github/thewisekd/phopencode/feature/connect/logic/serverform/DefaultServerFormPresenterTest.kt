@@ -963,6 +963,7 @@ class DefaultServerFormPresenterTest {
         runCurrent()
         val state = presenter.state.value
         assertEquals(knockForm, state.knock)
+        assertFalse(state.knockNeedsRepair)
         val printed = listOf(state, state.knock, ServerFormIntent.KnockChanged(state.knock), state.knock.openSteps,
             state.knock.closeSteps).joinToString()
         for (text in listOf("31415", "24680", "54321", "1234", "4321", "TCP", "UDP")) {
@@ -979,30 +980,104 @@ class DefaultServerFormPresenterTest {
     }
 
     @Test
-    fun `a missing unreadable or corrupt sequence fails loading and cannot be silently dropped`() = runTest {
+    fun `a missing unreadable or corrupt sequence keeps the profile editable but blocks unrelated saves`() = runTest {
         seedPasswordProfile()
         val profile = passwordProfile.copy(portKnock = oldKnockRef)
         fakeProfiles.save(profile)
-        suspend fun checkLoadFailed() {
+        suspend fun checkUnresolved() {
             val presenter = presenter(serverId)
             runCurrent()
-            assertEquals(ServerFormError.LoadFailed, presenter.state.value.error)
-            assertFalse(presenter.state.value.loading)
+            val state = presenter.state.value
+            assertFalse(state.loading)
+            assertNull(state.error)
+            assertEquals(profile.host, state.host)
+            assertTrue(state.storedPassword)
+            assertTrue(state.storedOpencodePassword)
+            assertEquals(KnockForm(enabled = true), state.knock)
+            assertTrue(state.knockNeedsRepair)
             presenter.onIntent(ServerFormIntent.DismissError)
-            presenter.fillValid()
-            presenter.onIntent(ServerFormIntent.PasswordChanged("replacement"))
+            presenter.onIntent(ServerFormIntent.NameChanged("Renamed"))
             presenter.onIntent(ServerFormIntent.Save)
             runCurrent()
+            assertTrue(presenter.state.value.knockInvalid)
+            assertTrue(presenter.state.value.knockNeedsRepair)
             assertEquals(0, profiles.saveCalls)
             assertEquals(0, secrets.putCalls)
             assertEquals(profile, fakeProfiles.list().single())
         }
-        checkLoadFailed()
+        checkUnresolved()
         fakeSecrets.seedUnreadable(oldKnockRef)
-        checkLoadFailed()
+        checkUnresolved()
+        assertEquals(SecretReadResult.Unreadable, fakeSecrets.read(oldKnockRef))
         SecretValue.ofText("corrupt").use { fakeSecrets.put(oldKnockRef, it) }
-        checkLoadFailed()
+        checkUnresolved()
+        assertEquals("corrupt", secretText(oldKnockRef))
         assertFailsWith<IllegalStateException> { secrets.readValues.getValue(oldKnockRef).revealBytes() }
+    }
+
+    @Test
+    fun `an unreadable sequence can be replaced after a blocked save`() = runTest {
+        val profile = seedKnockProfile()
+        fakeSecrets.seedUnreadable(oldKnockRef)
+        val presenter = presenter(serverId)
+        runCurrent()
+        presenter.onIntent(ServerFormIntent.NameChanged("Renamed"))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertEquals(profile, fakeProfiles.list().single())
+
+        presenter.onIntent(ServerFormIntent.KnockChanged(KnockForm(enabled = true, stepDelayMillis = "100")))
+        assertTrue(presenter.state.value.knockNeedsRepair)
+        presenter.onIntent(ServerFormIntent.KnockChanged(knockForm))
+        assertFalse(presenter.state.value.knockNeedsRepair)
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        val saved = fakeProfiles.list().single()
+        val replacement = saved.portKnock!!
+        assertTrue(replacement != oldKnockRef)
+        assertEquals(profile.copy(name = "Renamed", portKnock = replacement), saved)
+        assertEquals(knockConfig, storedKnock(replacement))
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+    }
+
+    @Test
+    fun `a malformed sequence can be explicitly disabled`() = runTest {
+        val profile = seedKnockProfile()
+        SecretValue.ofText("corrupt").use { fakeSecrets.put(oldKnockRef, it) }
+        val presenter = presenter(serverId)
+        runCurrent()
+        presenter.onIntent(ServerFormIntent.KnockChanged(presenter.state.value.knock.copy(enabled = false)))
+        assertFalse(presenter.state.value.knockNeedsRepair)
+        assertEquals("corrupt", secretText(oldKnockRef))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertEquals(profile.copy(portKnock = null), fakeProfiles.list().single())
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+    }
+
+    @Test
+    fun `a storage outage reading the knock secret still blocks editing`() = runTest {
+        val profile = seedKnockProfile()
+        val offline = object : SecretStore by secrets {
+            override suspend fun read(ref: SecretRef): SecretReadResult {
+                if (ref == oldKnockRef) throw IOException("read failed")
+                return secrets.read(ref)
+            }
+        }
+        val presenter = DefaultServerFormPresenter(serverId, profiles, offline, keyIndex, backgroundScope)
+        runCurrent()
+        assertEquals(ServerFormError.LoadFailed, presenter.state.value.error)
+        assertFalse(presenter.state.value.knockNeedsRepair)
+        presenter.onIntent(ServerFormIntent.DismissError)
+        presenter.fillValid()
+        presenter.onIntent(ServerFormIntent.PasswordChanged("replacement"))
+        presenter.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+        assertEquals(0, profiles.saveCalls)
+        assertEquals(0, secrets.putCalls)
+        assertEquals(profile, fakeProfiles.list().single())
+        assertEquals(knockConfig, storedKnock(oldKnockRef))
     }
 
     @Test

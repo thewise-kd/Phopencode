@@ -44,6 +44,7 @@
     <string name="connect_serverform_knock_post_delay">Delay after knocking (ms)</string>
     <string name="connect_serverform_knock_delay_error">Enter a delay from 0 to %1$d ms</string>
     <string name="connect_serverform_knock_error">Check the knockd ports and delays. Use 1–8 open steps and up to 8 close steps.</string>
+    <string name="connect_serverform_knock_repair">Could not read the saved knock sequence. Re-enter it or turn off port knocking before saving.</string>
     <string name="connect_serverform_save">Save</string>
     <string name="connect_serverform_saving">Saving…</string>
     <string name="connect_serverform_cancel">Cancel</string>

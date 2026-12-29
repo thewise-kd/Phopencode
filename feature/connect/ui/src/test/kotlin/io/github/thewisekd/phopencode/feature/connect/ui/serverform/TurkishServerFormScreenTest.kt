@@ -29,6 +29,7 @@ class TurkishServerFormScreenTest : ServerFormLanguageContract() {
         opencodePortHelp = "İsteğe bağlı. Çalışan opencode sunucusunun otomatik bulunması için boş bırakın.",
         knockTitle = "Port tıklatma (knockd)",
         knockError = "knockd portlarını ve sürelerini kontrol edin. 1–8 açma adımı ve en fazla 8 kapatma adımı kullanın.",
+        knockRepair = "Kayıtlı port tıklatma dizisi okunamadı. Kaydetmeden önce diziyi yeniden girin veya port tıklatmayı kapatın.",
         knockEditor = listOf(
             "Port tıklatmayı kullan",
             "knockd, SSH portunu tarayıcılardan gizler. SSH anahtarlarının yerini almaz.",

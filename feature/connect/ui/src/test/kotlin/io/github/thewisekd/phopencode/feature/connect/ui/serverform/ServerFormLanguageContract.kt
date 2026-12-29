@@ -7,6 +7,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -42,6 +44,7 @@ data class ExpectedServerFormStrings(
     val opencodePortHelp: String,
     val knockTitle: String,
     val knockError: String,
+    val knockRepair: String,
     val knockEditor: List<String>,
     val keysEmpty: String,
     val manageKeys: String,
@@ -118,6 +121,25 @@ abstract class ServerFormLanguageContract {
             strings.save,
             strings.cancel,
         ).forEach { compose.onNodeWithText(it, useUnmergedTree = true).performScrollTo().assertIsDisplayed() }
+    }
+
+    @Test
+    fun `an unavailable sequence explains both recovery options even when collapsed`() {
+        var state by mutableStateOf(
+            loadedState(isNew = false).copy(knock = KnockForm(enabled = true), knockNeedsRepair = true),
+        )
+        compose.setForm({ state })
+        compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH).assertDoesNotExist()
+        compose.onNodeWithText(strings.knockRepair).performScrollTo().assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Error, strings.knockRepair))
+
+        state = state.copy(knockInvalid = true)
+        compose.waitForIdle()
+        compose.onNodeWithText(strings.knockRepair).assertIsDisplayed()
+        compose.onNodeWithText(strings.knockTitle).performScrollTo().performClick()
+        compose.onNodeWithTag(ServerFormTags.KNOCK_SWITCH).assertIsOn().assertIsEnabled()
+        compose.onNodeWithTag(ServerFormTags.knockPort(open = true, index = 0)).assertIsEnabled()
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
     }
 
     @Test

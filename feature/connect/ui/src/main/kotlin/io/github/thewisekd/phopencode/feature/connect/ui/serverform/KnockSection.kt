@@ -52,6 +52,7 @@ import io.github.thewisekd.phopencode.feature.connect.ui.R
 internal fun KnockSection(
     knock: KnockForm,
     invalid: Boolean,
+    needsRepair: Boolean,
     enabled: Boolean,
     onChange: (KnockForm) -> Unit,
     onSave: () -> Unit,
@@ -136,8 +137,10 @@ internal fun KnockSection(
         }
     }
     // Keep this beside Save, outside the disclosure. Saving from the keyboard can be far above it.
-    if (invalid) {
-        val message = stringResource(R.string.connect_serverform_knock_error)
+    if (needsRepair || invalid) {
+        val message = stringResource(
+            if (needsRepair) R.string.connect_serverform_knock_repair else R.string.connect_serverform_knock_error,
+        )
         val requester = remember { BringIntoViewRequester() }
         Text(
             text = message,
@@ -148,7 +151,7 @@ internal fun KnockSection(
             color = MaterialTheme.colorScheme.error,
             style = MaterialTheme.typography.bodySmall,
         )
-        LaunchedEffect(requester) { requester.bringIntoView() }
+        if (invalid) LaunchedEffect(requester) { requester.bringIntoView() }
     }
 }
 

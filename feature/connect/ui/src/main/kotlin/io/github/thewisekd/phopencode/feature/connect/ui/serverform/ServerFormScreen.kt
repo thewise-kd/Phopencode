@@ -276,6 +276,7 @@ private fun ServerForm(
         KnockSection(
             knock = state.knock,
             invalid = state.knockInvalid,
+            needsRepair = state.knockNeedsRepair,
             enabled = enabled,
             onChange = { onIntent(ServerFormIntent.KnockChanged(it)) },
             onSave = save,

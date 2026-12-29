@@ -29,6 +29,7 @@ class EnglishServerFormScreenTest : ServerFormLanguageContract() {
         opencodePortHelp = "Optional. Leave empty to detect the running opencode server automatically.",
         knockTitle = "Port knocking (knockd)",
         knockError = "Check the knockd ports and delays. Use 1–8 open steps and up to 8 close steps.",
+        knockRepair = "Could not read the saved knock sequence. Re-enter it or turn off port knocking before saving.",
         knockEditor = listOf(
             "Use port knocking",
             "knockd hides the SSH port from scanners. It does not replace SSH keys.",

@@ -75,6 +75,7 @@ enum class ServerFormError {
  * @property opencodePort The loopback port of the `opencode serve` to use, as typed; empty leaves it
  *   to automatic detection.
  * @property fieldErrors Filled by the last save attempt; empty when the form is valid.
+ * @property knockNeedsRepair The saved sequence was unavailable and still needs replacement or disabling.
  */
 data class ServerFormState(
     val isNew: Boolean,
@@ -96,6 +97,7 @@ data class ServerFormState(
     val error: ServerFormError? = null,
     val knock: KnockForm = KnockForm(),
     val knockInvalid: Boolean = false,
+    val knockNeedsRepair: Boolean = false,
 ) {
     override fun toString(): String =
         "ServerFormState(isNew=$isNew, loading=$loading, authMethod=$authMethod, " +
