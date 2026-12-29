@@ -52,6 +52,7 @@ data class ServerProfile(
     val opencodeCredential: SecretRef? = null,
     val lastUsedAt: Instant? = null,
     val opencodePort: Int? = null,
+    val portKnock: SecretRef? = null,
 ) {
     /** Leaves out address, account and display name: logs and crash reports must not carry them. */
     override fun toString(): String = "ServerProfile(id=${id.value}, auth=$auth)"

@@ -14,6 +14,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
@@ -162,6 +163,40 @@ class ProfileFileTest {
     }
 
     @Test
+    fun `a profile written before port knocking loads with knocking disabled`() = runTest {
+        val file = stores.newFile(TestStores.PROFILES)
+        file.writeText(
+            """
+            {"version":1,"profiles":[{"id":"b","name":"Work","host":"other.invalid","port":22,
+            "username":"user","auth":{"type":"privateKey","keyRef":"ref-key","passphraseRef":"ref-passphrase"},
+            "opencodeCredential":null,"lastUsedAt":null,"opencodePort":4096}]}
+            """.trimIndent(),
+        )
+
+        val profile = DataStoreProfileRepository(stores.profiles(file).store).list().single()
+
+        assertEquals(keyProfile.copy(opencodePort = 4096, portKnock = null), profile)
+    }
+
+    @Test
+    fun `enabling port knocking saves only its secret reference and survives reopening`() = runTest {
+        val first = stores.profiles()
+        val repository = DataStoreProfileRepository(first.store)
+        fun savedProfile() = Json.parseToJsonElement(first.file.readText()).jsonObject
+            .getValue("profiles").jsonArray.single().jsonObject
+
+        repository.save(keyProfile)
+        val before = savedProfile()
+        val ref = SecretRef("ref-knock")
+        val enabled = keyProfile.copy(portKnock = ref)
+        repository.save(enabled)
+
+        assertEquals(JsonObject(before + ("portKnock" to JsonPrimitive(ref.id))), savedProfile())
+        val second = stores.reopen(first) { stores.profiles(it) }
+        assertEquals(listOf(enabled), DataStoreProfileRepository(second.store).list())
+    }
+
+    @Test
     fun `a file that is not a profile file reads as empty and can be written again`() = runTest {
         val file = stores.newFile(TestStores.PROFILES)
         file.writeText("not json at all {")
@@ -174,7 +209,7 @@ class ProfileFileTest {
 
     private companion object {
         val PROFILE_KEYS = setOf("id", "name", "host", "port", "username", "auth")
-        val OPTIONAL_PROFILE_KEYS = setOf("opencodeCredential", "lastUsedAt", "opencodePort")
+        val OPTIONAL_PROFILE_KEYS = setOf("opencodeCredential", "lastUsedAt", "opencodePort", "portKnock")
         val AUTH_KEYS = setOf("type", "secretRef", "keyRef", "passphraseRef")
     }
 }
