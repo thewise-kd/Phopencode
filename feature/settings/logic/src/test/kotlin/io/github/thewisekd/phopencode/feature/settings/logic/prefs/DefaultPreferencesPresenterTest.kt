@@ -5,6 +5,7 @@ import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.SettingsClearedException
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
+import io.github.thewisekd.phopencode.feature.settings.logic.contract.AppLockAuthentication
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.DataDeletion
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.Disconnector
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.FileSizeProblem
@@ -78,6 +79,16 @@ class DefaultPreferencesPresenterTest {
 
         override suspend fun setTheme(theme: ThemePreference) = save("setTheme($theme)") { it.copy(theme = theme) }
 
+        override suspend fun setAppLock(enabled: Boolean, graceSeconds: Int) = save("lock($enabled,$graceSeconds)") {
+            it.copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds)
+        }
+
+        override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
+            if (!stored.value.sameAppLockAs(expected)) return false
+            setAppLock(enabled, graceSeconds)
+            return true
+        }
+
         override suspend fun setFileSizeLimit(bytes: Long) =
             save("setFileSizeLimit($bytes)") { it.copy(fileSizeLimitBytes = bytes) }
 
@@ -109,8 +120,26 @@ class DefaultPreferencesPresenterTest {
         disconnectFailure?.let { throw it }
     }
 
+    private val auth = object : AppLockAuthentication {
+        var available = true
+        var success = false
+        var prompt: CompletableDeferred<Boolean>? = null
+        var failure: Exception? = null
+
+        override fun canAuthenticate(): Boolean {
+            calls += "available"
+            failure?.let { throw it }
+            return available
+        }
+
+        override suspend fun authenticateToDisable(): Boolean {
+            calls += "prompt"
+            return prompt?.await() ?: success
+        }
+    }
+
     private fun TestScope.presenter(settings: FakeSettings): DefaultPreferencesPresenter =
-        DefaultPreferencesPresenter(settings, locales, disconnector, backgroundScope)
+        DefaultPreferencesPresenter(settings, locales, disconnector, backgroundScope, auth)
 
     /** A presenter whose settings are read, with every event collected into the returned list. */
     private fun TestScope.loaded(
@@ -154,6 +183,8 @@ class DefaultPreferencesPresenterTest {
         presenter.onIntent(PreferencesIntent.SetLanguage(AppLanguage.ENGLISH))
         presenter.onIntent(PreferencesIntent.SetTheme(ThemePreference.DARK))
         presenter.onIntent(PreferencesIntent.EditFileSizeLimit("5"))
+        presenter.onIntent(PreferencesIntent.SetAppLock(true))
+        presenter.onIntent(PreferencesIntent.SetAppLockGrace(60))
         presenter.onIntent(PreferencesIntent.RequestDelete)
         presenter.onIntent(PreferencesIntent.ConfirmDelete)
         runCurrent()
@@ -162,6 +193,144 @@ class DefaultPreferencesPresenterTest {
         assertEquals(AppSettings(), settings.stored.value)
         assertEquals(DataDeletion.Idle, presenter.state.value.deletion)
         assertEquals("1", presenter.state.value.fileSizeLimitText)
+    }
+
+    @Test
+    fun `enabling fails closed without a binding, enrollment or a working availability check`() = runTest {
+        val settings = FakeSettings()
+        val unbound = DefaultPreferencesPresenter(settings, locales, disconnector, backgroundScope)
+        val (presenter, _) = loaded(settings)
+        auth.available = false
+        for (target in listOf(unbound, presenter, presenter)) {
+            target.onIntent(PreferencesIntent.SetAppLock(true))
+            runCurrent()
+            assertEquals(PreferencesError.AuthenticationUnavailable, target.state.value.error)
+            assertFalse(target.state.value.appLockBusy)
+            assertFalse(settings.stored.value.appLockEnabled)
+            if (target == presenter) auth.failure = IllegalStateException()
+        }
+        assertEquals(listOf("available", "available"), calls)
+    }
+
+    @Test
+    fun `the switch uses the latest grace and only enabled locks accept supported grace changes`() = runTest {
+        val settings = FakeSettings()
+        val (presenter, _) = loaded(settings)
+        settings.stored.value = AppSettings(appLockGraceSeconds = 60)
+        runCurrent()
+        presenter.onIntent(PreferencesIntent.SetAppLockGrace(300))
+        presenter.onIntent(PreferencesIntent.SetAppLock(true))
+        runCurrent()
+        assertTrue(presenter.state.value.appLockEnabled)
+        assertEquals(60, presenter.state.value.appLockGraceSeconds)
+        presenter.onIntent(PreferencesIntent.SetAppLockGrace(999))
+        presenter.onIntent(PreferencesIntent.SetAppLockGrace(300))
+        runCurrent()
+        assertEquals(300, presenter.state.value.appLockGraceSeconds)
+        assertEquals(listOf("available", "lock(true,60)", "lock(true,300)"), calls)
+        presenter.onIntent(PreferencesIntent.RequestDelete)
+        presenter.onIntent(PreferencesIntent.ConfirmDelete)
+        presenter.onIntent(PreferencesIntent.SetAppLock(true))
+        runCurrent()
+        assertFalse(presenter.state.value.appLockEnabled)
+        assertEquals(AppSettings.DEFAULT_APP_LOCK_GRACE_SECONDS, presenter.state.value.appLockGraceSeconds)
+    }
+
+    @Test
+    fun `an unavailable prompt never disables the stored lock`() = runTest {
+        val locked = AppSettings(appLockEnabled = true)
+        val settings = FakeSettings(locked)
+        val (presenter, _) = loaded(settings)
+        auth.available = false
+        presenter.onIntent(PreferencesIntent.SetAppLock(false))
+        runCurrent()
+        assertEquals(locked, settings.stored.value)
+        assertEquals(PreferencesError.AuthenticationUnavailable, presenter.state.value.error)
+        assertEquals(listOf("available"), calls)
+    }
+
+    @Test
+    fun `a late write return cannot undo a newer lock or grace change`() = runTest {
+        val settings = FakeSettings()
+        val (presenter, _) = loaded(settings)
+        val gate = CompletableDeferred<Unit>()
+        settings.returnGate = gate
+        presenter.onIntent(PreferencesIntent.SetAppLock(true))
+        runCurrent()
+        assertTrue(presenter.state.value.appLockEnabled)
+        settings.stored.value = AppSettings(appLockEnabled = true, appLockGraceSeconds = 60)
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(60, presenter.state.value.appLockGraceSeconds)
+        auth.success = true
+        presenter.onIntent(PreferencesIntent.SetAppLock(false))
+        runCurrent()
+        assertEquals(AppSettings(appLockGraceSeconds = 60), settings.stored.value)
+    }
+
+    @Test
+    fun `only a successful fresh prompt disables, duplicate taps and grace edits cannot race it`() = runTest {
+        val locked = AppSettings(appLockEnabled = true, appLockGraceSeconds = 300)
+        val settings = FakeSettings(locked)
+        val (presenter, _) = loaded(settings)
+        val disable = PreferencesIntent.SetAppLock(false)
+        auth.prompt = CompletableDeferred()
+        presenter.onIntent(disable)
+        presenter.onIntent(disable)
+        runCurrent()
+        assertTrue(presenter.state.value.appLockBusy)
+        assertEquals(locked, settings.stored.value)
+        presenter.onIntent(PreferencesIntent.SetAppLockGrace(0))
+        auth.prompt!!.complete(false)
+        runCurrent()
+        assertEquals(locked, settings.stored.value)
+        assertEquals(PreferencesError.AuthenticationFailed, presenter.state.value.error)
+        auth.prompt = CompletableDeferred<Boolean>().also { it.completeExceptionally(IllegalStateException()) }
+        presenter.onIntent(disable)
+        runCurrent()
+        assertEquals(locked, settings.stored.value)
+        assertFalse(presenter.state.value.appLockBusy)
+        auth.prompt = null
+        auth.success = true
+        settings.saveFailure = IOException()
+        presenter.onIntent(disable)
+        runCurrent()
+        assertEquals(PreferencesError.SaveFailed, presenter.state.value.error)
+        assertTrue(presenter.state.value.appLockEnabled)
+        settings.saveFailure = null
+        presenter.onIntent(disable)
+        runCurrent()
+        assertEquals(4, calls.count { it == "prompt" })
+        assertEquals(locked.copy(appLockEnabled = false), settings.stored.value)
+        assertFalse(presenter.state.value.appLockEnabled)
+        assertNull(presenter.state.value.error)
+    }
+
+    @Test
+    fun `a prompt result cannot outlive a wipe and re-enable or closing settings`() = runTest {
+        val locked = AppSettings(appLockEnabled = true, appLockGraceSeconds = 60)
+        val settings = FakeSettings(locked)
+        val (presenter, _) = loaded(settings)
+        for (close in listOf(false, true)) {
+            auth.prompt = CompletableDeferred()
+            presenter.onIntent(PreferencesIntent.SetAppLock(false))
+            runCurrent()
+            if (close) {
+                presenter.onIntent(PreferencesIntent.Close)
+            } else {
+                settings.deleteAllData()
+                runCurrent()
+                assertFalse(presenter.state.value.appLockEnabled)
+                settings.stored.value = locked
+                runCurrent()
+            }
+            auth.prompt!!.complete(true)
+            runCurrent()
+            assertEquals(locked, settings.stored.value)
+            assertFalse(presenter.state.value.appLockBusy)
+        }
+        assertEquals(2, calls.count { it == "prompt" })
     }
 
     @Test

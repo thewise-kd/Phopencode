@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
@@ -33,6 +34,8 @@ private val THEME = stringPreferencesKey("theme")
 private val FILE_SIZE_LIMIT = longPreferencesKey("file_size_limit_bytes")
 private val GUIDE_SEEN = booleanPreferencesKey("guide_seen")
 private val PREVIEW_NOTICE_ACCEPTED = booleanPreferencesKey("preview_notice_accepted")
+private val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+private val APP_LOCK_GRACE = intPreferencesKey("app_lock_grace_seconds")
 
 /** How long an observer waits before reading a settings file again that failed to read. */
 private val READ_RETRY_DELAY = 1.seconds
@@ -50,6 +53,9 @@ private fun Preferences.toSettings(): AppSettings {
         fileSizeLimitBytes = values[FILE_SIZE_LIMIT] as? Long ?: AppSettings.DEFAULT_FILE_SIZE_LIMIT_BYTES,
         guideSeen = values[GUIDE_SEEN] as? Boolean ?: false,
         previewNoticeAccepted = values[PREVIEW_NOTICE_ACCEPTED] as? Boolean ?: false,
+        appLockEnabled = values[APP_LOCK_ENABLED] as? Boolean ?: false,
+        appLockGraceSeconds = (values[APP_LOCK_GRACE] as? Int)?.takeIf { it in AppSettings.APP_LOCK_GRACE_OPTIONS }
+            ?: AppSettings.DEFAULT_APP_LOCK_GRACE_SECONDS,
     )
 }
 
@@ -72,13 +78,17 @@ internal class DataStoreSettingsRepository(
      * again after [READ_RETRY_DELAY], so the observer still gets later changes. Other errors and
      * cancellation end the flow.
      */
-    override fun observe(): Flow<AppSettings> = flow {
+    override fun observe(): Flow<AppSettings> = readSettings(allowFallback = true)
+
+    override fun observeForAppLock(): Flow<AppSettings> = readSettings(allowFallback = false)
+
+    private fun readSettings(allowFallback: Boolean): Flow<AppSettings> = flow {
         // Only a first read needs fallback defaults. A transient failure must not replace a
         // language (or other preference) already known to this collector.
         var loaded = false
         emitAll(store.data.map { it.toSettings().also { loaded = true } }.retryWhen { cause, _ ->
             if (cause !is IOException) return@retryWhen false
-            if (!loaded) emit(AppSettings())
+            if (allowFallback && !loaded) emit(AppSettings())
             delay(READ_RETRY_DELAY)
             true
         })
@@ -90,6 +100,25 @@ internal class DataStoreSettingsRepository(
 
     override suspend fun setTheme(theme: ThemePreference) {
         store.edit { it[THEME] = theme.name }
+    }
+
+    override suspend fun setAppLock(enabled: Boolean, graceSeconds: Int) {
+        writeAppLock(null, enabled, graceSeconds)
+    }
+
+    override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean =
+        writeAppLock(expected, enabled, graceSeconds)
+
+    private suspend fun writeAppLock(expected: AppSettings?, enabled: Boolean, graceSeconds: Int): Boolean {
+        require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
+        var changed = false
+        store.edit {
+            if (expected != null && !it.toSettings().sameAppLockAs(expected)) return@edit
+            it[APP_LOCK_ENABLED] = enabled
+            it[APP_LOCK_GRACE] = graceSeconds
+            changed = true
+        }
+        return changed
     }
 
     override suspend fun setFileSizeLimit(bytes: Long) {

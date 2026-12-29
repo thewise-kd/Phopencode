@@ -14,6 +14,15 @@
     <string name="settings_prefs_theme_light">Light</string>
     <string name="settings_prefs_theme_dark">Dark</string>
 
+    <string name="settings_prefs_security_heading">Security</string>
+    <string name="settings_prefs_app_lock">App lock</string>
+    <string name="settings_prefs_lock_grace">Lock after leaving the app</string>
+    <string name="settings_prefs_lock_immediate">Immediately</string>
+    <string name="settings_prefs_lock_minute">After 1 minute</string>
+    <string name="settings_prefs_lock_five_minutes">After 5 minutes</string>
+    <string name="settings_prefs_auth_unavailable">Device authentication is unavailable. Set up a screen lock and try again.</string>
+    <string name="settings_prefs_auth_failed">Authentication failed or was canceled. App lock is still on.</string>
+
     <string name="settings_prefs_file_size_heading">File size limit</string>
     <string name="settings_prefs_file_size_label">Limit in MiB</string>
     <string name="settings_prefs_file_size_unit">MiB</string>

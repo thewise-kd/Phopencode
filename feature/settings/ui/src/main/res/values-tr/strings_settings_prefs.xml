@@ -11,6 +11,15 @@
     <string name="settings_prefs_theme_light">Açık</string>
     <string name="settings_prefs_theme_dark">Koyu</string>
 
+    <string name="settings_prefs_security_heading">Güvenlik</string>
+    <string name="settings_prefs_app_lock">Uygulama kilidi</string>
+    <string name="settings_prefs_lock_grace">Uygulamadan ayrıldıktan sonra kilitle</string>
+    <string name="settings_prefs_lock_immediate">Hemen</string>
+    <string name="settings_prefs_lock_minute">1 dakika sonra</string>
+    <string name="settings_prefs_lock_five_minutes">5 dakika sonra</string>
+    <string name="settings_prefs_auth_unavailable">Cihazda kimlik doğrulama kullanılamıyor. Ekran kilidi ayarlayıp tekrar deneyin.</string>
+    <string name="settings_prefs_auth_failed">Kimlik doğrulama başarısız oldu veya iptal edildi. Uygulama kilidi hâlâ açık.</string>
+
     <string name="settings_prefs_file_size_heading">Dosya boyutu sınırı</string>
     <string name="settings_prefs_file_size_label">MiB cinsinden sınır</string>
     <string name="settings_prefs_file_size_unit">MiB</string>

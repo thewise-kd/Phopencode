@@ -523,6 +523,38 @@ fun settingsRepositoryContract(newHarness: suspend () -> SettingsHarness): List<
     case("observe starts with the defaults") {
         expectEqual(AppSettings(), newHarness().settings.observe().first(), "settings")
     }
+    case("app lock starts off, changes atomically and resets on deletion") {
+        val settings = newHarness().settings
+        settings.setTheme(ThemePreference.DARK) // No app lock keys in older settings.
+        val seen = collect(settings.observeForAppLock())
+        val initial = seen.next("before app lock")
+        expectEqual(false, initial.appLockEnabled, "lock")
+        expectEqual(AppSettings.DEFAULT_APP_LOCK_GRACE_SECONDS, initial.appLockGraceSeconds, "grace")
+        for (seconds in listOf(0, 60, 300)) {
+            settings.setAppLock(true, seconds)
+            val expected = initial.copy(appLockEnabled = true, appLockGraceSeconds = seconds)
+            expectEqual(expected, seen.next("lock after $seconds seconds"), "settings")
+            expectEqual(expected, settings.observe().first(), "new observer")
+        }
+        settings.setAppLock(false, 60)
+        expectEqual(initial.copy(appLockGraceSeconds = 60), seen.next("disabled"), "settings")
+        settings.setAppLock(true, 300)
+        val locked = seen.next("enabled")
+        settings.deleteAllData()
+        expectEqual(AppSettings(), seen.next("reset"), "settings")
+        expectEqual(false, settings.compareAndSetAppLock(locked, true, 60), "stale edit after wipe")
+        expectEqual(AppSettings(), settings.observe().first(), "still reset")
+    }
+    case("conditional lock writes reject stale prompts and unsupported grace periods") {
+        val settings = newHarness().settings
+        settings.setAppLock(true, 60)
+        val prior = settings.observe().first()
+        settings.setTheme(ThemePreference.DARK)
+        expectEqual(true, settings.compareAndSetAppLock(prior, true, 300), "unrelated change")
+        expectEqual(false, settings.compareAndSetAppLock(prior, false, 60), "stale prompt")
+        expectThrows<IllegalArgumentException>("unsupported grace") { settings.setAppLock(true, 301) }
+        expectEqual(prior.copy(theme = ThemePreference.DARK, appLockGraceSeconds = 300), settings.observe().first(), "lock")
+    }
     case("observe emits the current settings on collection, then after every change") {
         val settings = newHarness().settings
         settings.setTheme(ThemePreference.DARK)

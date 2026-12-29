@@ -38,6 +38,20 @@ class ThemeSettingsFake(initial: AppSettings? = AppSettings()) : SettingsReposit
 
     override suspend fun setTheme(theme: ThemePreference) = change { it.copy(theme = theme) }
 
+    override suspend fun setAppLock(enabled: Boolean, graceSeconds: Int) = change {
+        require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
+        it.copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds)
+    }
+
+    override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
+        require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
+        state.update {
+            if (it !is AppSettings || !it.sameAppLockAs(expected)) return false
+            it.copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds)
+        }
+        return true
+    }
+
     override suspend fun setFileSizeLimit(bytes: Long) = change { it.copy(fileSizeLimitBytes = bytes) }
 
     override suspend fun markGuideSeen() = change { it.copy(guideSeen = true) }

@@ -315,6 +315,22 @@ class FakeSettingsRepository(
         settings.update { it.copy(fileSizeLimitBytes = bytes) }
     }
 
+    override suspend fun setAppLock(enabled: Boolean, graceSeconds: Int) {
+        failIf(unavailable)
+        require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
+        settings.update { it.copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds) }
+    }
+
+    override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
+        failIf(unavailable)
+        require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
+        settings.update {
+            if (!it.sameAppLockAs(expected)) return false
+            it.copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds)
+        }
+        return true
+    }
+
     override suspend fun markGuideSeen() {
         failIf(unavailable)
         settings.update { it.copy(guideSeen = true) }

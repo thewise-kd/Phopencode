@@ -26,15 +26,38 @@ data class AppSettings(
     val fileSizeLimitBytes: Long = DEFAULT_FILE_SIZE_LIMIT_BYTES,
     val guideSeen: Boolean = false,
     val previewNoticeAccepted: Boolean = false,
+    val appLockEnabled: Boolean = false,
+    val appLockGraceSeconds: Int = DEFAULT_APP_LOCK_GRACE_SECONDS,
 ) {
+    fun sameAppLockAs(other: AppSettings): Boolean =
+        appLockEnabled == other.appLockEnabled && appLockGraceSeconds == other.appLockGraceSeconds
+
     companion object {
         const val DEFAULT_FILE_SIZE_LIMIT_BYTES: Long = 1024L * 1024L
+        const val DEFAULT_APP_LOCK_GRACE_SECONDS: Int = 0
+        val APP_LOCK_GRACE_OPTIONS = listOf(0, 60, 300)
     }
 }
 
 interface SettingsRepository {
     /** Emits the current settings on collection, then again after every change. */
     fun observe(): Flow<AppSettings>
+
+    /** Like [observe], but never substitute unlocked defaults for an I/O failure. Wait for a real read. */
+    fun observeForAppLock(): Flow<AppSettings> = observe()
+
+    /** Stores both fields together. Unsupported stores must not silently accept a security change. */
+    suspend fun setAppLock(enabled: Boolean, graceSeconds: Int) {
+        throw IOException("App lock settings unavailable")
+    }
+
+    /**
+     * Like [setAppLock], only if both lock fields still match [expected] at write time. A delayed
+     * authentication result or grace edit must not overwrite a concurrent change or a wipe.
+     */
+    suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
+        throw IOException("Conditional app lock settings unavailable")
+    }
 
     suspend fun setLanguage(language: AppLanguage)
 

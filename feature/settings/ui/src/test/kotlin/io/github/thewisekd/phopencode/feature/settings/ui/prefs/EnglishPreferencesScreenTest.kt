@@ -33,6 +33,23 @@ class EnglishPreferencesScreenTest {
     private fun shown(text: String) = compose.onNodeWithText(text).performScrollTo().assertIsDisplayed()
 
     @Test
+    fun `lock and authentication messages are in English`() {
+        compose.showPreferences(loadedState.copy(appLockEnabled = true, error = PreferencesError.AuthenticationFailed))
+        shown("App lock")
+        shown("Authentication failed or was canceled. App lock is still on.")
+        shown("Lock after leaving the app")
+        shown("Immediately")
+        shown("After 1 minute")
+        shown("After 5 minutes")
+    }
+
+    @Test
+    fun `unavailable authentication explains enrollment`() {
+        compose.showPreferences(loadedState.copy(error = PreferencesError.AuthenticationUnavailable))
+        shown("Device authentication is unavailable. Set up a screen lock and try again.")
+    }
+
+    @Test
     fun `every section is in English`() {
         compose.showPreferences(loadedState)
 
