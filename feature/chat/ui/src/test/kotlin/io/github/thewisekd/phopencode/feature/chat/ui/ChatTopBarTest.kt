@@ -18,7 +18,9 @@ import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.platform.InspectableValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
@@ -35,9 +37,11 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
@@ -56,6 +60,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Fo
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PaletteState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PermissionsState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SessionAction
+import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentNode
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentStatus
@@ -96,6 +101,7 @@ abstract class ChatTopBarContract {
 
     private val route = ChatRoute.Chat(sessionId = "ses_1")
     private val usageIntents = mutableListOf<UsageIntent>()
+    private val subagentIntents = mutableListOf<SubagentIntent>()
     private val actionIntents = mutableListOf<ActionsIntent>()
     private val buttons = listOf(
         ChatSlotTags.OPEN_FILES to ActionsIntent.OpenFiles,
@@ -140,7 +146,7 @@ abstract class ChatTopBarContract {
                     permissions = PermissionsState(),
                     onPermissionIntent = {},
                     subagents = subagents.value,
-                    onSubagentIntent = {},
+                    onSubagentIntent = { subagentIntents += it },
                     palette = PaletteState(),
                     onPaletteIntent = {},
                     switcher = SwitcherState(),
@@ -153,6 +159,11 @@ abstract class ChatTopBarContract {
             }
         }
         compose.waitForIdle()
+    }
+
+    private fun leaveAboveComposer(height: Dp, width: Dp = 320.dp) {
+        val composer = compose.onNodeWithTag(ChatSlotTags.COMPOSER).getUnclippedBoundsInRoot()
+        chatModifier.value = Modifier.width(width).height(composer.bottom - composer.top + height)
     }
 
     private fun assertTitle(text: String) {
@@ -276,13 +287,78 @@ abstract class ChatTopBarContract {
 
     @Test
     @Config(qualifiers = "+w320dp-h640dp")
+    fun `a short split window keeps all six controls reachable below 288 dp`() {
+        val running = SubagentNode(SessionId("ses_2"), status = SubagentStatus.Running)
+        setChat(SubagentState(loading = false, title = TITLE, subagents = listOf(running)))
+        for (width in listOf(240.dp, 280.dp)) {
+            leaveAboveComposer(192.dp, width)
+            fun tap(tag: String) {
+                compose.onNodeWithTag(tag).assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+                    .performScrollTo().assertIsDisplayed().performTouchInput { click() }
+            }
+            tap(ChatSlotTags.SUBAGENTS)
+            buttons.forEach { (tag, _) -> tap(tag) }
+            tap(ChatSlotTags.USAGE)
+            tap(ChatSlotTags.BACK)
+            compose.runOnIdle {
+                assertEquals(listOf<SubagentIntent>(SubagentIntent.OpenList), subagentIntents)
+                assertEquals(buttons.map { it.second }, actionIntents)
+                assertEquals(listOf<UsageIntent>(UsageIntent.OpenDetail), usageIntents)
+                assertEquals(1, backs)
+            }
+            subagentIntents.clear()
+            actionIntents.clear()
+            usageIntents.clear()
+            backs = 0
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
+    fun `at double font size both heading lines fit with 272 dp above the composer`() {
+        setChat(SubagentState(title = TITLE), fontScale = LARGE_FONT_SCALE)
+        fun lineHeights() = compose.onNodeWithTag(ChatSlotTags.USAGE, useUnmergedTree = true)
+            .fetchSemanticsNode().children.map { it.boundsInRoot.height }
+        val natural = lineHeights()
+        assertEquals(2, natural.size)
+        leaveAboveComposer(272.dp)
+        assertEquals(natural, lineHeights())
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
+    fun `a short busy chat shows its whole live status beside six full targets`() {
+        val running = SubagentNode(SessionId("ses_2"), status = SubagentStatus.Running)
+        setChat(SubagentState(loading = false, title = TITLE, subagents = listOf(running)))
+        leaveAboveComposer(192.dp, 288.dp)
+        for (action in listOf(SessionAction.Compact, SessionAction.Fork(null), SessionAction.NewSession)) {
+            actions.value = actions.value.copy(running = action)
+            assertReadableStatus()
+            buttons.forEach { (tag, _) -> compose.onNodeWithTag(tag).assertIsDisplayed().assertWidthIsAtLeast(48.dp) }
+        }
+    }
+
+    private fun assertReadableStatus() {
+        val status = compose.onNodeWithTag(ActionsTags.STATUS).assertIsDisplayed().fetchSemanticsNode()
+        assertEquals(LiveRegionMode.Polite, status.config[SemanticsProperties.LiveRegion])
+        val layouts = mutableListOf<TextLayoutResult>()
+        checkNotNull(status.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts)
+        val text = layouts.single()
+        assertTrue(text.layoutInput.constraints.maxWidth >= with(compose.density) { 120.dp.roundToPx() })
+        val naturalWidth = text.multiParagraph.intrinsics.maxIntrinsicWidth
+        assertTrue(status.boundsInRoot.width >= naturalWidth, "${status.boundsInRoot} needs $naturalWidth px for ${text.layoutInput.text}")
+        assertTrue(status.boundsInRoot.height >= text.size.height)
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
     fun `a keyboard leaving 72 dp above the composer keeps each action inside the bar and tappable`() {
         val running = SubagentNode(SessionId("ses_2"), status = SubagentStatus.Running)
         actions.value = actions.value.copy(compacting = true)
         setChat(SubagentState(loading = false, title = TITLE, subagents = listOf(running)))
         val composer = compose.onNodeWithTag(ChatSlotTags.COMPOSER)
-        val full = composer.getUnclippedBoundsInRoot()
-        chatModifier.value = Modifier.height(full.bottom - full.top + 72.dp)
+        leaveAboveComposer(72.dp)
+        assertReadableStatus()
         val barTop = compose.onNodeWithTag("placeholder:$route").fetchSemanticsNode().boundsInRoot.top
         val back = compose.onNodeWithTag(ChatSlotTags.BACK).fetchSemanticsNode()
         val barBottom = barTop + checkNotNull(back.layoutInfo.parentInfo).height

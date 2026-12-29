@@ -1,14 +1,15 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -60,6 +61,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Su
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherState
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.MessageActions
+import io.github.thewisekd.phopencode.feature.chat.ui.actions.SessionActionStatus
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.SessionActionsMenu
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.topBarActionColors
 import io.github.thewisekd.phopencode.feature.chat.ui.composer.Composer
@@ -175,17 +177,20 @@ fun ChatScreen(
         } else {
             ChatColumn(
                 top = {
-                    TopBar(
-                        onBack = onBack,
-                        title = subagents.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_usage_title_fallback),
-                        usage = usage,
-                        onUsageIntent = onUsageIntent,
-                        subagents = subagents,
-                        onSubagentIntent = onSubagentIntent,
-                        actions = actions,
-                        onActionsIntent = onActionsIntent,
-                    )
-                    StatusBanner(status, onStatusIntent, Modifier.fillMaxWidth().testTag(ChatSlotTags.STATUS))
+                    ChatHeader(status, onStatusIntent) {
+                        TopBar(
+                            onBack = onBack,
+                            title = subagents.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_usage_title_fallback),
+                            usage = usage,
+                            onUsageIntent = onUsageIntent,
+                            subagents = subagents,
+                            onSubagentIntent = onSubagentIntent,
+                            actions = actions,
+                            onActionsIntent = onActionsIntent,
+                            hasPendingCards = forms.cards.isNotEmpty() || permissions.cards.isNotEmpty() ||
+                                forms.error != null || permissions.error != null,
+                        )
+                    }
                 },
                 timeline = {
                     ChatTimeline(
@@ -229,11 +234,27 @@ fun ChatScreen(
     }
 }
 
-/** The top bar's least height, room for the title over its usage line. */
+/** The preferred height for the title over its usage line. */
 private val TOP_BAR_HEIGHT: Dp = 56.dp
 
 private val TOP_BAR_BUTTON_WIDTH: Dp = 48.dp
 private val PREFERRED_TITLE_WIDTH: Dp = 192.dp
+
+@Composable
+private fun ChatHeader(status: StatusState, onStatusIntent: (StatusIntent) -> Unit, bar: @Composable () -> Unit) {
+    Layout(content = {
+        bar()
+        StatusBanner(status, onStatusIntent, Modifier.fillMaxWidth().testTag(ChatSlotTags.STATUS))
+    }) { (top, strip), constraints ->
+        val bannerRoom = (constraints.maxHeight - TOP_BAR_HEIGHT.roundToPx()).coerceAtLeast(0)
+        val banner = strip.measure(constraints.copy(maxHeight = bannerRoom))
+        val toolbar = top.measure(constraints.copy(maxHeight = constraints.maxHeight - banner.height))
+        layout(constraints.maxWidth, toolbar.height + banner.height) {
+            toolbar.placeRelative(0, 0)
+            banner.placeRelative(0, toolbar.height)
+        }
+    }
+}
 
 /**
  * Files, Git and the session menu can move together to a second line if the timeline
@@ -249,14 +270,15 @@ private fun TopBar(
     onSubagentIntent: (SubagentIntent) -> Unit,
     actions: ActionsState,
     onActionsIntent: (ActionsIntent) -> Unit,
+    hasPendingCards: Boolean,
 ) {
     val spacing = PhopencodeTheme.spacing
     val colors = MaterialTheme.colorScheme
     Layout(
-        modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerLow),
+        modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerLow).horizontalScroll(rememberScrollState()),
         content = {
             if (onBack != null) {
-                IconButton(onClick = onBack, modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.BACK)) {
+                IconButton(onClick = onBack, modifier = Modifier.size(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.BACK)) {
                     Icon(
                         imageVector = PhopencodeIcons.Back,
                         contentDescription = stringResource(UiR.string.ui_common_navigate_back),
@@ -269,7 +291,7 @@ private fun TopBar(
             UsageBar(
                 state = usage,
                 onIntent = onUsageIntent,
-                modifier = Modifier.heightIn(min = TOP_BAR_HEIGHT).testTag(ChatSlotTags.USAGE),
+                modifier = Modifier.testTag(ChatSlotTags.USAGE),
                 title = title,
             )
             SubagentBadge(
@@ -285,45 +307,56 @@ private fun TopBar(
                     actions,
                     onActionsIntent,
                     Modifier.testTag(ChatSlotTags.ACTIONS),
-                    buttonModifier = Modifier.width(TOP_BAR_BUTTON_WIDTH),
+                    buttonModifier = Modifier.size(TOP_BAR_BUTTON_WIDTH),
+                    showStatus = false,
                 )
             }
+            Box { SessionActionStatus(actions, Modifier.padding(horizontal = spacing.sm)) }
         },
-    ) { (navigation, heading, count, buttons), constraints ->
-        val width = constraints.maxWidth
+    ) { (navigation, heading, count, buttons, progress), constraints ->
+        // fillMaxWidth fixes the viewport; horizontalScroll relaxes only its maximum.
+        val viewport = constraints.minWidth
         val loose = constraints.copy(minWidth = 0)
         val back = navigation.measure(loose)
+        val trailing = buttons.measure(loose)
         val target = TOP_BAR_BUTTON_WIDTH.roundToPx()
-        val minActionsWidth = 3 * target
+        val badge = count.measure(loose.copy(maxWidth = maxOf(target, (viewport - back.width) / 2)))
+        val leading = back.width + badge.width
+        val minHeading = maxOf(heading.maxIntrinsicHeight(maxOf(target, viewport - leading)), back.height, badge.height)
+        val preferredHeight = TOP_BAR_HEIGHT.roundToPx()
+        val headingHeight = maxOf(preferredHeight, minHeading)
         val wrapBudget = constraints.maxHeight - TIMELINE_MIN_HEIGHT.roundToPx() - spacing.touchTarget.roundToPx()
-        val afterBack = width - back.width
-        val headingHeight = maxOf(TOP_BAR_HEIGHT.roundToPx(), back.height)
-        val canWrap = wrapBudget >= headingHeight + target
-        val badgeConstraints = if (canWrap) {
-            loose.copy(maxWidth = afterBack / 2, maxHeight = wrapBudget - target)
-        } else {
-            loose.copy(maxWidth = (afterBack - minActionsWidth - target).coerceIn(0, afterBack / 2))
-        }
-        val badge = count.measure(badgeConstraints)
-        val available = afterBack - badge.width
-        val actionConstraints = if (canWrap) {
-            loose.copy(maxHeight = wrapBudget - maxOf(headingHeight, badge.height))
-        } else {
-            loose.copy(maxWidth = maxOf(available - target, minActionsWidth).coerceAtMost(available))
-        }
-        val trailing = buttons.measure(actionConstraints)
-        val wrap = canWrap && available - trailing.width < minOf(width / 2, PREFERRED_TITLE_WIDTH.roundToPx())
-        val titleWidth = if (wrap) available else available - trailing.width
-        val titleHeight = if (wrap) wrapBudget - trailing.height else constraints.maxHeight
-        val label = heading.measure(Constraints(minWidth = titleWidth, maxWidth = titleWidth, maxHeight = titleHeight))
-        val firstHeight = maxOf(back.height, label.height, badge.height)
-        val height = if (wrap) firstHeight + trailing.height else maxOf(firstHeight, trailing.height)
+        val status = progress.measure(loose.copy(maxWidth = viewport))
+        val inlineSpace = viewport - leading - trailing.width - status.width
+        val wrap = inlineSpace < minOf(viewport / 2, PREFERRED_TITLE_WIDTH.roundToPx()) &&
+            headingHeight + maxOf(trailing.height, status.height) <= wrapBudget
+        val statusBudget = if (wrap || hasPendingCards) wrapBudget else constraints.maxHeight
+        val controlsHeight = if (wrap) headingHeight + trailing.height else maxOf(minHeading, trailing.height)
+        val statusSpace = viewport - trailing.width - (if (wrap) 0 else leading + target)
+        val separateStatus = status.width > 0 && status.width > statusSpace && controlsHeight + status.height <= statusBudget
+        val statusHeight = if (separateStatus) status.height else 0
+        val actionsWidth = trailing.width + if (separateStatus) 0 else status.width
+        val fixedWidth = leading + if (wrap) 0 else actionsWidth
+        val width = maxOf(viewport, fixedWidth + target, actionsWidth)
+        val titleWidth = width - fixedWidth
+        val titleRoom = constraints.maxHeight - statusHeight
+        val label = heading.measure(
+            Constraints.fixedWidth(titleWidth).copy(minHeight = minOf(preferredHeight, titleRoom), maxHeight = titleRoom),
+        )
+        val actionsHeight = if (separateStatus) trailing.height else maxOf(trailing.height, status.height)
+        val firstHeight = maxOf(back.height, label.height, badge.height, if (wrap) 0 else actionsHeight)
+        val height = firstHeight + (if (wrap) actionsHeight else 0) + statusHeight
         layout(width, height) {
-            val rowHeight = if (wrap) firstHeight else height
-            back.placeRelative(0, (rowHeight - back.height) / 2)
-            label.placeRelative(back.width, (rowHeight - label.height) / 2)
-            badge.placeRelative(back.width + label.width, (rowHeight - badge.height) / 2)
-            trailing.placeRelative(width - trailing.width, if (wrap) firstHeight else (height - trailing.height) / 2)
+            back.placeRelative(0, (firstHeight - back.height) / 2)
+            label.placeRelative(back.width, (firstHeight - label.height) / 2)
+            badge.placeRelative(back.width + label.width, (firstHeight - badge.height) / 2)
+            val centerY = if (wrap) firstHeight + actionsHeight / 2 else firstHeight / 2
+            trailing.placeRelative(width - trailing.width, centerY - trailing.height / 2)
+            if (separateStatus) {
+                status.placeRelative(0, height - status.height)
+            } else {
+                status.placeRelative(width - actionsWidth, centerY - status.height / 2)
+            }
         }
     }
 }
@@ -342,7 +375,7 @@ private fun FolderButtons(actions: ActionsState, onActionsIntent: (ActionsIntent
         onClick = { onActionsIntent(ActionsIntent.OpenFiles) },
         enabled = known,
         colors = colors,
-        modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_FILES),
+        modifier = Modifier.size(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_FILES),
     ) {
         Icon(imageVector = PhopencodeIcons.Folder, contentDescription = stringResource(R.string.chat_actions_open_files))
     }
@@ -350,7 +383,7 @@ private fun FolderButtons(actions: ActionsState, onActionsIntent: (ActionsIntent
         onClick = { onActionsIntent(ActionsIntent.OpenGit) },
         enabled = known,
         colors = colors,
-        modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_GIT),
+        modifier = Modifier.size(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_GIT),
     ) {
         Icon(imageVector = PhopencodeIcons.Git, contentDescription = stringResource(R.string.chat_actions_open_git))
     }

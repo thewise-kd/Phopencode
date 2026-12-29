@@ -1,5 +1,9 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -58,6 +62,7 @@ class ChatShortWindowTest {
     val compose = createComposeRule()
 
     private val route = ChatRoute.Chat(sessionId = "ses_1")
+    private val chatModifier = mutableStateOf<Modifier>(Modifier)
     private val prompts = (1..12).map { n ->
         val id = MessageId("msg_u$n")
         TimelineItem.User(TimelineKey.message(id), id, text = "Prompt $n")
@@ -69,7 +74,12 @@ class ChatShortWindowTest {
         cards = (1..count).map { n -> FormCardState(formId = FormId("frm_$n"), sessionId = SessionId("ses_1")) },
     )
 
-    private fun setChat(forms: FormsState, status: StatusState = StatusState(ChatStatus.Idle), onBack: (() -> Unit)? = null) {
+    private fun setChat(
+        forms: FormsState,
+        status: StatusState = StatusState(ChatStatus.Idle),
+        onBack: (() -> Unit)? = null,
+        actions: ActionsState = ActionsState(),
+    ) {
         compose.setContent {
             PhopencodeTheme {
                 ChatScreen(
@@ -96,8 +106,9 @@ class ChatShortWindowTest {
                     onPaletteIntent = {},
                     switcher = SwitcherState(),
                     onSwitcherIntent = {},
-                    actions = ActionsState(),
+                    actions = actions,
                     onActionsIntent = {},
+                    modifier = chatModifier.value,
                     onBack = onBack,
                 )
             }
@@ -127,6 +138,30 @@ class ChatShortWindowTest {
     @Test
     fun `a short chat opened from Sessions keeps permissions and forms reachable`() = assertShortWindow(onBack = {})
 
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp")
+    fun `the disconnected strip leaves pending cards reachable with 272 dp above the composer`() {
+        val forms = formsOf(2)
+        setChat(forms, StatusState(ChatStatus.Disconnected), onBack = {})
+        val composer = compose.onNodeWithTag(ChatSlotTags.COMPOSER).getUnclippedBoundsInRoot()
+        chatModifier.value = Modifier.height(composer.bottom - composer.top + 272.dp)
+
+        compose.onNodeWithTag(ChatSlotTags.STATUS).assertIsDisplayed()
+        assertCardsReachable(forms, bounds("placeholder:$route"))
+        assertTrue(bounds(ChatSlotTags.TIMELINE).height >= px(120.dp) - 1f)
+    }
+
+    @Test
+    @Config(qualifiers = "en-w240dp-h640dp")
+    fun `a busy status cannot take the last space for scrolling pending cards`() {
+        val forms = formsOf(2)
+        setChat(forms, StatusState(ChatStatus.Disconnected), onBack = {}, actions = ActionsState(compacting = true))
+        val composer = compose.onNodeWithTag(ChatSlotTags.COMPOSER).getUnclippedBoundsInRoot()
+        val banner = compose.onNodeWithTag(ChatSlotTags.STATUS).getUnclippedBoundsInRoot()
+        chatModifier.value = Modifier.width(240.dp).height(composer.bottom - composer.top + (banner.bottom - banner.top) + 180.dp)
+        assertCardsReachable(forms, bounds("placeholder:$route"))
+    }
+
     private fun assertShortWindow(onBack: (() -> Unit)?) {
         val forms = formsOf(2)
         setChat(forms, onBack = onBack)
@@ -138,7 +173,11 @@ class ChatShortWindowTest {
 
         assertFullyInside(ChatSlotTags.SWITCHER, window)
         assertFullyInside(ChatSlotTags.COMPOSER, window)
+        assertCardsReachable(forms, window)
+        compose.onNodeWithTag(timelineItemTag(latest.key)).assertIsDisplayed()
+    }
 
+    private fun assertCardsReachable(forms: FormsState, window: Rect) {
         val area = bounds(ChatSlotTags.INTERACTIONS)
         assertTrue(area.height > 0f, "No room to scroll pending cards in $window")
         val cards = listOf(ChatSlotTags.permission(permission.requestId)) + forms.cards.map { ChatSlotTags.form(it.formId) }
@@ -147,8 +186,6 @@ class ChatShortWindowTest {
             val card = bounds(tag)
             assertTrue(card.top < area.bottom && card.bottom > area.top, "$tag at $card is outside the cards' area $area")
         }
-
-        compose.onNodeWithTag(timelineItemTag(latest.key)).assertIsDisplayed()
     }
 
     @Test

@@ -69,9 +69,8 @@ internal fun topBarActionColors(): IconButtonColors = IconButtonDefaults.iconBut
  * - **The button:** a "more" icon button, named for a screen reader, sized by [buttonModifier], that sends
  *   [ActionsIntent.OpenMenu]; it cannot be tapped until [ActionsState.enabled], but always keeps
  *   its place in the chat.
- * - **The status:** while a compaction is on its way or on the server, or a fork or a new session
- *   (the `/new` built-in) is on its way, a short still text before the button says so, on the same
- *   line, so the row grows no taller.
+ * - **The status:** [showStatus] puts [SessionActionStatus] before the button unless the top bar
+ *   places it separately to give it more room.
  * - **The menu:** while [ActionsState.menuOpen], a dialog with compact and fork, the whole session,
  *   each with a line on what it does; each sends [ActionsIntent.Request], and both are disabled
  *   while an action runs, with a note saying so. Below them, "Live preview" sends
@@ -94,10 +93,15 @@ fun SessionActionsMenu(
     onIntent: (ActionsIntent) -> Unit,
     modifier: Modifier = Modifier,
     buttonModifier: Modifier = Modifier,
+    showStatus: Boolean = true,
 ) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        // Reserve the button's width before measuring the status on narrow screens.
-        state.statusRes()?.let { Status(it, Modifier.weight(1f, fill = false)) }
+        if (showStatus) {
+            SessionActionStatus(
+                state,
+                Modifier.weight(1f, fill = false).padding(start = PhopencodeTheme.spacing.sm).widthIn(max = STATUS_MAX_WIDTH),
+            )
+        }
         IconButton(
             onClick = { onIntent(ActionsIntent.OpenMenu) },
             enabled = state.enabled,
@@ -127,7 +131,8 @@ private fun ActionsState.statusRes(): Int? = when {
 }
 
 @Composable
-private fun Status(@StringRes text: Int, modifier: Modifier) {
+internal fun SessionActionStatus(state: ActionsState, modifier: Modifier = Modifier) {
+    val text = state.statusRes() ?: return
     Text(
         text = stringResource(text),
         style = MaterialTheme.typography.labelLarge,
@@ -135,8 +140,6 @@ private fun Status(@StringRes text: Int, modifier: Modifier) {
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier
-            .padding(start = PhopencodeTheme.spacing.sm)
-            .widthIn(max = STATUS_MAX_WIDTH)
             .testTag(ActionsTags.STATUS)
             .semantics { liveRegion = LiveRegionMode.Polite },
     )
