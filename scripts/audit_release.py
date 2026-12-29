@@ -102,10 +102,11 @@ public too. Locations are `path` or `path:line` in the working tree, and
      and other HTTP clients) appear only in NETWORK_CODE: the SSH connection and the tunnel
      that carries the opencode API to the server's 127.0.0.1. Code that hands a URL to another
      app (`UriHandler`, `ACTION_VIEW`, custom tabs) appears only in LINK_OPENERS. A file in
-     NETWORK_SCOPES may use only the APIs listed there for it. No main source opens a listening
-     or datagram socket, except the live preview's bridge (PREVIEW_BRIDGE, decision D9), and it
+     NETWORK_SCOPES may use only the APIs listed there for it. Only the live preview's bridge
+     (PREVIEW_BRIDGE, decision D9) may open a listening socket, and it
      only as `ServerSocket(port, backlog, 127.0.0.1)` with the address built from its bytes:
      another address, a later `bind`, a constructor reference or an alias is reported.
+     Only PORT_KNOCKER (D10) may open a datagram socket: ephemeral, for outbound knocks only.
    - A URL literal in main code or resources (comments and XML namespaces aside; assets are
      data that is shown or parsed, never fetched) names 127.0.0.1, a reserved domain, a
      templated host (see url_host: a templated port, path or user does not count), or a host
@@ -1506,6 +1507,7 @@ _PREVIEW_UI = f"feature/preview/ui/{_PACKAGE}/feature/preview/ui"
 # The one main-source file that may listen on a socket (D9): only with a ServerSocket bound to
 # 127.0.0.1 in its constructor, see audit_preview_bridge.
 PREVIEW_BRIDGE = f"{_PREVIEW_LOGIC}/transport/LoopbackBridge.kt"
+PORT_KNOCKER = f"core/ssh/{_PACKAGE}/core/ssh/knock/PortKnocker.kt"
 WEB_DATA_WIPE = f"app/{_PACKAGE}/di/AppModules.kt"
 URI_PARSERS = (
     f"core/markdown/{_PACKAGE}/core/markdown/LinkPolicy.kt",
@@ -1521,6 +1523,9 @@ URI_PARSERS = (
 NETWORK_CODE = {
     **{path: "parses URI components locally for validation or port selection" for path in URI_PARSERS},
     WEB_DATA_WIPE: "deletes browser data and clears the WebView cache on device wipe",
+    PORT_KNOCKER:
+        "optional knockd probes to the resolved SSH address (D10): a short TCP connect or "
+        "an empty UDP send from an ephemeral socket (audit_port_knocker)",
     "core/ssh/src/main/":
         "the SSH connection (sshj, the host name lookup it needs) and the direct-tcpip tunnel; "
         "the tunnel's SocketFactory is the only way other code reaches the server",
@@ -1558,6 +1563,11 @@ _WEB_DATA = ("android.webkit.CookieManager", "android.webkit.WebStorage", "andro
 NETWORK_SCOPES = {
     **{path: ("java.net.URI",) for path in URI_PARSERS},
     WEB_DATA_WIPE: ("android.webkit.WebView", "androidx.webkit.WebStorageCompat", *_WEB_DATA),
+    PORT_KNOCKER: (
+        "java.net.ConnectException", "java.net.DatagramPacket", "java.net.DatagramSocket",
+        "java.net.InetAddress", "java.net.InetSocketAddress", "java.net.Proxy", "java.net.Socket",
+        "java.net.SocketException", "java.net.SocketTimeoutException",
+    ),
     f"core/remote/{_PACKAGE}/core/remote/preview/ListenTable.kt":
         ("java.net.InetAddress", "java.net.UnknownHostException"),
     PREVIEW_BRIDGE: (
@@ -1624,7 +1634,7 @@ NETWORK_APIS = (
 NETWORK_WILDCARDS = ("java.net", "javax.net", "java.nio.channels", "android.webkit", "androidx.webkit",
                      "android.app", "android.net")
 NETWORK_API = DottedNames(NETWORK_APIS, NETWORK_WILDCARDS)
-# Names that open a listening or datagram socket. Only PREVIEW_BRIDGE may, and only ServerSocket.
+# Names that open a listening or datagram socket. The D9 and D10 exceptions are checked separately.
 LISTENING_API = re.compile(
     r"\b(?:ServerSocket|ServerSocketChannel|AsynchronousServerSocketChannel|ServerSocketFactory"
     r"|SSLServerSocket|SSLServerSocketFactory|createServerSocket|DatagramSocket|MulticastSocket"
@@ -2098,6 +2108,32 @@ def audit_preview_bridge(path, code, neighbours=()):
     return problems
 
 
+def audit_port_knocker(code):
+    """D10: allow only the reviewed outbound probes, never a listener or explicit bind."""
+    # Remove only plain imports and the reviewed call forms. Aliases, constructor references
+    # and calls with other arguments stay visible, as do calls inside the socket lambdas.
+    imports = "|".join(map(re.escape, NETWORK_SCOPES[PORT_KNOCKER]))
+    reviewed = re.compile(
+        rf"^[ \t]*import[ \t]+(?:{imports})[ \t]*$"
+        r"|\bDatagramSocket\(\)\.useCancellable\b"
+        r"|\bSocket\(Proxy\.NO_PROXY\)\.useCancellable\b"
+        r"|\bInetSocketAddress\(address,\s*step\.port\)"
+        r"|\bsocket\.connect\(target,\s*TCP_TIMEOUT_MILLIS\)"
+        r"|\bsocket\.send\(DatagramPacket\(ByteArray\(0\),\s*0,\s*target\)\)",
+        re.M,
+    )
+    remaining = reviewed.sub(lambda m: blank(m.group()), code)
+    for pattern in (LISTENING_API, re.compile(r"\b(?:bind|receive|accept|listen)\b")):
+        for match in pattern.finditer(remaining):
+            yield f"{PORT_KNOCKER}:{line_of(code, match.start())}: listening socket or inbound use forbidden by D10"
+    other = re.compile(
+        r"\b(?:Socket|DatagramPacket|InetSocketAddress|connect|send|getByName|getAllByName)\b"
+        r"|\bjava\s*\.\s*net\b"
+    )
+    for match in other.finditer(remaining):
+        yield f"{PORT_KNOCKER}:{line_of(code, match.start())}: network API outside reviewed D10 probes"
+
+
 def audit_wipe_webview(code):
     """The wipe's temporary WebView may only clear its caches and be destroyed."""
     # Require a local at the start of this exact cleanup block. A property could
@@ -2153,6 +2189,8 @@ def audit_app_network(root, files, test_support):
                     if other != path and other.startswith(module) and other.endswith((".kt", ".java"))
                 ]
                 problems.extend(audit_preview_bridge(path, code, neighbours))
+            elif path == PORT_KNOCKER:
+                problems.extend(audit_port_knocker(code))
             else:
                 for match in LISTENING_API.finditer(code):
                     problems.append(

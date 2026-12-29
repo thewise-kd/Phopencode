@@ -132,6 +132,38 @@ tekrar görünmesini sağlar.
      `opencode serve`'ü kullanmasını istiyorsan. Çalışan sunucuyu otomatik bulması için boş bırak.
 3. Kaydet.
 
+### Port tıklatma (`knockd`, isteğe bağlı)
+
+**Yalnızca geliştirme derlemelerinde:** v0.2.0 APK'sında bu seçenek yoktur. Sunucun SSH portunu
+açmak için zaten `knockd` kullanmıyorsa bu ayarı kapalı bırak. Her profilde varsayılan olarak
+kapalıdır.
+
+1. Sunucuyu eklerken ya da düzenlerken **Port tıklatma (knockd)** bölümünü genişlet ve
+   **Port tıklatmayı kullan** seçeneğini aç.
+2. **Açma dizisi** altında sunucunun beklediği 1–8 adımı sırayla gir. Her adımda portu
+   (1–65535) yaz ve **TCP** ya da **UDP** seç. Sonraki adım için **Açma adımı ekle**'ye dokun.
+3. Sunucun kapatma dizisi de kullanıyorsa **Kapatma dizisi (isteğe bağlı)** altında
+   **Kapatma adımı ekle**'ye dokunarak aynı şekilde en fazla 8 adım gir. Yoksa boş bırak.
+4. **Adımlar arası bekleme (ms)** her iki dizi için geçerlidir (0–2000, varsayılan 150).
+   **Tıklatma sonrası bekleme (ms)** son açma adımıyla SSH bağlantısının başlaması arasındaki
+   süredir (0–5000, varsayılan 400). **Kaydet**'e dokun.
+
+Uygulama, otomatik yeniden bağlantılar dahil her SSH bağlantı denemesinden önce açma dizisini
+yalnızca profildeki SSH sunucusu için çözümlediği IP adresine gönderir. Tıklatmalar ve bekleme
+süreleri, SSH bağlantısı için tanınan 15 saniyeye dahildir. Adımların sunucunun süre sınırını
+da aşmamasına dikkat et. Uygulama kapatma dizisini yalnızca **Bağlantıyı kes**'e dokunduğunda
+göndermeyi dener. Bağlantı koptuğunda ya da yeniden bağlanırken göndermez. Bu deneme 3 saniye
+ile sınırlıdır; portun kapanacağı garanti değildir.
+
+**Mobil veride SSH bağlantısı zaman aşımına uğrarsa** Wi-Fi ile dene. Operatörün UDP'yi
+engelleyebilir. CGNAT kullanıyorsa genel IP adresini başka kullanıcılarla paylaşabilirsin ya da
+tıklatmalar ve SSH bağlantısı sunucuya farklı IP adreslerinden ulaşabilir.
+
+**SSH anahtarlarını kullanmaya devam et.** Uygulama dizileri telefonda şifreli saklar, ancak
+paketleri gözlemleyen biri dizileri tekrar gönderebilir. Port tıklatma SSH portunu tarayıcılardan
+gizleyebilir; SSH ile kimlik doğrulamanın ya da VPN'in yerini almaz. Kayıtlı dizileri silmek
+için **Port tıklatmayı kullan** seçeneğini kapatıp profili kaydet ya da profili sil.
+
 ### SSH anahtarları
 
 **Anahtarları yönet** altında şunları yapabilirsin:

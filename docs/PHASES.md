@@ -941,7 +941,7 @@ Addresses every verified security, functional, release-gate and documentation fi
 
 ### P17: Optional port knocking (`knockd`)
 
-Placed right after P16 because servers protected by `knockd` cannot be reached (and cannot reconnect automatically after sleep or network changes) without port knocking. Optional per server profile (off by default), stored encrypted in `SecretStore`, and targeting only the profile's single resolved SSH host IP before every connect and reconnect. No new module and no new dependency; narrow audited exception `D10` for `DatagramSocket` in `PortKnocker.kt`.
+P17 adds optional `knockd` support in development builds, after v0.2.0. Each server profile defaults to off. When enabled, the app stores the TCP/UDP sequence encrypted in `SecretStore` and sends it only to the resolved IP used for that SSH attempt, including on reconnect after sleep or a network change. Only an explicit disconnect triggers a best-effort close sequence. Knocks can be replayed and never replace SSH authentication. No new module or dependency; `D10` limits the `DatagramSocket` exception to `PortKnocker.kt`.
 
 **G1 (contract and encrypted profile storage)**
 

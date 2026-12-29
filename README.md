@@ -144,6 +144,14 @@ Not included in this release: a terminal, git stash/merge conflict resolution/re
 managing MCP servers or provider credentials
 ([full list](docs/PHASES.md#out-of-scope-first-release)).
 
+### Optional port knocking
+
+**Development builds only.** The v0.2.0 APK does not support `knockd`. If your server uses it,
+enable **Port knocking (knockd)** in that server's profile (off by default) and enter the TCP/UDP
+sequence your server expects. The app sends it to the SSH server's IP before each connection and
+reconnection. The sequence is encrypted on the phone, but anyone who observes it on the network
+can replay it. It does not replace SSH keys or a VPN. See the [setup guide](docs/INSTALL.md).
+
 ## How it works
 
 ```text
@@ -157,7 +165,7 @@ managing MCP servers or provider credentials
 +---------------+   and event stream          +---------------------------------------+
 ```
 
-- Everything goes through one SSH connection. The opencode HTTP API and its live event stream
+- One SSH connection carries all project traffic. The opencode HTTP API and its live event stream
   travel through an SSH tunnel to `127.0.0.1` on the server.
 - `opencode serve` listens on loopback only, so nothing new is exposed to the internet. On the
   phone the tunnel opens no local port either, so other apps cannot reach it.
@@ -170,7 +178,7 @@ managing MCP servers or provider credentials
 - The live preview lists the server's listening ports read-only and reaches the
   port you pick through a tunnel pinned to that port on the server's loopback. While its screen
   is open, a temporary bridge on the phone's `127.0.0.1`, guarded by a per-session secret, feeds
-  the page to an isolated WebView: the one exception to "no local port on the phone".
+  the page to an isolated WebView: the only time the app listens for connections on the phone.
 
 ### Server requirements
 
@@ -252,7 +260,7 @@ Features: `connect`, `sessions`, `chat`, `files`, `git`, `catalog`, `notify`, `s
   key in the Android Keystore; profiles hold no passwords. App data is excluded from cloud backup
   and device transfer.
 - **Nothing is exposed.** opencode listens on `127.0.0.1` only and is reached through the SSH
-  tunnel; the phone opens no local port. The one exception is the live preview:
+  tunnel. The app listens for connections only during live preview:
   while its screen is open, a bridge listens on the phone's `127.0.0.1` and refuses every
   connection without that preview's random secret.
 - **The app does not take over your server.** It never uses `sudo`, never stops, kills or

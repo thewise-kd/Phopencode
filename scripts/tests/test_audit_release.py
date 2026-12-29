@@ -1551,6 +1551,69 @@ class NetworkRules(AuditCase):
         self.assert_problem("helper/install.sh:2", "network")
 
 
+PORT_KNOCKER = f"core/ssh/{KT}/core/ssh/knock/PortKnocker.kt"
+
+
+class PortKnockNetworkRules(AuditCase):
+    """P17.5: D10 permits outbound knocks in one SSH source file only."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_clean_repo()
+
+    def test_reviewed_knocks_pass_only_at_the_exact_path(self):
+        source = (REPO_ROOT / PORT_KNOCKER).read_text(encoding="utf-8")
+        self.track(PORT_KNOCKER, source)
+        self.assert_clean()
+        for path in (
+            PORT_KNOCKER.replace("PortKnocker.kt", "Other.kt"),
+            PORT_KNOCKER.replace("/knock/", "/connect/"),
+        ):
+            self.track(path, "fun knock() = java.net.DatagramSocket()\nfun listen() = java.net.ServerSocket(0)\n")
+            result = self.check()
+            self.assert_problem(f"{path}:1", "listening socket", result)
+            self.assert_problem(f"{path}:2", "listening socket", result)
+
+    def test_knocker_rejects_listeners_and_non_ephemeral_or_inbound_udp(self):
+        samples = (
+            "import java.net.DatagramSocket as Udp",
+            "typealias Udp = DatagramSocket",
+            "val factory = ::DatagramSocket",
+            "val udp = java.net.DatagramSocket(port)",
+            "val udp = DatagramSocket(null)",
+            "val server = ServerSocket(0)",
+            "val channel = DatagramChannel.open()",
+            "val group = MulticastSocket()",
+            "socket.bind(local)",
+            "socket.receive(packet)",
+            "val read = socket::receive",
+            "with(socket) { `bind`(local) }",
+            "socket.accept()",
+        )
+        self.track(PORT_KNOCKER, "\n".join(samples))
+        result = self.check()
+        for number, sample in enumerate(samples, 1):
+            with self.subTest(sample=sample):
+                self.assert_problem(f"{PORT_KNOCKER}:{number}", "listening socket", result)
+
+    def test_knocker_cannot_use_other_network_apis_or_targets(self):
+        samples = (
+            "import java.net.*",
+            "import okhttp3.OkHttpClient",
+            "import java.net.URL",
+            "val ip = InetAddress.getByName(host)",
+            "val target = InetSocketAddress(host, port)",
+            "val tcp = Socket(host, port)",
+            "socket.connect(other)",
+            "socket.send(DatagramPacket(data, data.size, other))",
+        )
+        self.track(PORT_KNOCKER, "\n".join(samples))
+        result = self.check()
+        for number, sample in enumerate(samples, 1):
+            with self.subTest(sample=sample):
+                self.assert_problem(f"{PORT_KNOCKER}:{number}", "network API", result)
+
+
 PREVIEW_LOGIC = f"feature/preview/logic/{KT}/feature/preview/logic"
 PREVIEW_UI = f"feature/preview/ui/{KT}/feature/preview/ui"
 BRIDGE = f"{PREVIEW_LOGIC}/transport/LoopbackBridge.kt"
