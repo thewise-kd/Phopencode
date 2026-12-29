@@ -123,13 +123,21 @@ internal class MessageServer : Dispatcher() {
             body["files"]?.let { files ->
                 putJsonArray("files") {
                     files.jsonArray.forEach { file ->
+                        val uri = file.jsonObject.getValue("uri").jsonPrimitive.content
                         add(
                             buildJsonObject {
-                                put("data", "")
-                                put("mime", "text/plain")
-                                putJsonObject("source") {
-                                    put("type", "uri")
-                                    put("uri", file.jsonObject.getValue("uri"))
+                                if (uri.startsWith("data:")) {
+                                    put("data", uri.substringAfter(','))
+                                    put("mime", uri.substringAfter(':').substringBefore(';'))
+                                    putJsonObject("source") { put("type", "inline") }
+                                    put("name", file.jsonObject.getValue("name"))
+                                } else {
+                                    put("data", "")
+                                    put("mime", "text/plain")
+                                    putJsonObject("source") {
+                                        put("type", "uri")
+                                        put("uri", uri)
+                                    }
                                 }
                             },
                         )

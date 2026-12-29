@@ -20,6 +20,8 @@ import io.github.thewisekd.phopencode.core.model.MessageId
 import io.github.thewisekd.phopencode.core.model.ModelRef
 import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.model.SessionRevert
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.builtins.ListSerializer
@@ -52,9 +54,20 @@ import kotlinx.serialization.json.JsonObject
  */
 internal class HttpMessageApi(private val transport: HttpTransport) : MessageApi {
     override suspend fun prompt(sessionId: SessionId, prompt: Prompt): InboxItem {
+        // Snapshot and revalidate caller-owned lists before any encoding or suspension.
+        val snapshot = prompt.copy(files = prompt.files.toList(), images = prompt.images.toList())
+        if (snapshot.images.isEmpty()) return sendPrompt(sessionId, snapshot)
+        // Both encoding the images and serializing the JSON can process several MiB.
+        return withContext(Dispatchers.Default) { sendPrompt(sessionId, snapshot) }
+    }
+
+    private suspend fun sendPrompt(sessionId: SessionId, prompt: Prompt): InboxItem {
         val body = PromptBody(
             text = prompt.text,
-            files = prompt.files.map(PromptBody::FileInputWire).ifEmpty { null },
+            files = buildList {
+                prompt.files.mapTo(this) { PromptBody.FileInputWire(it) }
+                prompt.images.mapTo(this) { PromptBody.FileInputWire(it) }
+            }.ifEmpty { null },
             agents = prompt.agents.map(::AgentAttachmentWire).ifEmpty { null },
             // The server takes a skill's `id`, the name `CatalogApi` lists as `Skill.id`.
             skills = prompt.skills.map(::SkillAttachmentWire).ifEmpty { null },

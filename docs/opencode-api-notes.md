@@ -72,6 +72,26 @@ V2 message types: `user`, `assistant`, `synthetic`, `system`, `skill`, `shell`, 
 
 V1 part types: `text`, `reasoning`, `tool`, `file`, `subtask`, `agent`, `step-start`, `step-finish`, `snapshot`, `patch`, `retry`, `compaction`.
 
+### V2 prompt images (P18.4, verified live 2026-12-30)
+
+`POST /api/session/{id}/prompt` takes images in `files` alongside server paths. Each image is
+`{"uri":"data:<mime>;base64,<standard padded base64 without line breaks>","name":"example.png"}`.
+`text` is required but may be `""`. With no images the existing prompt body stays unchanged.
+
+- [V2 API](https://opencode.ai/v2/docs/api) and [published OpenAPI](https://opencode.ai/v2/openapi.json):
+  `PromptInput.FileAttachment` requires `uri` and permits `name`. The published URI description
+  explicitly allows `data:` URLs and says “Up to 20 MB”. The 2.2.5 server's `/openapi.json` only
+  specifies a string here; the app does not rely on that upper limit.
+- An isolated `opencode serve` (`GET /api/info`: 2.2.5) accepted synthetic fixtures with
+  `resume:false` (no model call): an image-only PNG and a text prompt with PNG, WebP, JPEG and PNG.
+  Both returned 200. `data.payload.files` and `GET /api/session/{id}/inbox` agreed on name, MIME
+  and bytes for each small fixture. The **response** uses `Prompt.FileAttachment` with `data`,
+  `mime`, `source:{"type":"inline"}` and `name`; the app keeps only the name.
+- App limits: four images per prompt, 1 byte through 4 MiB each **before** Base64, PNG/JPEG/WebP
+  only. A boundary request with four synthetic PNGs padded to 4 MiB each also returned 200;
+  the inbox retained four named PNGs but the server re-encoded them. Do not assume byte identity
+  for large images. Sessions were deleted, the temporary server stopped and fixture data removed.
+
 ## SSE event stream
 
 | Topic | V2 | V1 (verified) |

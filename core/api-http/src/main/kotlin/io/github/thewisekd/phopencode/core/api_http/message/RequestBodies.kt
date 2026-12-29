@@ -1,5 +1,7 @@
 package io.github.thewisekd.phopencode.core.api_http.message
 
+import io.github.thewisekd.phopencode.core.api.PromptImage
+import java.util.Base64
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -20,7 +22,12 @@ internal class PromptBody(
 ) {
     /** `PromptInput.FileAttachment`: the server resolves [uri] and answers with the file's data. */
     @Serializable
-    class FileInputWire(val uri: String)
+    class FileInputWire(val uri: String, val name: String? = null) {
+        constructor(image: PromptImage) : this(
+            uri = "data:${image.mimeType};base64,${Base64.getEncoder().encodeToString(image.bytes)}",
+            name = image.name,
+        )
+    }
 }
 
 /** `POST .../command`. The server requires `text`, empty or not. */

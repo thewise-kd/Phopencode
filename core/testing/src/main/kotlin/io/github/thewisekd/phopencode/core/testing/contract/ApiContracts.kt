@@ -14,6 +14,7 @@ import io.github.thewisekd.phopencode.core.api.Page
 import io.github.thewisekd.phopencode.core.api.PageCursor
 import io.github.thewisekd.phopencode.core.api.Prompt
 import io.github.thewisekd.phopencode.core.api.PromptDelivery
+import io.github.thewisekd.phopencode.core.api.PromptImage
 import io.github.thewisekd.phopencode.core.api.ServerEvent
 import io.github.thewisekd.phopencode.core.api.SessionParentFilter
 import io.github.thewisekd.phopencode.core.api.SessionQuery
@@ -633,6 +634,15 @@ fun messageApiContract(newHarness: suspend () -> ApiHarness): List<ContractCase>
         val item = harness.client.messages.prompt(SESSION, prompt)
         expectEqual<InboxContent>(InboxContent.User("hello", listOf("a.txt"), listOf("agent"), listOf("skill")), item.content, "content")
         expectEqual(PromptDelivery.Queue, item.delivery, "delivery")
+    }
+    case("image prompts keep only the names after file paths in the inbox") {
+        val harness = newHarness()
+        harness.givenSession(Session(SESSION))
+        val image = PromptImage(byteArrayOf(1, 2), "image/png", "test.png")
+        val prompt = Prompt("", files = listOf("a.txt"), images = listOf(image))
+        val item = harness.client.messages.prompt(SESSION, prompt)
+        expectEqual<InboxContent>(InboxContent.User("", listOf("a.txt", "test.png")), item.content, "content")
+        expectEqual(listOf(item), harness.client.messages.inbox(SESSION), "inbox")
     }
     case("prompt to a missing session fails with NotFound") {
         expectApiError(ApiError.NotFound, "prompt") { newHarness().client.messages.prompt(SESSION, Prompt("hello")) }

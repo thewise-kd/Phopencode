@@ -90,7 +90,8 @@ class FakeMessageApi(
     override suspend fun prompt(sessionId: SessionId, prompt: Prompt): InboxItem = control.call("messages.prompt") {
         sessions.serving {
             sessions.require(sessionId)
-            val content = InboxContent.User(prompt.text, prompt.files, prompt.agents, prompt.skills)
+            val files = prompt.files + prompt.images.map { it.name }
+            val content = InboxContent.User(prompt.text, files, prompt.agents, prompt.skills)
             sessions.enqueue(sessionId, content, prompt.delivery ?: PromptDelivery.Steer)
         }
     }

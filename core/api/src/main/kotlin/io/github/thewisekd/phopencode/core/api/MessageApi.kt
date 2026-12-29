@@ -73,13 +73,14 @@ interface MessageApi {
 /**
  * What to send.
  *
- * @property files Attached file paths.
+ * @property files Attached file paths. Use [images] for inline data.
  * @property agents Agents mentioned, by name.
  * @property skills Skills attached, by `Skill.id` (`PromptInput.SkillAttachment`), not by
  *   `Skill.name`: for the server's own skills they differ, as id `opencode` for name `OpenCode`.
  * @property delivery How to hand this over while the session runs; null is the server's default,
  *   [PromptDelivery.Steer].
  * @property resume Whether to continue the session's work; null is the server's default.
+ * @property images Up to [MAX_IMAGES] in-memory images, after [files]. [text] can be empty.
  */
 data class Prompt(
     val text: String,
@@ -88,7 +89,40 @@ data class Prompt(
     val skills: List<String> = emptyList(),
     val delivery: PromptDelivery? = null,
     val resume: Boolean? = null,
-)
+    val images: List<PromptImage> = emptyList(),
+) {
+    init {
+        require(images.size <= MAX_IMAGES) { "Too many prompt images." }
+        require(files.none { it.trimStart().startsWith("data:", ignoreCase = true) }) { "Expected a file path." }
+    }
+
+    override fun toString(): String = "Prompt(***)"
+
+    companion object {
+        const val MAX_IMAGES = 4
+    }
+}
+
+/**
+ * An already encoded, metadata-stripped image. The caller owns [bytes]: keep them unchanged while
+ * [MessageApi.prompt] runs and [clear] when discarding the attachment. The inbox keeps only [name].
+ */
+class PromptImage(val bytes: ByteArray, val mimeType: String, val name: String) {
+    init {
+        require(bytes.size in 1..MAX_BYTES) { "Invalid prompt image size." }
+        require(mimeType == "image/png" || mimeType == "image/jpeg" || mimeType == "image/webp") {
+            "Unsupported prompt image type."
+        }
+    }
+
+    fun clear() = bytes.fill(0)
+
+    override fun toString(): String = "PromptImage(***)"
+
+    companion object {
+        const val MAX_BYTES = 4 * 1024 * 1024
+    }
+}
 
 enum class PromptDelivery {
     /** Interject in the running work. */
