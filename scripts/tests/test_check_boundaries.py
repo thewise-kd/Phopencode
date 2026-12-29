@@ -484,7 +484,8 @@ class PasswordAssignments(GitRepoCase):
     def test_prose_does_not_set_shell_quote_state_for_documentation_examples(self):
         for path in ('guide.md', 'README'):
             self.track(path, "Here's how:\n```sh\n"
-                       f'export DB_{PASSWORD.upper()}=$(seed)\nexport db_{PASSWORD}=$(seed)\n```\n')
+                       f'export DB_{PASSWORD.upper()}=$(seed)\nexport db_{PASSWORD}=$(seed)\n```\n'
+                       f"# What's wrong with DB_{PASSWORD.upper()}=$(seed) ?\n")
         self.assert_clean()
 
     def test_multiline_source_templates_keep_literal_command_text(self):
@@ -648,15 +649,32 @@ class PasswordAssignments(GitRepoCase):
             self.assert_problem(f'.env.example:{line}', 'hard-coded', result)
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
+    def test_dotenv_comments_and_connection_strings_still_scan_nested_assignments(self):
+        self.track('.env.example', f'DB_{PASSWORD.upper()}= #old_{PASSWORD}={REAL_VALUE}\n'
+                   f'ConnectionStrings__Default="User Id=app;{PASSWORD.title()}= #{REAL_VALUE};"\n'
+                   f'  export db_{PASSWORD} = #optional\n')
+        self.track('.env.properties', f'db.{PASSWORD} = #{REAL_VALUE}\n')
+        result = self.check()
+        for location in ('.env.example:1', '.env.example:2', '.env.properties:1'):
+            self.assert_problem(location, 'hard-coded', result)
+        self.assertNotIn('.env.example:3:', result.stdout)
+        self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
+
     def test_quoted_arguments_in_toml_and_commented_yaml(self):
         option = f'--{PASSWORD}=${{DB_PASSWORD}}'
-        key = f'DB_{PASSWORD.upper()}'
-        self.track('app.toml', f'args = ["{option}"]\nmore = ["{option}{REAL_VALUE}"]\n')
-        self.track('data.yml', f'# - "{key}=${{DB_PASSWORD}}"\n# - "{key}={REAL_VALUE}"\n')
+        key = f'db_{PASSWORD}'
+        self.track('app.toml', f'args = ["{option}"]\nmore = ["{option}{REAL_VALUE}"]\n'
+                   f'''quoted = ['--{PASSWORD}="${{DB_PASSWORD}}"']\n'''
+                   f'''suffix = ['--{PASSWORD}="${{DB_PASSWORD}}"{REAL_VALUE}']\n''')
+        self.track('data.yml', f'# - "{key}=${{DB_PASSWORD}}"\n# - "{key}={REAL_VALUE}"\n'
+                   f"# Don't use client --{PASSWORD}=${{PREFIX}}' {REAL_VALUE}'\n")
         result = self.check()
         for path in ('app.toml', 'data.yml'):
             self.assertNotIn(f'{path}:1:', result.stdout)
             self.assert_problem(f'{path}:2', 'hard-coded', result)
+        self.assertNotIn('app.toml:3:', result.stdout)
+        self.assert_problem('app.toml:4', 'hard-coded', result)
+        self.assert_problem('data.yml:3', 'hard-coded', result)
         self.assertNotIn(REAL_VALUE, result.stdout + result.stderr)
 
     def test_env_literals_keep_embedded_hash_and_collection_punctuation(self):

@@ -143,6 +143,12 @@ _CONFIG_KEY = rf'({_KEYWORD})[ \t]*([:=])[ \t]*(?:\\\r?\n[ \t]*)*'
 CONFIG_ASSIGNMENT = re.compile(_CONFIG_KEY + rf"""({_DELIMITED_VALUE}|[^\s"'#]+)""", re.I | re.M)
 # A hash inside an environment value is data; a space separates a comment.
 ENV_ASSIGNMENT = re.compile(_CONFIG_KEY + rf"""({_DELIMITED_VALUE}|[^\s"']+)""", re.I | re.M)
+# Only a top-level dotenv entry can be empty before a comment. Stop before
+# the hash so the next search still checks any credentials in the comment.
+DOTENV_ASSIGNMENT = re.compile(
+    r'^[ \t]*(?:export[ \t]+)?[A-Za-z_][\w.-]*[ \t]*=[ \t]+(?=#)|' + ENV_ASSIGNMENT.pattern,
+    re.I | re.M,
+)
 # In a config scalar even a space before a redirect does not make it shell.
 CONFIG_REDIRECT = re.compile(r'[ \t]*[<>]')
 CONFIG_WORD_END = re.compile(r'[\s,\]}]|\Z')
@@ -378,7 +384,7 @@ def is_runtime_word(text, start, outer_quote):
     return is_command_substitution(text, start, outer_quote)
 
 
-def assignment_matches(pattern, text, track_quotes, *, multiline=True):
+def assignment_matches(pattern, text, track_quotes, *, multiline=True, scalar=False):
     """Track quotes up to each key, including multiline strings in source files."""
     cursor = 0
     quote = ""
@@ -396,8 +402,11 @@ def assignment_matches(pattern, text, track_quotes, *, multiline=True):
             elif char == quote:
                 quote = ""
             elif not quote and char in "\"'":
-                quote = char
-            elif multiline and not quote and char == "#" and (not cursor or text[cursor - 1] in SHELL_WORD_END):
+                # In commented YAML/TOML examples an apostrophe inside a
+                # prose word does not open a quoted scalar.
+                if not (scalar and char == "'" and cursor and text[cursor - 1].isalnum()):
+                    quote = char
+            elif not scalar and not quote and char == "#" and (not cursor or text[cursor - 1] in SHELL_WORD_END):
                 # A comment's apostrophe must not change the next command's context.
                 newline = text.find("\n", cursor)
                 cursor = len(text) if newline < 0 else newline
@@ -556,7 +565,9 @@ def find_assignments(text, path, workflow_run=False):
                      or re.match(r'#![^\n]*\b(?:ba|da|z|k)?sh\b', text) is not None)
     shell_script = script_syntax and not plain_config
     quoted = SHELL_QUOTED_ASSIGNMENT if script_syntax else QUOTED_ASSIGNMENT
-    for match, outer_quote in assignment_matches(quoted, text, shell_script or quoted_scalar, multiline=shell_script):
+    for match, outer_quote in assignment_matches(
+        quoted, text, shell_script or quoted_scalar, multiline=shell_script, scalar=quoted_scalar,
+    ):
         keyword = match.group(1)
         double_quoted = match.group(2) is not None
         value = match.group(2) if double_quoted else match.group(3)
@@ -623,9 +634,13 @@ def find_assignments(text, path, workflow_run=False):
                 yield match.start(), assignment_message(match.group(1))
     if config:
         pattern = ENV_ASSIGNMENT if env else CONFIG_ASSIGNMENT
-        for match, outer_quote in assignment_matches(pattern, text, workflow_run or quoted_scalar, multiline=workflow_run):
+        if env and (file.suffix == '.env' or file.suffix not in CONFIG_SUFFIXES):
+            pattern = DOTENV_ASSIGNMENT
+        for match, outer_quote in assignment_matches(
+            pattern, text, workflow_run or quoted_scalar, multiline=workflow_run, scalar=quoted_scalar,
+        ):
             keyword, separator, value = match.groups()
-            if env and value.startswith('#') and text[match.start(3) - 1] in ' \t':
+            if keyword is None:
                 continue  # Empty value followed by a comment.
             # A shell statement in a config file, such as a workflow's `run:` line.
             if workflow_run and match.start(3) in shell_values:
