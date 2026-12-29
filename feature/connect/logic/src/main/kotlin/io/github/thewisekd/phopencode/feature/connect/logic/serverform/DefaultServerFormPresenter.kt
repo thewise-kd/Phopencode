@@ -58,9 +58,8 @@ import kotlinx.coroutines.yield
  * stored profile is read back and judged by its secret references: new entries it refers to are
  * kept, and the save counts; new entries it does not refer to are deleted; if it cannot be read,
  * all are kept, because a profile written in spite of the error would otherwise point at nothing.
- * A new server's ID is made once, so a retry replaces such a profile. A save cancelled during step 2 follows the same rules
- * before the cancellation goes on. A key's secrets belong to the key index and are never
- * deleted here.
+ * A new server's ID is made once, so a retry replaces such a profile. On cancellation during step 2,
+ * both new and superseded entries are checked against all profiles and keys before deletion.
  *
  * @param serverId The server to edit, or null for a new one.
  * @param keyIndex The keys to log in with.
@@ -299,7 +298,7 @@ class DefaultServerFormPresenter(
         original = written
         originalKnock = knock
         publishSaved(written, taken)
-        withContext(NonCancellable) { forgetSuperseded(old, written) }
+        withContext(NonCancellable) { deleteUnreferenced(supersededRefs(old, written)) }
         eventChannel.trySend(ServerFormEvent.Saved(written.id))
     }
 
@@ -454,7 +453,8 @@ class DefaultServerFormPresenter(
             return saveFailed()
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                settleFailedWrite(profile, created)?.let { forgetSuperseded(old, it) }
+                // A later edit can hide a committed write. Current ownership decides cleanup either way.
+                deleteUnreferenced(created + supersededRefs(old, profile))
             }
             throw e
         } catch (_: Exception) {
@@ -463,7 +463,7 @@ class DefaultServerFormPresenter(
     }
 
     /**
-     * After a profile write that failed or was cancelled, reads the stored profile back and decides
+     * After a failed profile write, reads the stored profile back and decides
      * by secret references, never by comparing whole profiles, since another writer may have changed
      * its name or `lastUsedAt` meanwhile:
      * - each new secret the stored profile refers to is in use and kept; the others are deleted;
@@ -499,22 +499,25 @@ class DefaultServerFormPresenter(
         portKnock?.let(::add)
     }
 
-    /** Deletes profile-owned secrets [saved] no longer refers to. Never a key's. */
-    private suspend fun forgetSuperseded(old: ServerProfile?, saved: ServerProfile) {
-        if (old == null) return
+    /** Profile-owned secrets omitted by the draft. Never a key's. */
+    private fun supersededRefs(old: ServerProfile?, draft: ServerProfile): List<SecretRef> {
+        if (old == null) return emptyList()
         val owned = listOfNotNull((old.auth as? SshAuth.Password)?.secretRef, old.opencodeCredential, old.portKnock)
-        val superseded = owned - saved.secretRefs()
-        if (superseded.isEmpty()) return
+        return owned - draft.secretRefs()
+    }
+
+    private suspend fun deleteUnreferenced(candidates: List<SecretRef>) {
+        if (candidates.isEmpty()) return
         val inUse = try {
             profiles.list().flatMap { it.secretRefs() }.toSet() +
                 keyIndex.list().flatMap { listOfNotNull(it.privateKeyRef, it.passphraseRef) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // The save committed. Prefer an orphan to breaking another profile or key.
+            // Prefer an orphan to breaking a profile or key.
             return
         }
-        deleteQuietly(superseded - inUse)
+        deleteQuietly(candidates - inUse)
     }
 
     private suspend fun deleteQuietly(refs: List<SecretRef>) {

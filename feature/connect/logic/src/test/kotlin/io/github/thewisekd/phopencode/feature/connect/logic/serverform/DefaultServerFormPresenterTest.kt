@@ -1232,21 +1232,42 @@ class DefaultServerFormPresenterTest {
     }
 
     @Test
-    fun `cancellation inside a committed disable still forgets the old sequence after read-back`() = runTest {
+    fun `cancellation after a committed disable and a later rename still forgets the old sequence`() = runTest {
         seedKnockProfile()
         val screen = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
         val presenter = presenter(serverId, screen)
         runCurrent()
         profiles.afterSaveGate = CompletableDeferred()
-        profiles.storedVersion = { it.copy(lastUsedAt = usedAt + 1.seconds) }
         presenter.onIntent(ServerFormIntent.KnockChanged(KnockForm()))
         presenter.onIntent(ServerFormIntent.Save)
         runCurrent()
+        fakeProfiles.update(serverId) { it.copy(name = "Renamed elsewhere", lastUsedAt = usedAt + 1.seconds) }
         screen.cancel()
         runCurrent()
 
         assertNull(fakeProfiles.list().single().portKnock)
         assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+    }
+
+    @Test
+    fun `cancellation after rotation and a later disable keeps the sequence another profile uses`() = runTest {
+        seedKnockProfile()
+        val screen = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
+        val presenter = presenter(serverId, screen)
+        runCurrent()
+        profiles.afterSaveGate = CompletableDeferred()
+        presenter.onIntent(ServerFormIntent.KnockChanged(knockForm.copy(closeSteps = emptyList())))
+        presenter.onIntent(ServerFormIntent.Save)
+        runCurrent()
+
+        val rotated = fakeProfiles.list().single()
+        fakeProfiles.save(rotated.copy(id = ServerProfileId("server-2")))
+        fakeProfiles.update(serverId) { it.copy(portKnock = null) }
+        screen.cancel()
+        runCurrent()
+
+        assertEquals(SecretReadResult.NotFound, fakeSecrets.read(oldKnockRef))
+        assertTrue(storedKnock(rotated.portKnock!!).closeSteps.isEmpty())
     }
 
     @Test
