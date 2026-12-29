@@ -7,6 +7,7 @@ import com.hierynomus.sshj.transport.cipher.GcmCiphers
 import com.hierynomus.sshj.transport.kex.DHGroups
 import com.hierynomus.sshj.transport.kex.ExtInfoClientFactory
 import com.hierynomus.sshj.transport.mac.Macs
+import io.github.thewisekd.phopencode.core.model.PortKnockConfig
 import io.github.thewisekd.phopencode.core.ssh.api.HostKey
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyDecision
 import io.github.thewisekd.phopencode.core.ssh.api.HostKeyVerifier
@@ -16,6 +17,7 @@ import io.github.thewisekd.phopencode.core.ssh.api.SshCredential
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.core.ssh.api.SshSession
 import io.github.thewisekd.phopencode.core.ssh.api.SshTarget
+import io.github.thewisekd.phopencode.core.ssh.knock.PortKnocker
 import java.io.EOFException
 import java.net.InetAddress
 import java.net.SocketException
@@ -23,6 +25,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -60,9 +63,10 @@ import net.schmizz.sshj.userauth.UserAuthException
  * handshake up to the server's key, then the rest of the handshake, then login. sshj's own waits
  * are switched off while connecting; the time limit is enforced here, by closing the socket.
  *
- * The host name is looked up first, also within the time limit. A lookup cannot be interrupted, so
- * one that outlives the limit is abandoned: its thread, from [Dispatchers.IO], stays blocked until
- * the system resolver answers, then ends. It holds no socket, and its answer is ignored.
+ * Name resolution and optional opening knocks precede SSH, also within the time limit. The knocks
+ * and SSH use the same lookup result. A lookup cannot be interrupted, so one that outlives the
+ * limit is abandoned: its thread, from [Dispatchers.IO], stays blocked until the system resolver
+ * answers, then ends. It holds no socket, and its answer is ignored.
  *
  * @param resolver For tests; the system resolver otherwise.
  * @param beforeHandOver For tests: runs with the finished session just before it is returned.
@@ -134,6 +138,10 @@ class SshjConnector internal constructor(
 
         private suspend fun CoroutineScope.connectAndLogIn(): SshSession {
             val address = budget.timed { lookUp(target.host) } ?: throw SshException.Timeout()
+            val knock = options.portKnock
+            if (knock != null) {
+                budget.timed { knockOpen(address, knock) } ?: throw SshException.Timeout()
+            }
             client.connectTimeout = budget.remainingMillis()
             val handshake = blocking { client.connect(address, target.port) }
 
@@ -155,7 +163,24 @@ class SshjConnector internal constructor(
             val wait = options.connectTimeout.inWholeMilliseconds.coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
             client.transport.timeoutMs = wait
             client.connection.timeoutMs = wait
-            return SshjSession(client, sockets, options, features).also(created::set)
+            // The keep-alive job captures its options; it never needs the secret sequence.
+            val sessionOptions = if (knock == null) options else options.copy(portKnock = null)
+            val session = SshjSession(client, sockets, sessionOptions, features).also(created::set)
+            return if (knock != null && knock.closeSteps.isNotEmpty()) {
+                CloseKnockSession(session, address, knock)
+            } else {
+                session
+            }
+        }
+
+        private suspend fun knockOpen(address: InetAddress, config: PortKnockConfig) {
+            try {
+                PortKnocker.knock(address, config)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                throw networkFailure(failure)
+            }
         }
 
         private fun authenticate() {
@@ -270,6 +295,27 @@ class SshjConnector internal constructor(
 
         private inline fun <reified T : Throwable> Throwable?.hasInChain(): Boolean =
             generateSequence(this) { it.cause }.take(16).any { it is T }
+    }
+}
+
+/** Retain the pinned address and sequence, never the login attempt. */
+private class CloseKnockSession(
+    session: SshSession,
+    private val address: InetAddress,
+    private val config: PortKnockConfig,
+) : SshSession by session {
+    override suspend fun knockClose() {
+        withContext(Dispatchers.IO) {
+            withTimeoutOrNull(3.seconds) {
+                try {
+                    PortKnocker.knock(address, config, closing = true)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A failed close sequence must not prevent disconnect.
+                }
+            }
+        }
     }
 }
 
