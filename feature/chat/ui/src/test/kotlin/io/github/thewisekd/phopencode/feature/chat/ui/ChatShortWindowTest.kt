@@ -69,7 +69,7 @@ class ChatShortWindowTest {
         cards = (1..count).map { n -> FormCardState(formId = FormId("frm_$n"), sessionId = SessionId("ses_1")) },
     )
 
-    private fun setChat(forms: FormsState, status: StatusState = StatusState(ChatStatus.Idle)) {
+    private fun setChat(forms: FormsState, status: StatusState = StatusState(ChatStatus.Idle), onBack: (() -> Unit)? = null) {
         compose.setContent {
             PhopencodeTheme {
                 ChatScreen(
@@ -98,6 +98,7 @@ class ChatShortWindowTest {
                     onSwitcherIntent = {},
                     actions = ActionsState(),
                     onActionsIntent = {},
+                    onBack = onBack,
                 )
             }
         }
@@ -121,9 +122,14 @@ class ChatShortWindowTest {
     }
 
     @Test
-    fun `a short window keeps the timeline usable and the cards reachable`() {
+    fun `a short window keeps the timeline usable and the cards reachable`() = assertShortWindow(onBack = null)
+
+    @Test
+    fun `a short chat opened from Sessions keeps permissions and forms reachable`() = assertShortWindow(onBack = {})
+
+    private fun assertShortWindow(onBack: (() -> Unit)?) {
         val forms = formsOf(2)
-        setChat(forms)
+        setChat(forms, onBack = onBack)
         val window = bounds("placeholder:$route")
         val timeline = bounds(ChatSlotTags.TIMELINE)
 
@@ -134,6 +140,7 @@ class ChatShortWindowTest {
         assertFullyInside(ChatSlotTags.COMPOSER, window)
 
         val area = bounds(ChatSlotTags.INTERACTIONS)
+        assertTrue(area.height > 0f, "No room to scroll pending cards in $window")
         val cards = listOf(ChatSlotTags.permission(permission.requestId)) + forms.cards.map { ChatSlotTags.form(it.formId) }
         cards.forEach { tag ->
             compose.onNodeWithTag(tag).performScrollTo().assertIsDisplayed()

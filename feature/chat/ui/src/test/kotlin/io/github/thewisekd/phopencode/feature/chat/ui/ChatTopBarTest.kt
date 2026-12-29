@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
@@ -19,10 +20,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
@@ -94,7 +97,13 @@ abstract class ChatTopBarContract {
     private val route = ChatRoute.Chat(sessionId = "ses_1")
     private val usageIntents = mutableListOf<UsageIntent>()
     private val actionIntents = mutableListOf<ActionsIntent>()
+    private val buttons = listOf(
+        ChatSlotTags.OPEN_FILES to ActionsIntent.OpenFiles,
+        ChatSlotTags.OPEN_GIT to ActionsIntent.OpenGit,
+        ActionsTags.MENU_BUTTON to ActionsIntent.OpenMenu,
+    )
     private val dark = mutableStateOf(false)
+    private val chatModifier = mutableStateOf<Modifier>(Modifier)
     private var backs = 0
     private lateinit var subagents: MutableState<SubagentState>
     private val actions = mutableStateOf(ActionsState(enabled = true, directory = "/work/sample"))
@@ -138,6 +147,7 @@ abstract class ChatTopBarContract {
                     onSwitcherIntent = {},
                     actions = actions.value,
                     onActionsIntent = { actionIntents += it },
+                    modifier = chatModifier.value,
                     onBack = if (withBack) ({ backs++ }) else null,
                 )
             }
@@ -215,15 +225,14 @@ abstract class ChatTopBarContract {
         assertEquals(listOf(colors.onSurface, colors.onSurfaceVariant), textColors)
         textColors.forEach { assertTrue(contrast(it, bar) >= 4.5f, "$it lacks text contrast on $bar") }
         assertEquals(colors.onSurface, iconTint(ChatSlotTags.BACK))
-        val tags = listOf(ChatSlotTags.OPEN_FILES, ChatSlotTags.OPEN_GIT, ActionsTags.MENU_BUTTON)
-        tags.forEach { tag ->
+        buttons.forEach { (tag, _) ->
             val tint = iconTint(tag)
-            assertEquals(if (enabled) colors.primary else colors.outline, tint, tag)
+            assertEquals(if (enabled) colors.onSurfaceVariant else colors.outline, tint, tag)
             val ratio = contrast(tint, bar)
             if (enabled) {
                 assertTrue(ratio >= 4.5f, "$tag lacks contrast")
             } else {
-                assertTrue(ratio >= 3f && ratio < contrast(colors.primary, bar), "$tag should be visible but muted: $ratio")
+                assertTrue(ratio >= 3f && ratio < contrast(colors.onSurfaceVariant, bar), "$tag should be visible but muted: $ratio")
             }
         }
     }
@@ -260,20 +269,39 @@ abstract class ChatTopBarContract {
         actions.value = actions.value.copy(compacting = true)
         setChat(SubagentState(loading = false, title = TITLE, subagents = listOf(running)))
 
-        listOf(ChatSlotTags.OPEN_FILES, ChatSlotTags.OPEN_GIT, ActionsTags.MENU_BUTTON).forEach { tag ->
+        buttons.forEach { (tag, _) ->
             compose.onNodeWithTag(tag).assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertTouchSizeIsAtLeast(48.dp)
         }
     }
 
     @Test
     @Config(qualifiers = "+w320dp-h640dp")
+    fun `a keyboard leaving 72 dp above the composer keeps each action inside the bar and tappable`() {
+        val running = SubagentNode(SessionId("ses_2"), status = SubagentStatus.Running)
+        actions.value = actions.value.copy(compacting = true)
+        setChat(SubagentState(loading = false, title = TITLE, subagents = listOf(running)))
+        val composer = compose.onNodeWithTag(ChatSlotTags.COMPOSER)
+        val full = composer.getUnclippedBoundsInRoot()
+        chatModifier.value = Modifier.height(full.bottom - full.top + 72.dp)
+        val barTop = compose.onNodeWithTag("placeholder:$route").fetchSemanticsNode().boundsInRoot.top
+        val back = compose.onNodeWithTag(ChatSlotTags.BACK).fetchSemanticsNode()
+        val barBottom = barTop + checkNotNull(back.layoutInfo.parentInfo).height
+        assertTrue(barBottom <= composer.fetchSemanticsNode().boundsInRoot.top)
+        for ((tag, intent) in buttons) {
+            val button = compose.onNodeWithTag(tag).assertTouchSizeIsAtLeast(48.dp)
+            val bounds = button.fetchSemanticsNode().touchBoundsInRoot
+            assertTrue(bounds.top >= barTop && bounds.bottom <= barBottom, "$tag at $bounds outside $barTop..$barBottom")
+            button.performTouchInput { click(center + Offset(0f, 23.dp.toPx())) }
+            compose.runOnIdle { assertEquals(listOf<ActionsIntent>(intent), actionIntents, tag) }
+            actionIntents.clear()
+        }
+        compose.onNodeWithTag(ChatSlotTags.USAGE).assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
     fun `taps near both edges of each action reach only that action`() {
         setChat(SubagentState(title = TITLE))
-        val buttons = listOf(
-            ChatSlotTags.OPEN_FILES to ActionsIntent.OpenFiles,
-            ChatSlotTags.OPEN_GIT to ActionsIntent.OpenGit,
-            ActionsTags.MENU_BUTTON to ActionsIntent.OpenMenu,
-        )
         for ((tag, intent) in buttons) {
             for (direction in listOf(1, -1)) {
                 compose.onNodeWithTag(tag).performTouchInput { click(center + Offset(direction * 23.dp.toPx(), 0f)) }

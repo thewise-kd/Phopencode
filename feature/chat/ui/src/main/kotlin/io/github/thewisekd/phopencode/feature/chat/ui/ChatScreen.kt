@@ -236,8 +236,8 @@ private val TOP_BAR_BUTTON_WIDTH: Dp = 48.dp
 private val PREFERRED_TITLE_WIDTH: Dp = 192.dp
 
 /**
- * Files, Git and the session menu move together to a second line rather than crowding the
- * session heading, its usage line or the adjacent touch targets.
+ * Files, Git and the session menu can move together to a second line if the timeline
+ * and a scrollable row of pending cards still fit above the composer.
  */
 @Composable
 private fun TopBar(
@@ -293,16 +293,32 @@ private fun TopBar(
         val width = constraints.maxWidth
         val loose = constraints.copy(minWidth = 0)
         val back = navigation.measure(loose)
-        val badge = count.measure(loose.copy(maxWidth = (width - back.width) / 2))
-        val trailing = buttons.measure(loose)
-        val available = width - back.width - badge.width
-        val wrap = available - trailing.width < minOf(width / 2, PREFERRED_TITLE_WIDTH.roundToPx())
+        val target = TOP_BAR_BUTTON_WIDTH.roundToPx()
+        val minActionsWidth = 3 * target
+        val wrapBudget = constraints.maxHeight - TIMELINE_MIN_HEIGHT.roundToPx() - spacing.touchTarget.roundToPx()
+        val afterBack = width - back.width
+        val headingHeight = maxOf(TOP_BAR_HEIGHT.roundToPx(), back.height)
+        val canWrap = wrapBudget >= headingHeight + target
+        val badgeConstraints = if (canWrap) {
+            loose.copy(maxWidth = afterBack / 2, maxHeight = wrapBudget - target)
+        } else {
+            loose.copy(maxWidth = (afterBack - minActionsWidth - target).coerceIn(0, afterBack / 2))
+        }
+        val badge = count.measure(badgeConstraints)
+        val available = afterBack - badge.width
+        val actionConstraints = if (canWrap) {
+            loose.copy(maxHeight = wrapBudget - maxOf(headingHeight, badge.height))
+        } else {
+            loose.copy(maxWidth = maxOf(available - target, minActionsWidth).coerceAtMost(available))
+        }
+        val trailing = buttons.measure(actionConstraints)
+        val wrap = canWrap && available - trailing.width < minOf(width / 2, PREFERRED_TITLE_WIDTH.roundToPx())
         val titleWidth = if (wrap) available else available - trailing.width
-        val titleHeight = if (wrap) constraints.maxHeight - trailing.height else constraints.maxHeight
+        val titleHeight = if (wrap) wrapBudget - trailing.height else constraints.maxHeight
         val label = heading.measure(Constraints(minWidth = titleWidth, maxWidth = titleWidth, maxHeight = titleHeight))
         val firstHeight = maxOf(back.height, label.height, badge.height)
         val height = if (wrap) firstHeight + trailing.height else maxOf(firstHeight, trailing.height)
-        layout(width, height.coerceAtMost(constraints.maxHeight)) {
+        layout(width, height) {
             val rowHeight = if (wrap) firstHeight else height
             back.placeRelative(0, (rowHeight - back.height) / 2)
             label.placeRelative(back.width, (rowHeight - label.height) / 2)

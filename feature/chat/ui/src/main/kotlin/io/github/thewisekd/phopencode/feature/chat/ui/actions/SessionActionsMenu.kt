@@ -58,7 +58,7 @@ internal const val ACTIONS_PREVIEW_TAG: String = "actions:preview"
 /** The bar is a plain row, so its actions cannot rely on an inherited content color. */
 @Composable
 internal fun topBarActionColors(): IconButtonColors = IconButtonDefaults.iconButtonColors(
-    contentColor = MaterialTheme.colorScheme.primary,
+    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
     disabledContentColor = MaterialTheme.colorScheme.outline,
 )
 
