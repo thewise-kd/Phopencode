@@ -11,6 +11,7 @@ import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretValue
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyEntry
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyId
+import io.github.thewisekd.phopencode.core.storage_api.SshKeyIndex
 import io.github.thewisekd.phopencode.core.testing.storage.FakeProfileRepository
 import io.github.thewisekd.phopencode.core.testing.storage.FakeRecentFoldersStore
 import io.github.thewisekd.phopencode.core.testing.storage.FakeSecretStore
@@ -436,6 +437,37 @@ class DefaultServerListPresenterTest {
     }
 
     @Test
+    fun `delete cleans up the knock rotated while the key index was being read`() = runTest {
+        val old = SecretRef("old-knock")
+        val fresh = SecretRef("new-knock")
+        val a = profile("a").copy(portKnock = old)
+        profiles.save(a)
+        putSecret(old)
+        val gate = CompletableDeferred<Unit>()
+        val index = object : SshKeyIndex by keyIndex {
+            override suspend fun list(): List<SshKeyEntry> {
+                gate.await()
+                return keyIndex.list()
+            }
+        }
+        val presenter = DefaultServerListPresenter(profiles, secrets, index, recentFolders, backgroundScope)
+        runCurrent()
+        presenter.onIntent(ServerListIntent.RequestDelete(a.id))
+        presenter.onIntent(ServerListIntent.ConfirmDelete)
+        runCurrent()
+
+        putSecret(fresh)
+        assertEquals(a.copy(portKnock = fresh), profiles.update(a.id) { it.copy(portKnock = fresh) })
+        secrets.delete(old)
+        gate.complete(Unit)
+        runCurrent()
+
+        assertTrue(profiles.list().isEmpty())
+        assertFalse(exists(fresh))
+        assertNull(presenter.state.value.error)
+    }
+
+    @Test
     fun `closing the screen during folder cleanup still deletes every unshared secret`() = runTest {
         val password = SecretRef("a-password")
         val credential = SecretRef("a-opencode")
@@ -507,9 +539,10 @@ class DefaultServerListPresenterTest {
         putSecret(knock)
         val gate = CompletableDeferred<Unit>()
         val repository = object : ProfileRepository by profiles {
-            override suspend fun delete(id: ServerProfileId) {
-                profiles.delete(id)
+            override suspend fun deleteIfUnchanged(expected: ServerProfile): Boolean {
+                val deleted = profiles.deleteIfUnchanged(expected)
                 gate.await()
+                return deleted
             }
         }
         val presenter = presenter(repository)
@@ -518,6 +551,7 @@ class DefaultServerListPresenterTest {
         presenter.onIntent(ServerListIntent.ConfirmDelete)
         runCurrent()
         assertTrue(profiles.list().isEmpty())
+        assertTrue(exists(knock))
 
         backgroundScope.cancel()
         gate.complete(Unit)
@@ -535,9 +569,9 @@ class DefaultServerListPresenterTest {
         recentFolders.add(a.id, "/srv/project")
         val gate = CompletableDeferred<Unit>()
         val repository = object : ProfileRepository by profiles {
-            override suspend fun delete(id: ServerProfileId) {
+            override suspend fun deleteIfUnchanged(expected: ServerProfile): Boolean {
                 gate.await()
-                profiles.delete(id)
+                return profiles.deleteIfUnchanged(expected)
             }
         }
         val presenter = presenter(repository)

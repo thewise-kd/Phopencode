@@ -143,27 +143,32 @@ class DefaultServerListPresenter(
     }
 
     private suspend fun delete(id: ServerProfileId) {
-        // Read both stores before deleting anything. Indexed secrets belong to the key.
-        val candidates = attempt(ServerListError.DeleteFailed) {
-            val profile = profiles.list().firstOrNull { it.id == id } ?: return@attempt null
-            val indexed = keyIndex.list().flatMap { listOfNotNull(it.privateKeyRef, it.passphraseRef) }
-            profile.secretRefs().toSet() - indexed
-        } ?: return
+        // A concurrent edit can rotate secrets during the index read. On conflict, start over
+        // so cleanup only considers references from the version we actually removed.
+        do {
+            currentCoroutineContext().ensureActive()
+            val profile = attempt(ServerListError.DeleteFailed) {
+                profiles.list().firstOrNull { it.id == id }
+            } ?: return
+            val indexed = attempt(ServerListError.DeleteFailed) {
+                keyIndex.list().flatMap { listOfNotNull(it.privateKeyRef, it.passphraseRef) }
+            } ?: return
 
-        currentCoroutineContext().ensureActive()
-        var committed = false
-        try {
-            committed = attempt(ServerListError.DeleteFailed) { profiles.delete(id) } != null
-        } finally {
-            // Cancellation can win the race to return from a committed write. If uncertain,
-            // confirm removal before touching folders or secrets, then finish despite teardown.
-            withContext(NonCancellable) {
-                val removed = committed || attempt(ServerListError.DeleteFailed) {
-                    profiles.list().none { it.id == id }
-                } == true
-                if (removed) cleanup(id, candidates)
+            currentCoroutineContext().ensureActive()
+            var committed: Boolean? = null
+            try {
+                committed = attempt(ServerListError.DeleteFailed) { profiles.deleteIfUnchanged(profile) }
+            } finally {
+                // Cancellation can win the race to return from a committed write. If uncertain,
+                // confirm removal before touching folders or secrets, then finish despite teardown.
+                withContext(NonCancellable) {
+                    val removed = committed ?: attempt(ServerListError.DeleteFailed) {
+                        profiles.list().none { it.id == id }
+                    }
+                    if (removed == true) cleanup(id, profile.secretRefs().toSet() - indexed)
+                }
             }
-        }
+        } while (committed == false)
     }
 
     private suspend fun cleanup(id: ServerProfileId, candidates: Set<SecretRef>) {

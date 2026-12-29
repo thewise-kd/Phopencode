@@ -1497,6 +1497,8 @@ private class ScriptedProfiles(private val fake: FakeProfileRepository) : Profil
     }
 
     override suspend fun delete(id: ServerProfileId) = fake.delete(id)
+
+    override suspend fun deleteIfUnchanged(expected: ServerProfile) = fake.deleteIfUnchanged(expected)
 }
 
 /** Counts reads, keeps every value written, and fails one write or every delete on demand. */

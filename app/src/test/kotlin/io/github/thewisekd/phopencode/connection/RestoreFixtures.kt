@@ -102,6 +102,9 @@ internal class FakeProfiles(vararg profiles: ServerProfile) : ProfileRepository 
     override suspend fun delete(id: ServerProfileId) {
         saved.value = saved.value.filterNot { it.id == id }
     }
+
+    override suspend fun deleteIfUnchanged(expected: ServerProfile): Boolean =
+        error("Restore does not delete profiles")
 }
 
 /** The record of a disconnect in memory; hand the same one to a later "process" to keep it. */

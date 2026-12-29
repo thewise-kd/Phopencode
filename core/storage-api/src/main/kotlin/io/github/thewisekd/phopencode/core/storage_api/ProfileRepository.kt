@@ -29,6 +29,9 @@ interface ProfileRepository {
      */
     suspend fun delete(id: ServerProfileId)
 
+    /** Atomically removes [expected] only if it is still current. Returns false if changed or missing. */
+    suspend fun deleteIfUnchanged(expected: ServerProfile): Boolean
+
     companion object {
         /** Used profiles by time, then never-used ones; name and ID keep the order stable. */
         val MOST_RECENTLY_USED_FIRST: Comparator<ServerProfile> =

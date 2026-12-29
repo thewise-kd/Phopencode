@@ -131,6 +131,15 @@ class FakeProfileRepository : ProfileRepository {
         profiles.update { it - id }
     }
 
+    override suspend fun deleteIfUnchanged(expected: ServerProfile): Boolean {
+        failIf(unavailable)
+        while (true) {
+            val current = profiles.value
+            if (current[expected.id] != expected) return false
+            if (profiles.compareAndSet(current, current - expected.id)) return true
+        }
+    }
+
     internal fun clear() {
         failIf(unavailable)
         profiles.value = emptyMap()

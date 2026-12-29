@@ -33,6 +33,15 @@ internal class DataStoreProfileRepository(private val store: DataStore<List<Serv
         store.updateData { profiles -> profiles.filterNot { it.id == id } }
     }
 
+    override suspend fun deleteIfUnchanged(expected: ServerProfile): Boolean {
+        var removed = false
+        store.updateData { profiles ->
+            removed = expected in profiles
+            if (removed) profiles - expected else profiles
+        }
+        return removed
+    }
+
     /** For `deleteAllData`. */
     suspend fun clear() {
         store.updateData { emptyList() }

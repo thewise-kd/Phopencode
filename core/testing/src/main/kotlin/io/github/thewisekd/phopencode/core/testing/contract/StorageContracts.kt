@@ -208,6 +208,17 @@ fun profileRepositoryContract(newRepository: suspend () -> ProfileRepository): L
         repository.delete(ServerProfileId("a"))
         expectEqual(emptyList(), repository.list(), "after delete")
     }
+    case("deleteIfUnchanged removes only the observed version") {
+        val repository = newRepository()
+        val original = profile("a")
+        val rotated = original.copy(portKnock = SecretRef("fresh"))
+        repository.save(rotated)
+        expectEqual(false, repository.deleteIfUnchanged(original), "stale version")
+        expectEqual(listOf(rotated), repository.list(), "after conflict")
+        expectEqual(true, repository.deleteIfUnchanged(rotated), "current version")
+        expectEqual(emptyList(), repository.list(), "after delete")
+        expectEqual(false, repository.deleteIfUnchanged(rotated), "missing profile")
+    }
     case("observe emits the current list on collection, then after every change") {
         val repository = newRepository()
         repository.save(profile("a"))
