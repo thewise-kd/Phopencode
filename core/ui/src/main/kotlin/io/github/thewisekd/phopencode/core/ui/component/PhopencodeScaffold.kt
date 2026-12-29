@@ -85,7 +85,8 @@ fun PhopencodeScaffold(
                     scrolledContainerColor = colors.surfaceContainer,
                     navigationIconContentColor = colors.onSurface,
                     titleContentColor = colors.onSurface,
-                    actionIconContentColor = colors.primary,
+                    // IconToggleButton inherits this tint when off and uses primary when on.
+                    actionIconContentColor = colors.onSurfaceVariant,
                 ),
             )
         },

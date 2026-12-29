@@ -3,24 +3,20 @@ package io.github.thewisekd.phopencode.feature.chat.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -236,15 +232,12 @@ fun ChatScreen(
 /** The top bar's least height, room for the title over its usage line. */
 private val TOP_BAR_HEIGHT: Dp = 56.dp
 
-/** How wide each top bar button is in the layout; its tap target is still 48 dp. */
-private val TOP_BAR_BUTTON_WIDTH: Dp = 36.dp
+private val TOP_BAR_BUTTON_WIDTH: Dp = 48.dp
+private val PREFERRED_TITLE_WIDTH: Dp = 192.dp
 
 /**
- * The chat's top bar, at least [TOP_BAR_HEIGHT] and as tall as its tallest part: the back arrow when [onBack] is given, then
- * [title], the session's, as the screen's heading over the usage line, the two one button that
- * opens the usage page; then the compact subagent badge, the files and git buttons and the action
- * menu. The title takes all the width they leave: the buttons are narrow in the layout, and every
- * one keeps a full 48 dp touch target.
+ * Files, Git and the session menu move together to a second line rather than crowding the
+ * session heading, its usage line or the adjacent touch targets.
  */
 @Composable
 private fun TopBar(
@@ -259,18 +252,9 @@ private fun TopBar(
 ) {
     val spacing = PhopencodeTheme.spacing
     val colors = MaterialTheme.colorScheme
-    // The buttons are only as wide as [TOP_BAR_BUTTON_WIDTH] in the layout, so the title gets most
-    // of the bar; Compose still extends each tap to the full 48 dp target.
-    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = TOP_BAR_HEIGHT)
-                .height(IntrinsicSize.Min)
-                .background(colors.surfaceContainerLow)
-                .padding(start = if (onBack == null) spacing.xs else 0.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    Layout(
+        modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerLow),
+        content = {
             if (onBack != null) {
                 IconButton(onClick = onBack, modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.BACK)) {
                     Icon(
@@ -279,21 +263,51 @@ private fun TopBar(
                         tint = colors.onSurface,
                     )
                 }
+            } else {
+                Box(Modifier.width(spacing.xs))
             }
             UsageBar(
                 state = usage,
                 onIntent = onUsageIntent,
-                modifier = Modifier.weight(1f).fillMaxHeight().testTag(ChatSlotTags.USAGE),
+                modifier = Modifier.heightIn(min = TOP_BAR_HEIGHT).testTag(ChatSlotTags.USAGE),
                 title = title,
             )
-            SubagentBadge(subagents, onSubagentIntent, Modifier.testTag(ChatSlotTags.SUBAGENTS), compact = true)
-            FolderButtons(actions, onActionsIntent)
-            SessionActionsMenu(
-                actions,
-                onActionsIntent,
-                Modifier.testTag(ChatSlotTags.ACTIONS),
-                buttonModifier = Modifier.width(TOP_BAR_BUTTON_WIDTH),
+            SubagentBadge(
+                subagents,
+                onSubagentIntent,
+                Modifier.widthIn(min = if (subagents.totalCount > 0) TOP_BAR_BUTTON_WIDTH else 0.dp)
+                    .testTag(ChatSlotTags.SUBAGENTS),
+                compact = true,
             )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FolderButtons(actions, onActionsIntent)
+                SessionActionsMenu(
+                    actions,
+                    onActionsIntent,
+                    Modifier.testTag(ChatSlotTags.ACTIONS),
+                    buttonModifier = Modifier.width(TOP_BAR_BUTTON_WIDTH),
+                )
+            }
+        },
+    ) { (navigation, heading, count, buttons), constraints ->
+        val width = constraints.maxWidth
+        val loose = constraints.copy(minWidth = 0)
+        val back = navigation.measure(loose)
+        val badge = count.measure(loose.copy(maxWidth = (width - back.width) / 2))
+        val trailing = buttons.measure(loose)
+        val available = width - back.width - badge.width
+        val wrap = available - trailing.width < minOf(width / 2, PREFERRED_TITLE_WIDTH.roundToPx())
+        val titleWidth = if (wrap) available else available - trailing.width
+        val titleHeight = if (wrap) constraints.maxHeight - trailing.height else constraints.maxHeight
+        val label = heading.measure(Constraints(minWidth = titleWidth, maxWidth = titleWidth, maxHeight = titleHeight))
+        val firstHeight = maxOf(back.height, label.height, badge.height)
+        val height = if (wrap) firstHeight + trailing.height else maxOf(firstHeight, trailing.height)
+        layout(width, height.coerceAtMost(constraints.maxHeight)) {
+            val rowHeight = if (wrap) firstHeight else height
+            back.placeRelative(0, (rowHeight - back.height) / 2)
+            label.placeRelative(back.width, (rowHeight - label.height) / 2)
+            badge.placeRelative(back.width + label.width, (rowHeight - badge.height) / 2)
+            trailing.placeRelative(width - trailing.width, if (wrap) firstHeight else (height - trailing.height) / 2)
         }
     }
 }

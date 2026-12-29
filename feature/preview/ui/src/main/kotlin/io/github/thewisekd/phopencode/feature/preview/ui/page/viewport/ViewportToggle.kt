@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.preview.ui.page.viewport
 
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.runtime.Composable
@@ -46,6 +47,7 @@ internal fun ViewportToggle(
         onCheckedChange = { onIntent(ViewportSwitch.toggle(mode)) },
         enabled = enabled,
         modifier = modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .testTag(ViewportTags.TOGGLE)
             .semantics { stateDescription = meaning },
     ) {

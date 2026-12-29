@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -32,10 +33,13 @@ import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import io.github.thewisekd.phopencode.core.ui.component.PhopencodeScaffold
 import io.github.thewisekd.phopencode.core.ui.component.textColor
 import io.github.thewisekd.phopencode.core.ui.icon.PhopencodeIcons
@@ -236,7 +240,7 @@ class PhopencodeThemeTest {
             compose.runOnIdle {
                 val background = topBarBackground(layout)
                 assertEquals(colors.surfaceContainerLow, background)
-                assertEquals(colors.primary, tint)
+                assertEquals(colors.onSurfaceVariant, tint)
                 assertEquals(colors.onSurface, title)
                 assertTrue(contrast(tint, background) >= 4.5)
                 assertTrue(contrast(title, background) >= 4.5)
@@ -245,6 +249,39 @@ class PhopencodeThemeTest {
         checkBar(LightColorScheme)
         dark = true
         checkBar(DarkColorScheme)
+    }
+
+    @Test
+    fun `top bar toggles distinguish checked from unchecked in both themes`() {
+        var dark by mutableStateOf(false)
+        var checked by mutableStateOf(false)
+        var tint = Color.Unspecified
+        compose.setContent {
+            PhopencodeTheme(darkTheme = dark) {
+                PhopencodeScaffold(
+                    title = SCREEN_TEXT,
+                    actions = {
+                        IconToggleButton(checked = checked, onCheckedChange = { checked = it }) {
+                            tint = LocalContentColor.current
+                            Icon(PhopencodeIcons.Folder, contentDescription = "Toggle")
+                        }
+                    },
+                ) {}
+            }
+        }
+        val toggle = compose.onNodeWithContentDescription("Toggle")
+        for (scheme in listOf(LightColorScheme, DarkColorScheme)) {
+            dark = scheme === DarkColorScheme
+            toggle.assertIsDisplayed().assertIsOff()
+            val unchecked = compose.runOnIdle { tint }
+            toggle.performClick().assertIsOn()
+            compose.runOnIdle {
+                assertTrue(unchecked != tint, "Both toggle states use $tint")
+                assertEquals(scheme.primary, tint)
+                assertTrue(contrast(unchecked, scheme.surfaceContainerLow) >= 4.5)
+            }
+            toggle.performClick()
+        }
     }
 
     @Test

@@ -3,19 +3,26 @@ package io.github.thewisekd.phopencode.feature.chat.ui
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendModeColorFilter
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.platform.InspectableValue
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.assertWidthIsEqualTo
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
@@ -25,6 +32,9 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
@@ -37,10 +47,12 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.TimelineState
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ToolState
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.UsageIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.UsageState
+import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.ActionsIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.ActionsState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.FormsState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PaletteState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PermissionsState
+import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SessionAction
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentNode
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentStatus
@@ -81,16 +93,25 @@ abstract class ChatTopBarContract {
 
     private val route = ChatRoute.Chat(sessionId = "ses_1")
     private val usageIntents = mutableListOf<UsageIntent>()
+    private val actionIntents = mutableListOf<ActionsIntent>()
+    private val dark = mutableStateOf(false)
     private var backs = 0
     private lateinit var subagents: MutableState<SubagentState>
     private val actions = mutableStateOf(ActionsState(enabled = true, directory = "/work/sample"))
     private lateinit var colors: ColorScheme
 
-    private fun setChat(initial: SubagentState, withBack: Boolean = true, dark: Boolean = false) {
+    @Composable
+    private fun ChatTheme(fontScale: Float, content: @Composable () -> Unit) {
+        PhopencodeTheme(darkTheme = dark.value) {
+            colors = MaterialTheme.colorScheme
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale), content = content)
+        }
+    }
+
+    private fun setChat(initial: SubagentState, withBack: Boolean = true, fontScale: Float = 1f) {
         subagents = mutableStateOf(initial)
         compose.setContent {
-            PhopencodeTheme(darkTheme = dark) {
-                colors = MaterialTheme.colorScheme
+            ChatTheme(fontScale) {
                 ChatScreen(
                     route = route,
                     status = StatusState(ChatStatus.Idle),
@@ -116,7 +137,7 @@ abstract class ChatTopBarContract {
                     switcher = SwitcherState(),
                     onSwitcherIntent = {},
                     actions = actions.value,
-                    onActionsIntent = {},
+                    onActionsIntent = { actionIntents += it },
                     onBack = if (withBack) ({ backs++ }) else null,
                 )
             }
@@ -142,7 +163,7 @@ abstract class ChatTopBarContract {
         return filter.color
     }
 
-    /** The back button is a direct child of the row that paints the bar. */
+    /** The back button is a direct child of the layout that paints the bar. */
     private fun barBackground(): Color {
         val back = compose.onNodeWithTag(ChatSlotTags.BACK).fetchSemanticsNode()
         val row = checkNotNull(back.layoutInfo.parentInfo)
@@ -155,42 +176,63 @@ abstract class ChatTopBarContract {
         return (maxOf(foreground, background) + 0.05f) / (minOf(foreground, background) + 0.05f)
     }
 
-    private fun checkIconColors(dark: Boolean) {
+    private fun checkBarColors(startDark: Boolean) {
         val previous = isDebugInspectorInfoEnabled
         try {
             isDebugInspectorInfoEnabled = true
-            setChat(SubagentState(title = TITLE), dark = dark)
-            checkIconColors()
+            dark.value = startDark
+            setChat(SubagentState(title = TITLE))
+            val initial = barBackground()
+            val enabled = actions.value
+            checkColors(enabled = true)
+            actions.value = ActionsState()
+            checkColors(enabled = false)
+
+            dark.value = !startDark
+            checkColors(enabled = false)
+            assertTrue(initial != barBackground())
+            actions.value = enabled
+            checkColors(enabled = true)
+
+            dark.value = startDark
+            checkColors(enabled = true)
+            assertEquals(initial, barBackground())
         } finally {
             isDebugInspectorInfoEnabled = previous
         }
     }
 
-    private fun checkIconColors() {
+    private fun checkColors(enabled: Boolean) {
+        compose.waitForIdle()
         val bar = barBackground()
         assertEquals(colors.surfaceContainerLow, bar)
+        val usage = compose.onNodeWithTag(ChatSlotTags.USAGE, useUnmergedTree = true).fetchSemanticsNode()
+        val textColors = usage.children.map { node ->
+            val layouts = mutableListOf<TextLayoutResult>()
+            checkNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts)
+            layouts.single().layoutInput.style.color
+        }
+        assertEquals(listOf(colors.onSurface, colors.onSurfaceVariant), textColors)
+        textColors.forEach { assertTrue(contrast(it, bar) >= 4.5f, "$it lacks text contrast on $bar") }
+        assertEquals(colors.onSurface, iconTint(ChatSlotTags.BACK))
         val tags = listOf(ChatSlotTags.OPEN_FILES, ChatSlotTags.OPEN_GIT, ActionsTags.MENU_BUTTON)
         tags.forEach { tag ->
             val tint = iconTint(tag)
-            assertEquals(colors.primary, tint, tag)
-            assertTrue(contrast(tint, bar) >= 4.5f, "$tag lacks contrast")
-        }
-        assertEquals(colors.onSurface, iconTint(ChatSlotTags.BACK))
-
-        actions.value = ActionsState()
-        compose.waitForIdle()
-        assertEquals(bar, barBackground())
-        tags.forEach { tag ->
-            val ratio = contrast(iconTint(tag), bar)
-            assertTrue(ratio >= 3f && ratio < contrast(colors.primary, bar), "$tag should be visible but muted: $ratio")
+            assertEquals(if (enabled) colors.primary else colors.outline, tint, tag)
+            val ratio = contrast(tint, bar)
+            if (enabled) {
+                assertTrue(ratio >= 4.5f, "$tag lacks contrast")
+            } else {
+                assertTrue(ratio >= 3f && ratio < contrast(colors.primary, bar), "$tag should be visible but muted: $ratio")
+            }
         }
     }
 
     @Test
-    fun `light mode distinguishes enabled and disabled icons on the bar`() = checkIconColors(dark = false)
+    fun `chat text and actions stay legible from light to dark`() = checkBarColors(startDark = false)
 
     @Test
-    fun `dark mode distinguishes enabled and disabled icons on the bar`() = checkIconColors(dark = true)
+    fun `chat text and actions stay legible from dark to light`() = checkBarColors(startDark = true)
 
     @Test
     fun `a busy status shrinks before the overflow button on a cramped menu`() {
@@ -219,8 +261,45 @@ abstract class ChatTopBarContract {
         setChat(SubagentState(loading = false, title = TITLE, subagents = listOf(running)))
 
         listOf(ChatSlotTags.OPEN_FILES, ChatSlotTags.OPEN_GIT, ActionsTags.MENU_BUTTON).forEach { tag ->
-            compose.onNodeWithTag(tag).assertIsDisplayed().assertWidthIsEqualTo(36.dp).assertTouchSizeIsAtLeast(48.dp)
+            compose.onNodeWithTag(tag).assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertTouchSizeIsAtLeast(48.dp)
         }
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
+    fun `taps near both edges of each action reach only that action`() {
+        setChat(SubagentState(title = TITLE))
+        val buttons = listOf(
+            ChatSlotTags.OPEN_FILES to ActionsIntent.OpenFiles,
+            ChatSlotTags.OPEN_GIT to ActionsIntent.OpenGit,
+            ActionsTags.MENU_BUTTON to ActionsIntent.OpenMenu,
+        )
+        for ((tag, intent) in buttons) {
+            for (direction in listOf(1, -1)) {
+                compose.onNodeWithTag(tag).performTouchInput { click(center + Offset(direction * 23.dp.toPx(), 0f)) }
+                compose.runOnIdle { assertEquals(listOf<ActionsIntent>(intent), actionIntents, tag) }
+                actionIntents.clear()
+            }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "+w320dp-h640dp")
+    fun `a long busy status and large badge leave a readable tappable usage heading`() {
+        val running = List(12) { SubagentNode(SessionId("child_$it"), status = SubagentStatus.Running) }
+        actions.value = actions.value.copy(running = SessionAction.NewSession)
+        setChat(SubagentState(loading = false, title = TITLE, subagents = running), fontScale = LARGE_FONT_SCALE)
+
+        assertTitle(TITLE)
+        compose.onNodeWithTag(ChatSlotTags.USAGE).assertWidthIsAtLeast(48.dp).assertTouchSizeIsAtLeast(48.dp)
+            .performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf<UsageIntent>(UsageIntent.OpenDetail), usageIntents) }
+        compose.onNodeWithTag(ActionsTags.STATUS).assertIsDisplayed()
+        compose.onNodeWithTag(ChatSlotTags.SUBAGENTS).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        compose.onNodeWithTag(ActionsTags.MENU_BUTTON).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        val badge = compose.onNodeWithTag(ChatSlotTags.SUBAGENTS).fetchSemanticsNode().boundsInRoot
+        val files = compose.onNodeWithTag(ChatSlotTags.OPEN_FILES).fetchSemanticsNode().boundsInRoot
+        assertTrue(badge.bottom <= files.top)
     }
 
     @Test
@@ -284,6 +363,7 @@ abstract class ChatTopBarContract {
     }
 
     @Test
+    @Config(qualifiers = "+w600dp-h640dp")
     fun `the title comes first, then the badge, files, git and the menu as a named icon`() {
         val running = SubagentNode(SessionId("ses_2"), status = SubagentStatus.Running)
         setChat(SubagentState(loading = false, title = TITLE, subagents = listOf(running)))
