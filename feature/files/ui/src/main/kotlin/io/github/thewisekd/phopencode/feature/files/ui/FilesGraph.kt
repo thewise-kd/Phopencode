@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
@@ -20,6 +21,9 @@ import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
+import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorEvent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorPresenter
@@ -113,6 +117,7 @@ fun NavGraphBuilder.filesGraph(navController: NavController) {
     }
     composable<FilesRoute.Viewer> { entry ->
         val route = entry.toRoute<FilesRoute.Viewer>()
+        val sendToChat = navController.viewerChatAction(entry)
         val viewer = rememberPresenter<ViewerPresenter>(route)
         OnShown { again -> if (again) viewer.onIntent(ViewerIntent.Refresh) }
         CollectEvents(viewer) { event ->
@@ -122,7 +127,7 @@ fun NavGraphBuilder.filesGraph(navController: NavController) {
             }
         }
         val state by viewer.state.collectAsStateWithLifecycle()
-        ViewerScreen(route, state, viewer::onIntent)
+        ViewerScreen(route, state, viewer::onIntent, onSendToChat = sendToChat)
     }
     composable<FilesRoute.Editor> { entry ->
         val route = entry.toRoute<FilesRoute.Editor>()
@@ -161,6 +166,34 @@ fun NavGraphBuilder.filesGraph(navController: NavController) {
         }
         val state by transfer.state.collectAsStateWithLifecycle()
         TransferScreen(route, state, transfer::onIntent)
+    }
+}
+
+/** Bind before the read starts. Like the presenter, this must survive rotation and opening the editor. */
+private class ViewerHandoff : ViewModel() {
+    val store = KoinPlatform.getKoinOrNull()?.getOrNull<ChatHandoffStore>()
+    val scope = store?.scope()
+}
+
+private fun NavController.activeChat(): NavBackStackEntry? = try {
+    getBackStackEntry<ChatRoute.Chat>()
+} catch (_: IllegalArgumentException) {
+    null // No chat below, or a host without a chat destination.
+}
+
+@Composable
+private fun NavController.viewerChatAction(entry: NavBackStackEntry): ((ChatHandoffPayload) -> Unit)? {
+    val handoff = viewModel<ViewerHandoff> { ViewerHandoff() }
+    val store = handoff.store ?: return null
+    val scope = handoff.scope ?: return null
+    if (store.scope() !== scope) return null
+    val chat = remember(entry, this) { activeChat() } ?: return null
+    val sessionId = chat.toRoute<ChatRoute.Chat>().sessionId.takeIf { it.isNotBlank() } ?: return null
+    return { payload ->
+        // A second tap or a stale callback must never target another chat or leave a pending draft.
+        if (currentBackStackEntry === entry && activeChat() === chat && store.offer(sessionId, payload, scope)) {
+            if (!popBackStack<ChatRoute.Chat>(inclusive = false)) store.clear(sessionId, scope)
+        }
     }
 }
 

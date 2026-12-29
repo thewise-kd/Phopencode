@@ -4,7 +4,10 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
+import io.github.thewisekd.phopencode.core.navigation.ChatSnippets
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
+import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerContent
 import io.github.thewisekd.phopencode.feature.files.ui.R
 import java.text.NumberFormat
 import java.util.Locale
@@ -69,3 +72,26 @@ internal fun FilesFailure.reasonRes(): Int = when (this) {
 
 /** The last segment of [path], the file's name; the path itself if it has no separator. */
 internal fun fileName(path: String): String = path.trimEnd('/').substringAfterLast('/').ifEmpty { path }
+
+/** For search results attach just the opened line. Other text files contribute a bounded prefix. */
+internal fun ViewerContent.chatPayload(path: String, line: Int?): ChatHandoffPayload {
+    if (this !is ViewerContent.Text) return ChatHandoffPayload(filePath = path)
+    if (line == null || line <= 0) return ChatHandoffPayload(text = ChatSnippets.file(path, text), filePath = path)
+
+    // Match CodeView's clamping and CR/LF handling without copying all the preceding lines.
+    var number = 1
+    var start = 0
+    var index = 0
+    while (index < text.length && number < line) {
+        val char = text[index++]
+        if (char == '\r' || char == '\n') {
+            if (char == '\r' && text.getOrNull(index) == '\n') index++
+            start = index
+            number++
+        }
+    }
+    val limit = minOf(text.length, start + ChatHandoffPayload.MAX_TEXT_BYTES + 1)
+    var end = start
+    while (end < limit && text[end] != '\r' && text[end] != '\n') end++
+    return ChatHandoffPayload(text = ChatSnippets.file(path, text.substring(start, end), number), filePath = path)
+}
