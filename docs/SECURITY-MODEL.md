@@ -68,7 +68,7 @@ Everything lives in the app's private storage, which other apps cannot read.
 | Approved host keys: host, port, SHA-256 fingerprint | DataStore file |
 | SSH key list: name, type, fingerprint, public key | DataStore file; it holds references to the private keys, never the keys |
 | Recent folders per server, and settings (language, theme, file size limit) | DataStore files |
-| App lock (P18): enabled, grace period and generation | Separate DataStore file; initially off, immediate |
+| App lock (P18): enabled, grace period and generation | Separate DataStore file (`app_lock.json`); initially off, immediate |
 | Usage guide finished or skipped (`guideSeen`), first preview notice accepted (`previewNoticeAccepted`) | Two DataStore flags, both initially false |
 | Notification permission already requested (`keepalive_notifications_asked`), deliberate disconnect (`restore_disconnected`) | Markers in the no-backup folder |
 

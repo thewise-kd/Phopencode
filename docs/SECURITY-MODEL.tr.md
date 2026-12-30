@@ -69,7 +69,7 @@ Her şey uygulamanın, diğer uygulamaların okuyamadığı özel depolama alan�
 | Onaylanmış sunucu anahtarları: adres, port, SHA-256 parmak izi | DataStore dosyası |
 | SSH anahtar listesi: ad, tür, parmak izi, açık anahtar | DataStore dosyası; özel anahtarlara yalnızca başvuru tutar, onların kendisini asla |
 | Sunucu başına son klasörler ve ayarlar (dil, tema, dosya boyutu sınırı) | DataStore dosyaları |
-| Uygulama kilidi (P18): açık olup olmadığı ve bekleme süresi | DataStore tercihleri; başlangıçta kapalı, süre: hemen |
+| Uygulama kilidi (P18): açık olup olmadığı, bekleme süresi ve değişiklik sayacı | Ayrı bir DataStore dosyası (`app_lock.json`); başlangıçta kapalı, süre: hemen |
 | Kullanım kılavuzu tamamlandı ya da atlandı (`guideSeen`), ilk önizleme notu kabul edildi (`previewNoticeAccepted`) | DataStore'da tutulan iki değer; başlangıçta ikisi de `false` |
 | Bildirim izni istendi (`keepalive_notifications_asked`), bağlantı bilerek kesildi (`restore_disconnected`) | Yedeklenmeyen klasörde işaret dosyaları |
 
@@ -106,7 +106,12 @@ planda bekleme süresi (hemen, 1 dakika veya 5 dakika) dolduktan sonra döndüğ
 gerekir. Telefonu döndürmek tek başına uygulamayı kilitlemez. Doğrulamayı iptal edersen ya da
 cihazda doğrulama yapılamazsa kilitli ekranın içeriği gizli kalır. Android'in ekran kilidini
 yeniden ayarla ve tekrar denemek için **Kilidi aç**'a dokun. Kilidi devre dışı bırakmak için
-yeniden doğrulama gerekir.
+yeniden doğrulama gerekir. Kilit ayarlarını değiştirdiğinde ya da tüm verileri sildiğinde,
+devam eden doğrulamanın sonucu geçersiz olur. Doğrulama tamamlanmadan önce aynı ayarlara
+geri dönsen bile bu sonuç kullanılamaz.
+
+Diğer ayarların saklandığı dosya bozulup sıfırlansa da kilit ayarları korunur. Kilit dosyasının
+kendisi bozulursa uygulama bekleme süresi tanımadan kimlik doğrulaması ister.
 
 Kilit arayüzü korur. Ek şifreleme sağlamaz, kayıtlı anahtarın her kullanımında doğrulama
 istemez, SSH bağlantısını kesmez ve bildirimleri gizlemez.
