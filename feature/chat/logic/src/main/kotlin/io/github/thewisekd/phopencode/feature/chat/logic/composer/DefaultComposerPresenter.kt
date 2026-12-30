@@ -107,8 +107,11 @@ class DefaultComposerPresenter(
                 }
                 if (removed != null) intent.image.close()
             }
-            is ComposerIntent.DraftChanged -> mutableState.update { if (it.sending) it else it.copy(draft = intent.draft) }
-            is ComposerIntent.Attach -> mutableState.update {
+            is ComposerIntent.DraftChanged -> edit {
+                if (it.sending || (intent.expectedRevision != null && intent.expectedRevision != it.revision)) it
+                else it.copy(draft = intent.draft)
+            }
+            is ComposerIntent.Attach -> edit {
                 val attachment = intent.attachment
                 when {
                     it.sending || attachment in it.attachments -> it
@@ -120,9 +123,10 @@ class DefaultComposerPresenter(
             is ComposerIntent.Detach -> updateAttachments {
                 if (it.sending) it else it.copy(attachments = it.attachments - intent.attachment)
             }
-            is ComposerIntent.DeliveryChanged -> mutableState.update { it.copy(delivery = intent.delivery) }
+            is ComposerIntent.DeliveryChanged -> edit { it.copy(delivery = intent.delivery) }
             ComposerIntent.Send -> send({ it.canSend }) { it.draft.trim() to it.attachments }
-            is ComposerIntent.SendSkill -> send({ it.enabled && !it.sending && !it.readingImage && it.draft == intent.from }) {
+            is ComposerIntent.SendPrompt -> send({ it.canSubmit(intent.from, intent.revision) }) { it.draft.trim() to it.attachments }
+            is ComposerIntent.SendSkill -> send({ it.canSubmit(intent.from, intent.revision) }) {
                 intent.text.trim() to it.attachments.let { held -> if (intent.skill in held) held else held + intent.skill }
             }
             ComposerIntent.Stop -> stop()
@@ -130,13 +134,27 @@ class DefaultComposerPresenter(
         }
     }
 
+    private fun ComposerState.canSubmit(from: String, revision: Long): Boolean =
+        canSend && draft == from && this.revision == revision
+
+    /** Publish the new revision atomically with an edit, including edits from handoffs and session history. */
+    private inline fun edit(change: (ComposerState) -> ComposerState): ComposerState =
+        mutableState.updateAndGet { it.revised(change(it)) }
+
+    private fun ComposerState.revised(next: ComposerState): ComposerState =
+        if (draft != next.draft || attachments != next.attachments || images != next.images || delivery != next.delivery) {
+            next.copy(revision = revision + 1)
+        } else {
+            next
+        }
+
     /** A return from another screen only edits the draft; it never submits through the palette. */
     private fun receive(image: PendingImage?, payload: ChatHandoffPayload? = null) {
         val fromPicker = payload == null
         val file = payload?.filePath?.let { PromptAttachment.File(it) }
         val snippet = payload?.text?.takeUnless { it.isBlank() }
-        val next = mutableState.updateAndGet { state ->
-            if (!scope.isActive || state.sending) return@updateAndGet state
+        val next = edit { state ->
+            if (!scope.isActive || state.sending) return@edit state
             val error = when {
                 fromPicker && image == null -> AttachmentError.Image
                 image != null && state.images.size >= Prompt.MAX_IMAGES -> AttachmentError.Limit
@@ -175,7 +193,7 @@ class DefaultComposerPresenter(
         val skill = pendingSkill
         val loaded = chat.session
         val hasHistory = loaded != null && (loaded.messages.isNotEmpty() || loaded.inbox.isNotEmpty())
-        val next = mutableState.updateAndGet {
+        val next = edit {
             val changed = change(it)
             // Keep an in-flight prompt intact. Completion rechecks history, even on failure.
             if (skill != null && hasHistory && !changed.sending) {
@@ -245,7 +263,7 @@ class DefaultComposerPresenter(
     }
 
     private fun stop() {
-        claim({ it.canStop }) { it.copy(stopping = true, error = null) } ?: return
+        claim({ it.canStop }) { it.copy(stopping = true, error = null, attachmentError = null) } ?: return
         scope.launch {
             val failure = attempt { client -> client.sessions.stop(session.sessionId) }
             mutableState.update {
@@ -262,7 +280,7 @@ class DefaultComposerPresenter(
         while (true) {
             val current = mutableState.value
             if (!allowed(current)) return null
-            if (mutableState.compareAndSet(current, next(current))) return current
+            if (mutableState.compareAndSet(current, current.revised(next(current)))) return current
         }
     }
 

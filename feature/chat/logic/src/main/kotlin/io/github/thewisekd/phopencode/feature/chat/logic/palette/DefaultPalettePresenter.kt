@@ -94,7 +94,7 @@ class DefaultPalettePresenter(
     }
 
     /** What the user typed and did; [attempt] grows with each retry. */
-    private data class Input(val draft: String = "", val dismissed: Word? = null, val attempt: Int = 0) {
+    private data class Input(val draft: String = "", val revision: Long = 0, val dismissed: Word? = null, val attempt: Int = 0) {
         val word: Word?
             get() = wordOf(draft)?.takeIf { it != dismissed }
 
@@ -170,7 +170,7 @@ class DefaultPalettePresenter(
                 val previous = input.getAndUpdate { typed ->
                     // A dismissed word stays closed only while it is the word typed.
                     val dismissed = typed.dismissed?.takeIf { it == wordOf(intent.draft) }
-                    typed.copy(draft = intent.draft, dismissed = dismissed)
+                    typed.copy(draft = intent.draft, revision = intent.revision, dismissed = dismissed)
                 }
                 if (previous.draft != intent.draft) mutableState.update { it.copy(notice = null) }
             }
@@ -180,7 +180,7 @@ class DefaultPalettePresenter(
                 input.update { it.copy(attempt = it.attempt + 1) }
             }
             PaletteIntent.DismissError -> mutableState.update { it.copy(error = null) }
-            is PaletteIntent.Submit -> submit(intent.draft)
+            is PaletteIntent.Submit -> submit(intent.draft, intent.revision)
             is PaletteIntent.ShowNotice -> mutableState.update { it.copy(notice = intent.notice) }
             PaletteIntent.DismissNotice -> mutableState.update { it.copy(notice = null) }
         }
@@ -367,14 +367,14 @@ class DefaultPalettePresenter(
             word
         }
         when (item) {
-            is PaletteItem.Command -> run(item, draft, word)
+            is PaletteItem.Command -> run(item, draft, word, typed.revision)
             is PaletteItem.Skill -> attach(draft, word, PromptAttachment.Skill(item.id))
             is PaletteItem.Agent -> attach(draft, word, PromptAttachment.Agent(item.id))
             is PaletteItem.File -> attach(draft, word, PromptAttachment.File(item.path))
             // The same precedence as a send: a server command of the built-in's name wins.
             is PaletteItem.BuiltIn -> {
                 if (!claim()) return
-                dispatch(item.command.primary, item.command, SlashWord.of(draft)?.rest.orEmpty(), draft)
+                dispatch(item.command.primary, item.command, SlashWord.of(draft)?.rest.orEmpty(), draft, typed.revision)
             }
         }
     }
@@ -385,10 +385,10 @@ class DefaultPalettePresenter(
         eventChannel.trySend(PaletteEvent.Attached(next, attachment))
     }
 
-    private fun run(command: PaletteItem.Command, draft: String, word: Word) {
+    private fun run(command: PaletteItem.Command, draft: String, word: Word, revision: Long) {
         if (!claim()) return
         val text = draft.substring(word.start + word.text.length).trim()
-        scope.launch { execute(command.name, text, draft) }
+        scope.launch { execute(command.name, text, draft, revision) }
     }
 
     /** Claims the one command that may be on its way; false when one already is. */
@@ -412,7 +412,7 @@ class DefaultPalettePresenter(
     }
 
     /** Runs the server command [name] with [text], sent from [draft]; the claim is held. */
-    private suspend fun execute(name: String, text: String, draft: String) {
+    private suspend fun execute(name: String, text: String, draft: String, revision: Long) {
         val failure = try {
             session.call { client -> client.messages.command(session.sessionId, name, text) }
             null
@@ -428,9 +428,9 @@ class DefaultPalettePresenter(
         }
         if (failure == null) {
             // The kept copy empties only if it is the draft sent; the chat checks its own the same way.
-            input.update { if (it.draft == draft) it.copy(draft = "", dismissed = null) else it }
+            input.update { if (it.draft == draft && it.revision == revision) it.copy(draft = "", dismissed = null) else it }
             release()
-            eventChannel.trySend(PaletteEvent.CommandSent(from = draft))
+            eventChannel.trySend(PaletteEvent.CommandSent(from = draft, revision = revision))
         } else {
             release(failure)
         }
@@ -444,14 +444,14 @@ class DefaultPalettePresenter(
      * chat with the rest of the draft, else the draft goes back as a prompt. See [PaletteState] for
      * the rules.
      */
-    private fun submit(draft: String) {
+    private fun submit(draft: String, revision: Long) {
         val slash = SlashWord.of(draft)
         if (slash == null) {
-            eventChannel.trySend(PaletteEvent.SendPrompt(draft))
+            eventChannel.trySend(PaletteEvent.SendPrompt(draft, revision))
             return
         }
         if (!claim()) return
-        dispatch(slash.name, BuiltInCommand.named(slash.name), slash.rest, draft)
+        dispatch(slash.name, BuiltInCommand.named(slash.name), slash.rest, draft, revision)
     }
 
     /**
@@ -463,7 +463,7 @@ class DefaultPalettePresenter(
      * [rest] is the command's or the skill's text, or the draft the built-in leaves. The claim is
      * held, and freed here.
      */
-    private fun dispatch(name: String, builtIn: BuiltInCommand?, rest: String, draft: String) {
+    private fun dispatch(name: String, builtIn: BuiltInCommand?, rest: String, draft: String, revision: Long) {
         scope.launch {
             val folder = folderOf(session.state.value)
             var failure: ChatFailure? = null
@@ -479,22 +479,22 @@ class DefaultPalettePresenter(
                 }
             }
             when {
-                commands != null && name in commands -> execute(name, rest, draft)
+                commands != null && name in commands -> execute(name, rest, draft, revision)
                 builtIn != null -> {
                     release()
-                    eventChannel.trySend(PaletteEvent.RunBuiltIn(builtIn, from = draft, draft = rest))
+                    eventChannel.trySend(PaletteEvent.RunBuiltIn(builtIn, from = draft, draft = rest, revision = revision))
                 }
                 else -> {
                     val skill = folder?.let { known -> skillOf(known, name) }
                     when {
                         skill != null -> {
                             release()
-                            eventChannel.trySend(PaletteEvent.SendSkill(PromptAttachment.Skill(skill.id), from = draft, text = rest))
+                            eventChannel.trySend(PaletteEvent.SendSkill(PromptAttachment.Skill(skill.id), draft, rest, revision))
                         }
                         failure != null -> release(failure)
                         else -> {
                             release()
-                            eventChannel.trySend(PaletteEvent.SendPrompt(draft))
+                            eventChannel.trySend(PaletteEvent.SendPrompt(draft, revision))
                         }
                     }
                 }

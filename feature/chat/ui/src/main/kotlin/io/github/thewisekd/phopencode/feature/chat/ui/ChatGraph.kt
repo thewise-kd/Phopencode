@@ -142,18 +142,16 @@ fun NavGraphBuilder.chatGraph(navController: NavController) {
                     composer.onIntent(ComposerIntent.Attach(event.attachment))
                 }
                 is PaletteEvent.CommandSent -> {
-                    // Only the draft the command was sent from empties; newer text stays.
-                    if (composer.state.value.draft == event.from) composer.onIntent(ComposerIntent.DraftChanged(""))
+                    if (composer.state.value.draft == event.from) {
+                        composer.onIntent(ComposerIntent.DraftChanged("", expectedRevision = event.revision))
+                    }
                     timeline.onIntent(TimelineIntent.JumpToLatest)
                 }
                 is PaletteEvent.RunBuiltIn -> navController.runBuiltIn(event, entry, composer, palette, actions, switcher)
-                // The composer sends it only if it still holds the draft the skill came from.
+                // Check the original revision in the composer, atomically with claiming the send.
                 is PaletteEvent.SendSkill ->
-                    composer.onIntent(ComposerIntent.SendSkill(from = event.from, text = event.text, skill = event.skill))
-                // Sent only if the composer still holds what was handed over.
-                is PaletteEvent.SendPrompt -> if (composer.state.value.draft == event.draft) {
-                    composer.onIntent(ComposerIntent.Send)
-                }
+                    composer.onIntent(ComposerIntent.SendSkill(event.from, event.text, event.skill, event.revision))
+                is PaletteEvent.SendPrompt -> composer.onIntent(ComposerIntent.SendPrompt(event.draft, event.revision))
             }
         }
         CollectEvents(actions) { event ->
@@ -378,9 +376,9 @@ private fun CollectFormEvents(forms: FormPresenter) {
  * built-in, a skill and a prompt apart.
  */
 private fun sendThroughPalette(intent: ComposerIntent, composer: ComposerPresenter, palette: PalettePresenter) {
-    val draft = composer.state.value.draft
-    if (intent == ComposerIntent.Send && SlashWord.of(draft) != null) {
-        palette.onIntent(PaletteIntent.Submit(draft))
+    val state = composer.state.value
+    if (intent == ComposerIntent.Send && SlashWord.of(state.draft) != null) {
+        if (state.canSend) palette.onIntent(PaletteIntent.Submit(state.draft, state.revision))
     } else {
         composer.onIntent(intent)
     }
@@ -406,7 +404,9 @@ private fun NavController.runBuiltIn(
         palette.onIntent(PaletteIntent.ShowNotice(run.notice))
         return
     }
-    if (composer.state.value.draft == event.from) composer.onIntent(ComposerIntent.DraftChanged(event.draft))
+    if (composer.state.value.draft == event.from) {
+        composer.onIntent(ComposerIntent.DraftChanged(event.draft, expectedRevision = event.revision))
+    }
     when (run) {
         is BuiltInRun.Actions -> actions.onIntent(run.intent)
         is BuiltInRun.Switcher -> switcher.onIntent(run.intent)
@@ -432,9 +432,9 @@ private fun NavController.hasSessionList(): Boolean = try {
 private fun ForwardDraft(composer: ComposerPresenter, palette: PalettePresenter) {
     LaunchedEffect(composer, palette) {
         composer.state
-            .map { it.draft }
+            .map { PaletteIntent.QueryChanged(it.draft, it.revision) }
             .distinctUntilChanged()
-            .collect { palette.onIntent(PaletteIntent.QueryChanged(it)) }
+            .collect { palette.onIntent(it) }
     }
 }
 

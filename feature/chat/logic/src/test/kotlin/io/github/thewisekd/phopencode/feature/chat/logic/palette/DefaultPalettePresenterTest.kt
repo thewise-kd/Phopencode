@@ -908,11 +908,11 @@ class DefaultPalettePresenterTest {
         val (chat, presenter, events) = setup()
         type(presenter, "/review the last commit")
 
-        presenter.onIntent(PaletteIntent.Submit("/review the last commit"))
+        presenter.onIntent(PaletteIntent.Submit("/review the last commit", revision = 7))
         settle()
 
         assertEquals(listOf(CommandRun(MAIN, "review", "the last commit")), chat.client.messages.commandsRun)
-        assertEquals(listOf<PaletteEvent>(PaletteEvent.CommandSent(from = "/review the last commit")), events)
+        assertEquals(listOf<PaletteEvent>(PaletteEvent.CommandSent(from = "/review the last commit", revision = 7)), events)
     }
 
     @Test
@@ -939,7 +939,7 @@ class DefaultPalettePresenterTest {
     fun `any other slash word goes back to be sent as a prompt`() = runTest {
         val (chat, presenter, events) = setup()
 
-        presenter.onIntent(PaletteIntent.Submit("/hello there"))
+        presenter.onIntent(PaletteIntent.Submit("/hello there", revision = 8))
         settle()
         // A server command matches only exactly.
         presenter.onIntent(PaletteIntent.Submit("/Review"))
@@ -949,7 +949,7 @@ class DefaultPalettePresenterTest {
 
         assertEquals(
             listOf<PaletteEvent>(
-                PaletteEvent.SendPrompt("/hello there"),
+                PaletteEvent.SendPrompt("/hello there", revision = 8),
                 PaletteEvent.SendPrompt("/Review"),
                 PaletteEvent.SendPrompt("/cle"),
             ),

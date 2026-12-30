@@ -27,6 +27,8 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Pr
  * @property sending A prompt is on its way; the draft waits.
  * @property stopping A stop is on its way.
  * @property error The last send or stop failed.
+ * @property revision Identifies the text, attachments, images and delivery at a Send tap, without
+ *   handing the palette any attachment data. Editing back to the same text is a new revision.
  */
 data class ComposerState(
     val draft: String = "",
@@ -40,6 +42,7 @@ data class ComposerState(
     val images: List<PendingImage> = emptyList(),
     val attachmentError: AttachmentError? = null,
     val readingImage: Boolean = false,
+    val revision: Long = 0,
 ) {
     /**
      * Whether [ComposerIntent.Send] would send; while running it sends with [delivery]. A blank
@@ -84,7 +87,8 @@ sealed interface ComposerIntent {
 
     data class RemoveImage(val image: PendingImage) : ComposerIntent
 
-    data class DraftChanged(val draft: String) : ComposerIntent {
+    /** Palette command completions may replace only the revision they came from. */
+    data class DraftChanged(val draft: String, val expectedRevision: Long? = null) : ComposerIntent {
         override fun toString(): String = "DraftChanged(***)"
     }
 
@@ -99,13 +103,18 @@ sealed interface ComposerIntent {
     /** Sends [ComposerState.draft], trimmed. */
     data object Send : ComposerIntent
 
+    /** The palette resolved a slash word as a plain prompt. Send only the original revision. */
+    data class SendPrompt(val from: String, val revision: Long) : ComposerIntent {
+        override fun toString(): String = "SendPrompt(***)"
+    }
+
     /**
      * Sends [text] with [skill] after the attachments held, once, as [Send] does, with the same
      * delivery, guards, errors and clearing, but only while [ComposerState.draft] is still [from]:
      * the draft `/<skill id> text` the palette worked out (`PaletteEvent.SendSkill`). [text] may be
      * empty. Prints masked.
      */
-    data class SendSkill(val from: String, val text: String, val skill: PromptAttachment.Skill) : ComposerIntent {
+    data class SendSkill(val from: String, val text: String, val skill: PromptAttachment.Skill, val revision: Long) : ComposerIntent {
         override fun toString(): String = "SendSkill(from=***, text=***, skill=$skill)"
     }
 
