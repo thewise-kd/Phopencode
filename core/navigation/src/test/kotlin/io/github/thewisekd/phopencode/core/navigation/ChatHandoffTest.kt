@@ -185,6 +185,28 @@ class ChatHandoffTest {
     }
 
     @Test
+    fun `console redacts credentials from each URL even without intervening whitespace`() {
+        val json = """["https://example.invalid/a","https://user:pass@other.invalid/b"]"""
+        val snippet = ChatSnippets.console("Log", "Console", null, json)
+        assertTrue(json.replace("user:pass@", "") in snippet)
+
+        val adjacent = "https://example.invalid/a,HTTP://user:pass@other.invalid/b?token=private"
+        val load = ChatSnippets.console("Error", "LoadError", adjacent, adjacent)
+        assertTrue("example.invalid/a,HTTP://other.invalid/b" in load)
+        assertFalse("user:pass" in load || "private" in load)
+    }
+
+    @Test
+    fun `a long query cannot bring cut credentials into the snippet when stripped`() {
+        val prefix = "https://example.invalid/?token="
+        val partial = " https://user:pwd"
+        val text = prefix.padEnd(ChatHandoffPayload.MAX_TEXT_BYTES + 1 - partial.length, 'x') + partial
+        val snippet = ChatSnippets.console("Log", "Console", null, "$text@other.invalid/")
+        assertTrue("example.invalid" in snippet)
+        assertFalse("user" in snippet || "pwd" in snippet)
+    }
+
+    @Test
     fun `load and refused request URLs in message text are also redacted`() {
         val url = "https://private@example.invalid/a.js?token=private#private"
         val load = ChatSnippets.console("Error", "LoadError", url, "Failed: $url")

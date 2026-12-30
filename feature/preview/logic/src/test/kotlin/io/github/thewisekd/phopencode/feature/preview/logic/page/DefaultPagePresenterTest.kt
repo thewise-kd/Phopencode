@@ -1123,6 +1123,19 @@ class DefaultPagePresenterTest {
     }
 
     @Test
+    fun `console handoff never shares credentials cut just before the at sign`() = runTest {
+        val presenter = loaded()
+        val partial = "https://user:pwd"
+        val prefix = "x".repeat(ConsoleState.MAX_TEXT_LENGTH - partial.length - 1) + " "
+        presenter.onIntent(report(ConsoleLevel.Log, "$prefix$partial@example.invalid/"))
+
+        val recorded = presenter.state.value.console.entries.single()
+        val snippet = requireNotNull(recorded.chatHandoff().text)
+        assertTrue(prefix in snippet)
+        assertFalse("user" in snippet || "pwd" in snippet)
+    }
+
+    @Test
     fun `a refused request shares its kind and sanitized address without a source`() {
         val entry = ConsoleEntry(ConsoleKind.RefusedRequest, ConsoleLevel.Error, "https://example.invalid/?token=private", null, null)
         val snippet = requireNotNull(entry.chatHandoff().text)

@@ -154,14 +154,23 @@ class ChatHandoffStore(private val currentGeneration: () -> Long? = { 0L }) {
 object ChatSnippets {
     private const val LIMIT = ChatHandoffPayload.MAX_TEXT_BYTES
     private val bridgeSecret = Regex("phopencode_secret=[^\\s&#]*", RegexOption.IGNORE_CASE)
-    private val webAddress = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
-    private val userInfo = Regex("^(https?://|//)[^/]*@", RegexOption.IGNORE_CASE)
+    private val webAddress = Regex("https?://[^\\s\"]+", RegexOption.IGNORE_CASE)
+    // Even a single non-whitespace run can contain multiple addresses, e.g. a comma-separated list.
+    private val userInfo = Regex("(https?://|^//)[^/]*@", RegexOption.IGNORE_CASE)
+    private val partialAuthority = Regex("""(?:https?:)?//[^/\s?#]*\z""", RegexOption.IGNORE_CASE)
+
+    /** A cut through URL user info can lose the '@' needed for redaction. Drop that trailing address. */
+    fun boundedConsoleText(text: String, limit: Int): String {
+        if (text.length <= limit) return text
+        val end = if (limit > 0 && text[limit - 1].isHighSurrogate() && text[limit].isLowSurrogate()) limit - 1 else limit
+        return partialAuthority.replaceFirst(text.substring(0, end), "…")
+    }
 
     /** Pass an already secret-stripped console entry. Do not forward URL credentials or queries. */
     fun console(level: String, kind: String, url: String?, message: String, line: Int? = null): String {
         val source = url?.takeIf { it.length <= 4096 }?.let(::redactUrl)?.takeIf { it.isNotBlank() }
         // The WebView may report the address as the message itself, even without a source.
-        val text = message.take(LIMIT + 1)
+        val text = boundedConsoleText(message, LIMIT + 1)
         val safeText = if (kind == "RefusedRequest" || message == url) {
             redactUrl(text)
         } else {
@@ -180,7 +189,7 @@ object ChatSnippets {
         if (':' in address.substringBefore('/') && !address.startsWith("http://", ignoreCase = true) &&
             !address.startsWith("https://", ignoreCase = true)
         ) return "***"
-        return userInfo.replaceFirst(address, "$1")
+        return userInfo.replace(address, "$1")
     }
 
     fun file(path: String, excerpt: String, line: Int? = null): String {
