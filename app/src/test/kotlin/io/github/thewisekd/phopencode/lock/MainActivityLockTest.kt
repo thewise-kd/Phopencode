@@ -8,6 +8,7 @@ import androidx.biometric.BiometricManager.Authenticators
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -15,6 +16,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -88,6 +90,20 @@ class MainActivityLockTest {
             .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
         compose.onNodeWithTag(placeholderTag(NotifyRoute.Pending), useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithText("Servers", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    private fun unlockToServerList(scenario: ActivityScenario<MainActivity>) {
+        checkLock("Unlock")
+        scenario.onActivity { prompts.single()(true) }
+        awaitNode(placeholderTag(ConnectRoute.ServerList)).assertIsDisplayed()
+    }
+
+    // Compose can be idle while a destination is still loading, e.g. the form awaits the key index.
+    private fun awaitNode(tag: String): SemanticsNodeInteraction {
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodesWithTag(tag).fetchSemanticsNodes().size == 1
+        }
+        return compose.onNodeWithTag(tag)
     }
 
     @Test
@@ -217,11 +233,9 @@ class MainActivityLockTest {
     fun `a dialog and back stack survive a lock and the system credential round trip`() {
         install()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            checkLock("Unlock")
-            scenario.onActivity { prompts.single()(true) }
-            compose.waitForIdle()
+            unlockToServerList(scenario)
             scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
-            compose.onNodeWithTag("settings:prefs:delete").performScrollTo().performClick()
+            awaitNode("settings:prefs:delete").performScrollTo().performClick()
             compose.onNodeWithText("Delete").assertIsDisplayed()
             scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
             checkLock("Unlock")
@@ -243,11 +257,10 @@ class MainActivityLockTest {
     fun `removing enrollment leaves the draft covered until authentication works again`() {
         install()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            checkLock("Unlock")
-            scenario.onActivity { prompts.single()(true) }
-            compose.waitForIdle()
+            unlockToServerList(scenario)
             scenario.onActivity { assertNotNull(it.navController).navigate(ConnectRoute.ServerForm()) }
-            compose.onNodeWithTag("serverform:name").performTextInput("Unfinished draft")
+            awaitNode("serverform:name").assertIsDisplayed().performTextInput("Unfinished draft")
+            compose.onNodeWithText("Unfinished draft").assertIsDisplayed()
             removed = true
             scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
             checkLock("Unlock")
@@ -265,11 +278,9 @@ class MainActivityLockTest {
     fun `disabling from settings needs a separate successful prompt`() {
         install()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            checkLock("Unlock")
-            scenario.onActivity { prompts.single()(true) }
-            compose.waitForIdle()
+            unlockToServerList(scenario)
             scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
-            compose.onNodeWithTag("settings:prefs:app-lock").performScrollTo().performClick()
+            awaitNode("settings:prefs:app-lock").performScrollTo().performClick()
             compose.waitForIdle()
             assertEquals(2, prompts.size)
             scenario.onActivity { prompts.last()(false) }
