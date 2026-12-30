@@ -10,6 +10,7 @@ import io.github.thewisekd.phopencode.core.api.Prompt
 import io.github.thewisekd.phopencode.core.api.SortOrder
 import io.github.thewisekd.phopencode.core.api_http.base.ApiJson
 import io.github.thewisekd.phopencode.core.api_http.base.ApiRequest
+import io.github.thewisekd.phopencode.core.api_http.base.AttachmentPath
 import io.github.thewisekd.phopencode.core.api_http.base.DataEnvelope
 import io.github.thewisekd.phopencode.core.api_http.base.HttpMethod
 import io.github.thewisekd.phopencode.core.api_http.base.HttpTransport
@@ -75,7 +76,7 @@ internal class HttpMessageApi(private val transport: HttpTransport) : MessageApi
             resume = prompt.resume,
         )
         val request = post(sessionId, listOf("prompt"), PromptBody.serializer(), body, repeatable = false)
-        val envelope = transport.receive(request, DataEnvelope.serializer(InboxItemWire.serializer()))
+        val envelope = transport.receive(request, DataEnvelope.serializer(InboxItemWire.serializer()), AttachmentPath.Prompt)
         return mapped { envelope.data.toModel(sessionId) }
     }
 
@@ -93,7 +94,7 @@ internal class HttpMessageApi(private val transport: HttpTransport) : MessageApi
             query.cursor?.let { add("cursor" to it.value) }
         }
         val request = ApiRequest(HttpMethod.GET, path(sessionId, "message"), query = parameters)
-        val envelope = transport.receive(request, PageEnvelope.serializer(JsonObject.serializer()))
+        val envelope = transport.receive(request, PageEnvelope.serializer(JsonObject.serializer()), AttachmentPath.History)
         return mapped { envelope.toPage { it.toMessage(sessionId) } }
     }
 
@@ -103,7 +104,9 @@ internal class HttpMessageApi(private val transport: HttpTransport) : MessageApi
      */
     override suspend fun inbox(sessionId: SessionId): List<InboxItem> {
         val request = ApiRequest(HttpMethod.GET, path(sessionId, "inbox"))
-        val envelope = transport.receive(request, DataEnvelope.serializer(ListSerializer(InboxItemWire.serializer())))
+        val envelope = transport.receive(
+            request, DataEnvelope.serializer(ListSerializer(InboxItemWire.serializer())), AttachmentPath.Inbox,
+        )
         return mapped { envelope.data.map { it.toModel(sessionId, lenient = true) } }
     }
 

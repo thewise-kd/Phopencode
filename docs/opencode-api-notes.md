@@ -91,6 +91,11 @@ V1 part types: `text`, `reasoning`, `tool`, `file`, `subtask`, `agent`, `step-st
   only. A boundary request with four synthetic PNGs padded to 4 MiB each also returned 200;
   the inbox retained four named PNGs but the server re-encoded them. Do not assume byte identity
   for large images. Sessions were deleted, the temporary server stopped and fixture data removed.
+- Four full-size images can echo back as over 21 MiB of Base64. While reading the prompt reply,
+  inbox, message history or a `session.inbox.enqueued` event, the client skips `files[].data`
+  before buffering the JSON. The usual limits still apply to the remaining bytes (16 MiB per
+  reply, 8 MiB per event). Skipped bytes have a separate limit of 24 MiB per prompt reply or
+  event and 48 MiB per inbox or history page, enough for two full prompts in a list.
 
 ## SSE event stream
 

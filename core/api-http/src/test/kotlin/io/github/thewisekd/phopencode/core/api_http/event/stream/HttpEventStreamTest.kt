@@ -131,6 +131,19 @@ class HttpEventStreamTest {
     }
 
     @Test
+    fun `an inbox event discards attachment data before the line limit and keeps the next event`() = realTime { h ->
+        val data = "A".repeat(32 * 1024)
+        fun event(bytes: String) = """{"type":"session.inbox.enqueued","data":{"inboxID":"m","sessionID":"s",""" +
+            """"item":{"type":"user","payload":{"files":[{"data":"$bytes","name":"a.png"}],"text":"hi"}}}}"""
+        h.test.server.enqueue(sse("data: ${event(data)}\r\n\r\ndata: next\n\n"))
+        val run = h.collect(connector = HttpSseConnector(h.transport, maxEventBytes = 256), scope = this)
+        assertEquals(StreamSignal.Connected, run.next())
+        assertEquals(event(""), assertIs<StreamSignal.Event>(run.next()).event.data)
+        assertEquals("next", assertIs<StreamSignal.Event>(run.next()).event.data)
+        run.job.cancelAndJoin()
+    }
+
+    @Test
     fun `the recorded stream arrives in order, without its heartbeat`() = realTime { h ->
         h.test.server.enqueue(sse(fixture("startup/sse-wire.txt")))
         h.stream()
@@ -340,7 +353,7 @@ class HttpEventStreamTest {
         body.heartbeat()
         // 9 s for the whole event and 5 s for its middle line, both more than the limit; 1 s
         // between writes, well within it.
-        for (piece in listOf("data: a\n", "data: b", "b", "b", "b", "b\n", ": a comment between lines\n", "data: c\n", "\n")) {
+        for (piece in listOf("data: a\n", "d", "a", "t", "a", ": bbbbb\n", ": a comment between lines\n", "data: c\n", "\n")) {
             delay(1_000)
             body.write(piece)
         }

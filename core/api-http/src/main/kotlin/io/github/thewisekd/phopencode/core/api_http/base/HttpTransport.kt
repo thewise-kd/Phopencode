@@ -29,7 +29,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.Buffer
 
-/** A successful reply: a 2xx status and the whole body. */
+/** A successful reply: a 2xx status and the body after any attachment filtering. */
 internal class HttpReply(val status: Int, val body: ByteArray) {
     override fun toString(): String = "HttpReply($status, ${body.size} bytes)"
 }
@@ -48,7 +48,7 @@ internal class HttpReply(val status: Int, val body: ByteArray) {
  *
  * @param baseUrl Where `opencode serve` listens, usually a tunnel's local end. A path prefix is
  *   kept. It must not carry a user name or password: those go in [credentials].
- * @param maxResponseBytes Largest 2xx response body accepted, in bytes. Larger replies fail with
+ * @param maxResponseBytes Largest 2xx response body kept, in bytes. Larger replies fail with
  *   [ApiError.MalformedResponse] instead of buffering unbounded data.
  * @param configure Adjusts the client, for example its timeouts. Runs before the auth and log
  *   interceptors are added, and redirects are switched off after it. A network interceptor added
@@ -174,7 +174,7 @@ internal class HttpTransport(
      * OkHttp may resend a [ApiRequest.repeatable] request once after a dropped connection; any other
      * is sent at most once.
      */
-    suspend fun execute(request: ApiRequest): HttpReply {
+    suspend fun execute(request: ApiRequest, attachments: AttachmentPath? = null): HttpReply {
         ensureOpen()
         val okHttpRequest = toOkHttp(request)
         val owner = if (request.repeatable) client else singleAttemptClient
@@ -188,13 +188,16 @@ internal class HttpTransport(
                     val call = owner.newCall(okHttpRequest)
                     calls += call
                     continuation.invokeOnCancellation { call.cancel() }
-                    call.enqueue(ReplyCallback(continuation))
+                    call.enqueue(ReplyCallback(continuation, attachments))
                 }
             }
         }
     }
 
-    private inner class ReplyCallback(private val continuation: CancellableContinuation<HttpReply>) : Callback {
+    private inner class ReplyCallback(
+        private val continuation: CancellableContinuation<HttpReply>,
+        private val attachments: AttachmentPath?,
+    ) : Callback {
         override fun onFailure(call: Call, e: IOException) {
             forget(call)
             continuation.resumeWithException(ApiException(errorFor(e)))
@@ -203,7 +206,7 @@ internal class HttpTransport(
         override fun onResponse(call: Call, response: Response) {
             forget(call)
             val reply = try {
-                response.use { readReply(call, it) }
+                response.use { readReply(call, it, attachments) }
             } catch (e: Exception) {
                 continuation.resumeWithException(e.asApiException())
                 return
@@ -222,8 +225,12 @@ internal class HttpTransport(
     }
 
     /** Sends [request] and decodes its body. A body that does not fit is [ApiError.MalformedResponse]. */
-    suspend fun <T> receive(request: ApiRequest, deserializer: DeserializationStrategy<T>): T {
-        val reply = execute(request)
+    suspend fun <T> receive(
+        request: ApiRequest,
+        deserializer: DeserializationStrategy<T>,
+        attachments: AttachmentPath? = null,
+    ): T {
+        val reply = execute(request, attachments)
         return try {
             ApiJson.decodeFromString(deserializer, reply.body.decodeToString())
         } catch (_: SerializationException) {
@@ -266,31 +273,35 @@ internal class HttpTransport(
         if (closed) throw ApiException(ApiError.Closed)
     }
 
-    private fun readReply(call: Call, response: Response): HttpReply {
+    private fun readReply(call: Call, response: Response, attachments: AttachmentPath?): HttpReply {
         if (!response.isSuccessful) throw ApiException(errorFor(response))
         val body = response.body
         val declared = body.contentLength()
-        if (declared > maxResponseBytes) {
+        val allowance = attachments?.allowance ?: 0L
+        if (declared > maxResponseBytes + allowance) {
             call.cancel()
             throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
         }
         val source = body.source()
         val buffer = Buffer()
+        val filter = attachments?.let(::AttachmentFilter)
+        val chunk = if (filter == null) buffer else Buffer()
         try {
-            var remaining = maxResponseBytes
+            var received = 0L
             while (true) {
-                val toRead = minOf(READ_CHUNK_BYTES, remaining + 1L)
-                val read = source.read(buffer, toRead)
+                val toRead = minOf(READ_CHUNK_BYTES, maxResponseBytes + allowance - received + 1L)
+                val read = source.read(chunk, toRead)
                 if (read == -1L) {
                     // Like ResponseBody.bytes(), also check bodies replaced by interceptors.
-                    if (declared >= 0 && declared != buffer.size) throw IOException("Content-Length mismatch")
+                    if (declared >= 0 && declared != received) throw IOException("Content-Length mismatch")
                     return HttpReply(response.code, buffer.readByteArray())
                 }
-                if (read > remaining) {
+                received += read
+                filter?.copy(chunk, read, buffer)
+                if (buffer.size > maxResponseBytes || (filter != null && filter.skipped > allowance)) {
                     call.cancel()
                     throw ApiException(ApiError.MalformedResponse, responseTooLarge = true)
                 }
-                remaining -= read
             }
         } finally {
             buffer.clear()
@@ -319,7 +330,7 @@ internal class HttpTransport(
         private const val READ_CHUNK_BYTES: Long = 8 * 1024
         private const val MAX_CALLS_PER_HOST: Int = 16
 
-        /** Largest 2xx response body accepted; big enough for a full page or diff, small enough to bound memory. */
+        /** Largest 2xx response body kept; big enough for a full page or diff, small enough to bound memory. */
         const val DEFAULT_MAX_RESPONSE_BYTES: Long = 16L * 1024 * 1024
     }
 }

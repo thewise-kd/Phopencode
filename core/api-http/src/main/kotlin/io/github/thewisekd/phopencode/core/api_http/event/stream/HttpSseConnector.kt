@@ -3,6 +3,8 @@ package io.github.thewisekd.phopencode.core.api_http.event.stream
 import io.github.thewisekd.phopencode.core.api.ApiError
 import io.github.thewisekd.phopencode.core.api.ApiException
 import io.github.thewisekd.phopencode.core.api_http.base.ApiRequest
+import io.github.thewisekd.phopencode.core.api_http.base.AttachmentFilter
+import io.github.thewisekd.phopencode.core.api_http.base.AttachmentPath
 import io.github.thewisekd.phopencode.core.api_http.base.HttpMethod
 import io.github.thewisekd.phopencode.core.api_http.base.HttpTransport
 import java.io.IOException
@@ -26,7 +28,9 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
+import okio.Buffer
 import okio.BufferedSource
+import okio.ByteString.Companion.encodeUtf8
 
 /**
  * Opens `GET /api/event` through [transport], so the stream gets the same auth, logging and
@@ -164,12 +168,14 @@ internal class HttpSseConnector(
                 val parser = SseParser(maxEventBytes)
                 val sizer = SseItemSizer(measure)
                 val source = response.body.source()
+                var attachments = AttachmentFilter(AttachmentPath.Event)
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     awaitBelowLimit()
-                    val line = source.readSseLine(maxEventBytes.toLong() + LINE_OVERHEAD) {
+                    val line = source.readSseLine(maxEventBytes.toLong() + LINE_OVERHEAD, attachments) {
                         items.trySend(Queued(SseLineRead, 0L))
                     } ?: break
+                    if (line.isEmpty()) attachments = AttachmentFilter(AttachmentPath.Event)
                     val item = parser.feed(line)
                     if (item != null) {
                         enqueue(item, sizer.bytes(item))
@@ -255,6 +261,8 @@ internal fun HttpTransport.eventStream(
     policy: ReconnectPolicy = ReconnectPolicy(),
 ): EventStream = EventStream(HttpSseConnector(this, types), policy)
 
+private val DATA_PREFIX = "data:".encodeUtf8()
+
 /**
  * Reads one line ending in `\n` or `\r\n`, without its ending; null at the end of the body. Bytes
  * after the last line ending are dropped, as the spec drops an event the body cut off.
@@ -262,24 +270,30 @@ internal fun HttpTransport.eventStream(
  * Calls [onProgress] each time more bytes of a line still unfinished arrive, so that a long line on
  * a slow link is not taken for silence.
  */
-private fun BufferedSource.readSseLine(limit: Long, onProgress: () -> Unit): String? {
-    var scanned = 0L
-    var waited = false
-    while (true) {
-        val end = minOf(buffer.size, limit + 1)
-        val newline = buffer.indexOf('\n'.code.toByte(), scanned, end)
-        if (newline != -1L) {
-            val line = readUtf8(newline)
-            skip(1)
-            return line.removeSuffix("\r")
+private fun BufferedSource.readSseLine(limit: Long, attachments: AttachmentFilter, onProgress: () -> Unit): String? {
+    val line = Buffer()
+    while (request(1)) {
+        val end = minOf(buffer.size, 8192L)
+        val newline = buffer.indexOf('\n'.code.toByte(), 0, end)
+        var count = if (newline == -1L) end else newline
+        // Read even a split prefix incrementally so each arrival signals progress. Only data
+        // lines contribute JSON; comments, IDs and event names must pass through untouched.
+        if (line.size < DATA_PREFIX.size) {
+            val prefix = minOf(count, DATA_PREFIX.size - line.size)
+            line.write(buffer, prefix)
+            count -= prefix
         }
-        if (buffer.size > limit) throw ApiException(ApiError.MalformedResponse)
-        scanned = end
-        if (waited) onProgress()
-        // Blocks until at least one more byte is here, or the body ends.
-        if (!request(buffer.size + 1)) return null
-        waited = true
+        if (line.rangeEquals(0, DATA_PREFIX)) attachments.copy(buffer, count, line) else line.write(buffer, count)
+        if (line.size > limit || attachments.skipped > AttachmentPath.Event.allowance) {
+            throw ApiException(ApiError.MalformedResponse)
+        }
+        if (newline != -1L) {
+            skip(1)
+            return line.readUtf8().removeSuffix("\r")
+        }
+        onProgress()
     }
+    return null
 }
 
 /** Sends this call; cancelling the caller cancels it, and a reply that comes too late is closed. */
