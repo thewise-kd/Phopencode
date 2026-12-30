@@ -1,15 +1,23 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
+import android.content.res.Resources
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
@@ -20,6 +28,7 @@ import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.PendingImage
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.AttachmentError
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatStatus
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ReasoningState
@@ -38,6 +47,9 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Pe
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherState
 import io.github.thewisekd.phopencode.core.model.StructuredError
+import io.github.thewisekd.phopencode.feature.chat.ui.composer.COMPOSER_ACTION_TAG
+import io.github.thewisekd.phopencode.feature.chat.ui.composer.COMPOSER_FIELD_TAG
+import io.github.thewisekd.phopencode.feature.chat.ui.composer.assertTouchSizeIsAtLeast
 import io.github.thewisekd.phopencode.feature.chat.ui.status.HUGE_ERROR_TEXT
 import io.github.thewisekd.phopencode.feature.chat.ui.status.STATUS_FAILED_TAG
 import io.github.thewisekd.phopencode.feature.chat.ui.status.assertHugeFailureScrollsToItsEnd
@@ -75,15 +87,39 @@ class ChatShortWindowTest {
         cards = (1..count).map { n -> FormCardState(formId = FormId("frm_$n"), sessionId = SessionId("ses_1")) },
     )
 
+    @Suppress("DEPRECATION") // Resources constructor for the test-only string override.
+    @Composable
+    private fun ChatTheme(largeText: Boolean, content: @Composable () -> Unit) {
+        PhopencodeTheme {
+            if (!largeText) return@PhopencodeTheme content()
+            // Robolectric does not measure glyphs, so force the line breaks of a narrow banner.
+            val base = LocalResources.current
+            val wrapped = remember(base) {
+                object : Resources(base.assets, base.displayMetrics, base.configuration) {
+                    override fun getString(id: Int): String = when (id) {
+                        R.string.chat_composer_image_rejected -> "Could not attach\nthis image.\nChoose a smaller\nPNG, JPEG or\nWebP image."
+                        else -> base.getString(id)
+                    }
+                }
+            }
+            CompositionLocalProvider(
+                LocalDensity provides Density(LocalDensity.current.density, 2f),
+                LocalResources provides wrapped,
+                content = content,
+            )
+        }
+    }
+
     private fun setChat(
         forms: FormsState,
         status: StatusState = StatusState(ChatStatus.Idle),
         onBack: (() -> Unit)? = null,
         actions: ActionsState = ActionsState(),
         composer: ComposerState = ComposerState(),
+        largeText: Boolean = false,
     ) {
         compose.setContent {
-            PhopencodeTheme {
+            ChatTheme(largeText) {
                 ChatScreen(
                     route = route,
                     status = status,
@@ -144,6 +180,24 @@ class ChatShortWindowTest {
     fun `an attached image leaves permissions and forms reachable on a short window`() {
         val image = PendingImage(byteArrayOf(1), "image/png", "photo.png")
         assertShortWindow(onBack = {}, composer = ComposerState(enabled = true, draft = "Look", images = listOf(image)))
+    }
+
+    @Test
+    @Config(qualifiers = "en-w280dp-h420dp")
+    fun `a wrapped image error leaves the draft and Send reachable with a pending permission`() {
+        val forms = FormsState()
+        setChat(
+            forms,
+            composer = ComposerState(enabled = true, draft = "Look", attachmentError = AttachmentError.Image),
+            largeText = true,
+        )
+
+        compose.onNodeWithText("Could not attach", substring = true).assertIsDisplayed()
+        val send = compose.onNodeWithTag(COMPOSER_ACTION_TAG)
+        send.assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp)
+        compose.onNodeWithTag(COMPOSER_FIELD_TAG).performScrollTo().assertIsDisplayed()
+        send.assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp)
+        assertCardsReachable(forms, bounds("placeholder:$route"))
     }
 
     @Test

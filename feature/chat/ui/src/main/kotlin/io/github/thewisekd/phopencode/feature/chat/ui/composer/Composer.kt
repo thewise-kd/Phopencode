@@ -94,8 +94,8 @@ private const val DISABLED_ALPHA = 0.38f
  * enabled by [ComposerState.canSend], so a prompt typed while running is sent with the chosen
  * delivery rather than stopping the work. It is an icon, named for a screen reader. Sending and
  * stopping are still messages, not core/ui's `Loading`: its spinner never stops, and the app's
- * ActivityScenario tests would never come to rest. A dismissible error shows above the card or
- * inside its scrolling area on short windows; a failed send keeps the draft.
+ * ActivityScenario tests would never come to rest. A dismissible error scrolls with the draft
+ * when the composer has a height limit; otherwise it sits above the card.
  *
  * The field grows with the draft up to [COMPOSER_MAX_LINES] lines, then scrolls inside, so the
  * timeline keeps its room. When that does not fit, everything above the action row can scroll.
@@ -116,14 +116,11 @@ fun Composer(
     BoxWithConstraints(modifier) {
         val bounded = constraints.hasBoundedHeight
         val compact = maxHeight < (spacing.touchTarget + spacing.sm + spacing.xs) * 2
-        // An error above the card needs room for its message and dismiss button as well as
-        // the two composer rows. Otherwise let it scroll with the rest of the content.
-        val scrollError = maxHeight < spacing.touchTarget * 4
         Column(
             modifier = Modifier.padding(horizontal = spacing.md, vertical = if (compact) 0.dp else spacing.sm),
             verticalArrangement = Arrangement.spacedBy(spacing.sm),
         ) {
-            if (!scrollError) ComposerError(state, onIntent)
+            if (!bounded) ComposerError(state, onIntent)
             Surface(
                 modifier = Modifier.fillMaxWidth().testTag(COMPOSER_CARD_TAG),
                 shape = MaterialTheme.shapes.large,
@@ -133,11 +130,12 @@ fun Composer(
                     // Measure Send first. An unbounded parent already handles scrolling.
                     val content = if (bounded) {
                         // Show new inline errors even if the user scrolled down to the field.
-                        val scroll = key(scrollError, state.attachmentError, state.error) { rememberScrollState() }
+                        val scroll = key(state.attachmentError, state.error) { rememberScrollState() }
                         Modifier.weight(1f, fill = false).verticalScroll(scroll)
                     } else Modifier
                     Column(content) {
-                        if (scrollError) ComposerError(state, onIntent)
+                        // A wrapped error can fill even a tall viewport. Keep it above the fixed actions.
+                        if (bounded) ComposerError(state, onIntent)
                         if (state.running) DeliveryChoice(state, onIntent)
                         when {
                             state.sending -> StillProgress(stringResource(R.string.chat_composer_sending))
