@@ -125,7 +125,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        host = PromptHost(lock, promptFactory.create(this, lock::complete), this)
+        host = PromptHost(lock, promptFactory.create(this, lock::complete), settings, this)
         lifecycleScope.launch {
             flow { emitAll(settings.observeForAppLock()) }.retryWhen { error, _ ->
                 if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false

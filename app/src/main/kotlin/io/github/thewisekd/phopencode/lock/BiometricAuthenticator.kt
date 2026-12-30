@@ -10,6 +10,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators
 import androidx.biometric.registerForAuthenticationResult
 import io.github.thewisekd.phopencode.R
+import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.AppLockAuthentication
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -59,12 +60,12 @@ internal class AndroidPrompt(private val activity: ComponentActivity, complete: 
 internal class PromptHost(
     val controller: AppLockController,
     private val prompt: DevicePrompt,
+    private val settings: SettingsRepository,
     var context: Context,
 ) {
     fun unlock() {
-        if (controller.needsAuthentication && controller.pending == null) {
-            launch(R.string.app_lock_prompt, controller::result)
-        }
+        val callback = controller.unlockCallback(settings) ?: return
+        launch(R.string.app_lock_prompt, callback)
     }
 
     fun launch(title: Int, callback: (Boolean) -> Unit) {

@@ -135,6 +135,73 @@ class MainActivityLockTest {
     }
 
     @Test
+    fun `a restored policy rejects the old credential at STARTED and allows a fresh retry`() {
+        install()
+        ActivityScenario.launch<MainActivity>(pending).use { scenario ->
+            checkLock("Unlock")
+            scenario.moveToState(Lifecycle.State.CREATED)
+            runBlocking {
+                enabled.setAppLock(true, 60)
+                enabled.setAppLock(true, 0)
+            }
+            scenario.moveToState(Lifecycle.State.STARTED)
+            scenario.onActivity { prompts.single()(true) }
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            checkLock("Unlock")
+            compose.onNodeWithTag(LockTags.UNLOCK).performClick()
+            assertEquals(2, prompts.size)
+            scenario.onActivity { prompts.last()(true) }
+            compose.onNodeWithTag(placeholderTag(NotifyRoute.Pending)).assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun `a wipe and re-enable do not authorize a task with an outstanding unlock`() {
+        runBlocking { enabled.setAppLock(true, 60) }
+        install()
+        ActivityScenario.launch<MainActivity>(pending).use { scenario ->
+            checkLock("Unlock")
+            scenario.moveToState(Lifecycle.State.CREATED)
+            scenario.onActivity { runBlocking { enabled.deleteAllData() } }
+            scenario.onActivity { runBlocking { enabled.setAppLock(true, 60) } }
+            scenario.moveToState(Lifecycle.State.STARTED)
+            scenario.onActivity { prompts.single()(true) }
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            checkLock("Unlock")
+        }
+    }
+
+    @Test
+    fun `rotation retains the original prompt policy even when a new read is delayed`() {
+        val next = ThemeSettingsFake(null)
+        var source = enabled
+        install(object : SettingsRepository by enabled {
+            override fun observeForAppLock() = source.observe()
+        })
+        ActivityScenario.launch<MainActivity>(pending).use { scenario ->
+            checkLock("Unlock")
+            source = next
+            scenario.recreate()
+            scenario.onActivity { prompts.single()(true) }
+            checkLock("Unlock")
+            runBlocking { next.setAppLock(true, 0) }
+            checkLock("Unlock")
+        }
+    }
+
+    @Test
+    fun `rotation and unrelated settings keep a valid unlock prompt`() {
+        install()
+        ActivityScenario.launch<MainActivity>(pending).use { scenario ->
+            checkLock("Unlock")
+            runBlocking { enabled.acceptPreviewNotice() }
+            scenario.recreate()
+            scenario.onActivity { prompts.single()(true) }
+            compose.onNodeWithTag(placeholderTag(NotifyRoute.Pending)).assertIsDisplayed()
+        }
+    }
+
+    @Test
     fun `immediate lock rejects a success before the activity starts again`() {
         install()
         ActivityScenario.launch<MainActivity>(pending).use { scenario ->

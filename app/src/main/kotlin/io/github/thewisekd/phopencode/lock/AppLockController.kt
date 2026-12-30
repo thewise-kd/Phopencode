@@ -6,12 +6,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
+import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /** Main thread, one per task. Neither an intent nor saved state can supply an unlocked session. */
 internal class AppLockController(private val now: () -> Long = SystemClock::elapsedRealtime) : ViewModel() {
-    private var enabled: Boolean? by mutableStateOf(null)
-    private var graceMillis = 0L
+    private var policy: AppSettings? by mutableStateOf(null)
+    private val enabled get() = policy?.appLockEnabled
+    private var verification: Job? = null
+    private var successBeforeResume = false
     private var backgroundSince: Long? = null
     private var state by mutableStateOf(Lifecycle.State.CREATED)
     private var authorized by mutableStateOf(false)
@@ -23,10 +31,13 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
     val covered get() = enabled == null || needsAuthentication || enabled == true && !resumed
 
     fun update(settings: AppSettings) {
-        // Enabling from an open session applies on the next return, not over the settings switch.
-        if (!settings.appLockEnabled) authorized = true
-        enabled = settings.appLockEnabled
-        graceMillis = settings.appLockGraceSeconds * 1_000L
+        if (policy?.sameAppLockAs(settings) == true) return
+        // An initially open session can enable the lock without covering the settings switch.
+        // A transient disable or wipe must never grant authorization to an already locked task.
+        if (policy == null) authorized = !settings.appLockEnabled
+        verification?.cancel()
+        successBeforeResume = false
+        policy = settings
     }
 
     fun start() {
@@ -35,8 +46,13 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
 
     fun resume() {
         backgroundSince?.let { since ->
-            if (enabled == true && now() - since >= graceMillis) authorized = false
+            val current = policy
+            if (current?.appLockEnabled == true && now() - since >= current.appLockGraceSeconds * 1_000L) {
+                authorized = false
+            }
         }
+        if (successBeforeResume) authorized = true
+        successBeforeResume = false
         backgroundSince = null
         state = Lifecycle.State.RESUMED
     }
@@ -47,16 +63,41 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
 
     fun stop(changingConfigurations: Boolean) {
         state = Lifecycle.State.CREATED
-        if (!changingConfigurations && backgroundSince == null) backgroundSince = now()
+        if (changingConfigurations) return
+        verification?.cancel()
+        successBeforeResume = false
+        if (backgroundSince == null) backgroundSince = now()
     }
 
-    fun result(success: Boolean) {
-        // Ignore late callbacks while stopped. A credential Activity can return its result
-        // at start, before resume: that fresh success supersedes even immediate expiry.
-        if (needsAuthentication && success && state.isAtLeast(Lifecycle.State.STARTED)) {
-            backgroundSince = null
-            authorized = true
+    /** Capture the issuing generation in the retained callback, never in the recreated host. */
+    fun unlockCallback(settings: SettingsRepository): ((Boolean) -> Unit)? {
+        val expected = policy ?: return null
+        if (!needsAuthentication || pending != null || verification?.isActive == true) return null
+        return { success ->
+            if (success && canAccept(expected)) {
+                // The activity's observer may still be catching up, especially after rotation.
+                verification = viewModelScope.launch {
+                    val current = try {
+                        settings.observeForAppLock().first()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        return@launch
+                    }
+                    result(expected, expected.sameAppLockAs(current))
+                }
+            }
         }
+    }
+
+    private fun canAccept(expected: AppSettings) = needsAuthentication &&
+        state.isAtLeast(Lifecycle.State.STARTED) && policy?.sameAppLockAs(expected) == true
+
+    fun result(expected: AppSettings, success: Boolean) {
+        if (!success || !canAccept(expected)) return
+        // A credential Activity can return at STARTED. Consume that success only on the
+        // matching return, even with immediate expiry, and only if the policy still matches.
+        if (resumed) authorized = true else successBeforeResume = true
     }
 
     fun complete(success: Boolean) {

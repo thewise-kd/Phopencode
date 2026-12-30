@@ -13,14 +13,14 @@ class AppLockControllerTest {
     @Test
     fun `the first real read is required even for an authentication success`() {
         lock.resume()
-        lock.result(true)
+        lock.result(enabled, true)
         assertTrue(lock.covered)
         assertFalse(lock.needsAuthentication)
         lock.update(enabled)
         assertTrue(lock.needsAuthentication)
-        lock.result(false)
+        lock.result(enabled, false)
         assertTrue(lock.covered)
-        lock.result(true)
+        lock.result(enabled, true)
         assertFalse(lock.covered)
         lock.update(enabled.copy(guideSeen = true))
         assertFalse(lock.covered)
@@ -28,9 +28,10 @@ class AppLockControllerTest {
 
     @Test
     fun `cover immediately in background even with grace and check monotonic time on return`() {
-        lock.update(enabled.copy(appLockGraceSeconds = 60))
+        val policy = enabled.copy(appLockGraceSeconds = 60)
+        lock.update(policy)
         lock.resume()
-        lock.result(true)
+        lock.result(policy, true)
         lock.stop(changingConfigurations = false)
         assertTrue(lock.covered)
         now += 59_999
@@ -59,11 +60,24 @@ class AppLockControllerTest {
     }
 
     @Test
-    fun `a success while stopped cannot unlock a return after grace`() {
-        lock.update(enabled.copy(appLockGraceSeconds = 60))
+    fun `a started credential cannot survive a policy replacement before resume`() {
+        lock.update(enabled)
         lock.resume()
         lock.stop(changingConfigurations = false)
-        lock.result(true)
+        lock.start()
+        lock.result(enabled, true)
+        lock.update(enabled.withNewAppLock(true, 0))
+        lock.resume()
+        assertTrue(lock.needsAuthentication)
+    }
+
+    @Test
+    fun `a success while stopped cannot unlock a return after grace`() {
+        val policy = enabled.copy(appLockGraceSeconds = 60)
+        lock.update(policy)
+        lock.resume()
+        lock.stop(changingConfigurations = false)
+        lock.result(policy, true)
         assertTrue(lock.covered)
         now += 600_000
         lock.start()
@@ -79,7 +93,7 @@ class AppLockControllerTest {
         lock.stop(changingConfigurations = false)
         now += 600_000
         lock.start()
-        lock.result(true)
+        lock.result(enabled, true)
         assertTrue(lock.covered)
         lock.resume()
         assertFalse(lock.covered)
