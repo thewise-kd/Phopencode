@@ -192,15 +192,21 @@ object ChatSnippets {
             append(text, start, match.range.first)
             append(redactUrl(match.value))
             start = match.range.last + 1
+            // Raw URLs can have whitespace before a query, another parameter or a fragment.
+            var next = start
+            while (next < text.length && text[next].isWhitespace()) next++
+            if (next == text.length || text[next] in "?&#;") return@buildString
             val marker = match.value.indexOfFirst { it == '?' || it == '#' }
-            if (marker >= 0 && start < text.length && !closedQuery(match.value.substring(marker))) return@buildString
+            if (marker >= 0) {
+                if (!text[next].isLetterOrDigit() || !completeQueryValue(match.value.substring(marker))) return@buildString
+            }
         }
         append(text, start, text.length)
     }
 
     // Whitespace may be part of a raw query. Keep subsequent text only after a complete,
     // self-delimited value. Don't attempt to parse nested structures from an untrusted page.
-    private fun closedQuery(query: String): Boolean {
+    private fun completeQueryValue(query: String): Boolean {
         if (!queryKey.matches(query.substringBefore('='))) return false
         val value = query.substringAfter('=', "")
         if (value.isEmpty() || value.first() !in "\"[{" || value.drop(1).any { it == '[' || it == '{' }) return false

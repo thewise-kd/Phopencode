@@ -224,6 +224,25 @@ class ChatHandoffTest {
     }
 
     @Test
+    fun `whitespace after a complete query value can precede more parameters or a fragment`() {
+        val prefix = "fetch https://example.invalid/"
+        for (query in listOf(
+            "?filter={} &token=private",
+            "?filter=[]\t\r\n  #private",
+            "?filter=\"ok\" \u00a0&next={} &token=private #fragment",
+            "?filter={} ?token=private",
+            "?filter={} ;token=private",
+            " \t?filter={} &token=private",
+            " \n#private",
+        )) {
+            val snippet = ChatSnippets.console("Log", "Console", null, "$prefix$query failed")
+            assertEquals(ChatSnippets.console("Log", "Console", null, prefix), snippet)
+        }
+        val prose = ChatSnippets.console("Log", "Console", null, "$prefix?filter={} failed to load")
+        assertTrue("$prefix failed to load" in prose)
+    }
+
+    @Test
     fun `a long query cannot bring cut credentials into the snippet when stripped`() {
         val prefix = "https://example.invalid/?token="
         val partial = " https://user:pwd"
