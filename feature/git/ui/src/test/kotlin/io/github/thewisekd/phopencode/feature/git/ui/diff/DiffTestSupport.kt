@@ -69,7 +69,7 @@ internal fun fileDiff(
 ) = GitFileDiff(path = FILE, oldPath = oldPath, kind = kind, content = content, additions = additions, deletions = deletions)
 
 internal fun loaded(diff: GitFileDiff, route: GitRoute = WORKING_ROUTE) =
-    DiffState(target = targetOf(route), loading = false, diff = diff)
+    DiffState(target = targetOf(route), loading = false, diff = diff, workTreeRoot = ROOT)
 
 internal fun targetOf(route: GitRoute): DiffTarget = when (route) {
     is GitRoute.FileDiff -> DiffTarget.of(route)

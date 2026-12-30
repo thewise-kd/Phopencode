@@ -84,8 +84,7 @@ class DefaultDiffPresenter(
             job = scope.launch {
                 yield()
                 try {
-                    val diff = git.withExec { exec -> loader.load(exec) }
-                    mutableState.update { it.copy(loading = false, diff = diff, error = null) }
+                    mutableState.value = git.withExec { exec -> loader.load(exec) }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {

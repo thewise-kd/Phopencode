@@ -16,14 +16,15 @@ import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraphBuilder
+import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
 import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
 import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
+import io.github.thewisekd.phopencode.core.navigation.LegacyChat
 import io.github.thewisekd.phopencode.core.navigation.SessionsRoute
-import io.github.thewisekd.phopencode.core.navigation.projectRelativePath
 import io.github.thewisekd.phopencode.feature.git.logic.contract.BranchEvent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.BranchIntent
 import io.github.thewisekd.phopencode.feature.git.logic.contract.BranchesPresenter
@@ -182,7 +183,7 @@ private fun DiffDestination(route: GitRoute, directory: String, entry: NavBackSt
     }
     val state by diff.state.collectAsStateWithLifecycle()
     val file = state.diff
-    val path = remember(file?.path, directory) { file?.let { projectRelativePath(directory, it.path) } }
+    val path = remember(file?.path, state.workTreeRoot, directory) { state.projectPath(directory) }
     val hunks = (file?.content as? DiffContent.Text)?.hunks.orEmpty()
     DiffScreen(
         route, state, diff::onIntent,
@@ -200,21 +201,32 @@ private fun DiffDestination(route: GitRoute, directory: String, entry: NavBackSt
 private class GitChat(nav: NavController) : ViewModel() {
     private val store = KoinPlatform.getKoin().getOrNull<ChatHandoffStore>()
     private val scope = store?.scope()
-    private val chatId = if (nav.previousBackStackEntry?.destination?.hasRoute<SessionsRoute.SessionList>() == true) {
-        null
-    } else nav.entryOrNull<ChatRoute.Chat>()?.id
+    private val chatId = nav.activeChat()?.id
 
     fun available(nav: NavController): Boolean =
-        scope != null && scope === store?.scope() && chatId != null && nav.entryOrNull<ChatRoute.Chat>()?.id == chatId
+        scope != null && scope === store?.scope() && chatId != null && nav.activeChat()?.id == chatId
 
     fun offer(nav: NavController, payload: ChatHandoffPayload) {
-        val chat = nav.entryOrNull<ChatRoute.Chat>() ?: return
+        val chat = nav.activeChat() ?: return
         if (chat.id != chatId || store == null) return
-        val sessionId = chat.toRoute<ChatRoute.Chat>().sessionId
-        if (store.offer(sessionId, payload, scope) && !nav.popBackStack<ChatRoute.Chat>(inclusive = false)) {
+        val sessionId = if (chat.destination.hasRoute<LegacyChat>()) {
+            chat.toRoute<LegacyChat>().sessionId
+        } else chat.toRoute<ChatRoute.Chat>().sessionId
+        if (store.offer(sessionId, payload, scope) && !nav.popBackStack(chat.destination.id, inclusive = false)) {
             store.clear(sessionId, scope)
         }
     }
+}
+
+/** The nearest chat of either shape, without crossing the session list that opened Git. */
+private fun NavController.activeChat(): NavBackStackEntry? {
+    val stack = navigatorProvider.getNavigator(ComposeNavigator::class.java).backStack.value
+    for (entry in stack.asReversed()) {
+        val destination = entry.destination
+        if (destination.hasRoute<SessionsRoute.SessionList>()) return null
+        if (destination.hasRoute<ChatRoute.Chat>() || destination.hasRoute<LegacyChat>()) return entry
+    }
+    return null
 }
 
 private inline fun <reified T : Any> NavController.entryOrNull(): NavBackStackEntry? = try {

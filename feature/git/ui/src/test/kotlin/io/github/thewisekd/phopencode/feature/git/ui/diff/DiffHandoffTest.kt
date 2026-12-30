@@ -18,7 +18,7 @@ import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
 import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
-import io.github.thewisekd.phopencode.core.navigation.Route
+import io.github.thewisekd.phopencode.core.navigation.LegacyChat
 import io.github.thewisekd.phopencode.core.navigation.SessionsRoute
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
 import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffContent
@@ -59,7 +59,7 @@ class DiffHandoffTest {
     private val state = MutableStateFlow(loaded(fileDiff()))
     private lateinit var nav: NavHostController
 
-    private fun open(vararg routes: Route, bindStore: Boolean = true) {
+    private fun open(vararg routes: Any, bindStore: Boolean = true) {
         startKoin {
             modules(module {
                 if (bindStore) single { store }
@@ -85,6 +85,7 @@ class DiffHandoffTest {
                 NavHost(nav, startDestination = SessionsRoute.SessionList()) {
                     composable<SessionsRoute.SessionList> {}
                     composable<ChatRoute.Chat> {}
+                    composable<LegacyChat> {}
                     gitGraph(nav)
                 }
             }
@@ -112,6 +113,49 @@ class DiffHandoffTest {
         val text = assertNotNull(payload.text)
         assertTrue(text.startsWith("```diff\nDiff: $FILE\n@@ -1,3 +1,4 @@ fun main()\n package demo\n-val a = 1\n+val a = 2"))
         assertTrue("@@ -40,1 +41,1 @@\n-end\n\\ No newline at end of file\n+end" in text)
+    }
+
+    @Test
+    fun `a subfolder project receives the path relative to that folder in the attachment and snippet`() {
+        val route = WORKING_ROUTE.copy(directory = "$ROOT/app/", path = "app/$FILE")
+        state.value = loaded(fileDiff().copy(path = route.path), route)
+        open(chat, GitRoute.Status(route.directory), route)
+        compose.scrollListTo(DiffTags.SEND_FILE).performClick()
+
+        val payload = assertNotNull(store.consume(chat.sessionId))
+        assertEquals(FILE, payload.filePath)
+        assertTrue(assertNotNull(payload.text).startsWith("```diff\nDiff: $FILE\n"))
+    }
+
+    @Test
+    fun `a commit diff in a sibling with the same prefix has no file or hunk action`() {
+        val route = COMMIT_ROUTE.copy(directory = "$ROOT/app", path = "app-other/$FILE")
+        state.value = loaded(fileDiff().copy(path = route.path), route)
+        open(chat, route)
+        assertNoActions()
+    }
+
+    @Test
+    fun `a restored chat above a modern chat receives the hunk and is popped back to`() {
+        val restored = LegacyChat("restored")
+        open(chat, restored, GitRoute.Status(ROOT), WORKING_ROUTE)
+        val entry = compose.runOnIdle { nav.getBackStackEntry<LegacyChat>().id }
+        compose.scrollListTo(DiffTags.sendHunk(0)).performClick()
+
+        assertEquals(entry, compose.runOnIdle { nav.currentBackStackEntry!!.id })
+        assertNull(store.consume(chat.sessionId))
+        assertEquals(FILE, store.consume(restored.sessionId)?.filePath)
+    }
+
+    @Test
+    fun `a modern chat above a restored chat receives the file`() {
+        val restored = LegacyChat("restored")
+        open(restored, chat, WORKING_ROUTE)
+        compose.scrollListTo(DiffTags.SEND_FILE).performClick()
+
+        assertEquals(chat, compose.runOnIdle { nav.currentBackStackEntry!!.toRoute<ChatRoute.Chat>() })
+        assertNull(store.consume(restored.sessionId))
+        assertEquals(FILE, store.consume(chat.sessionId)?.filePath)
     }
 
     @Test
@@ -158,6 +202,13 @@ class DiffHandoffTest {
         open(chat, GitRoute.Status(ROOT))
         generation++
         compose.runOnIdle { nav.navigate(WORKING_ROUTE) }
+        assertNoActions()
+    }
+
+    @Test
+    fun `a relative path without a known work tree has no actions`() {
+        state.value = loaded(fileDiff()).copy(workTreeRoot = null)
+        open(chat, WORKING_ROUTE)
         assertNoActions()
     }
 

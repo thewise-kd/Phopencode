@@ -86,8 +86,15 @@ class DiffRealGitTest {
         sandbox.commitAll(repo)
         sandbox.write(repo, "sub/deep/f.txt", "b\n")
 
-        val diff = diff(repo.resolve("sub/deep"), DiffTarget.Working("sub/deep/f.txt"))
+        val directory = repo.resolve("sub/deep")
+        val state = load(directory, DiffTarget.Working("sub/deep/f.txt"))
+        val diff = assertNotNull(state.diff)
 
+        assertEquals(repo.absolutePathString(), state.workTreeRoot)
+        assertTrue(repo.absolutePathString() !in state.toString())
+        assertEquals("sub/deep/f.txt", diff.path)
+        assertEquals("f.txt", state.projectPath(directory.absolutePathString()))
+        assertNull(state.projectPath(repo.resolve("sub/other").absolutePathString()))
         assertEquals(listOf(DiffLineKind.Deleted to "a", DiffLineKind.Added to "b"), diff.changed())
     }
 
