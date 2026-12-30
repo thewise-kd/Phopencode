@@ -197,6 +197,17 @@ class ChatHandoffTest {
     }
 
     @Test
+    fun `quotes inside logged URLs do not expose query values or adjacent credentials`() {
+        val url = """https://example.invalid/?filter={"token":"private"}"""
+        val adjacent = """https://first.invalid/a,"https://user:pa"ss@other.invalid/b?key="private""""
+        for (address in listOf(url, adjacent)) {
+            val snippet = ChatSnippets.console("Log", "Console", null, "fetch $address failed")
+            assertTrue("fetch https://" in snippet && " failed" in snippet)
+            assertFalse("token" in snippet || "private" in snippet || "user:" in snippet)
+        }
+    }
+
+    @Test
     fun `a long query cannot bring cut credentials into the snippet when stripped`() {
         val prefix = "https://example.invalid/?token="
         val partial = " https://user:pwd"

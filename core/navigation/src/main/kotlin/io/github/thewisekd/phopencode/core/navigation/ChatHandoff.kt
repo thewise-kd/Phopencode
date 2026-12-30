@@ -154,7 +154,8 @@ class ChatHandoffStore(private val currentGeneration: () -> Long? = { 0L }) {
 object ChatSnippets {
     private const val LIMIT = ChatHandoffPayload.MAX_TEXT_BYTES
     private val bridgeSecret = Regex("phopencode_secret=[^\\s&#]*", RegexOption.IGNORE_CASE)
-    private val webAddress = Regex("https?://[^\\s\"]+", RegexOption.IGNORE_CASE)
+    // Logged queries can contain unencoded JSON. A quote is not a safe place to stop redacting.
+    private val webAddress = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
     // Even a single non-whitespace run can contain multiple addresses, e.g. a comma-separated list.
     private val userInfo = Regex("(https?://|^//)[^/]*@", RegexOption.IGNORE_CASE)
     private val partialAuthority = Regex("""(?:https?:)?//[^/\s?#]*\z""", RegexOption.IGNORE_CASE)
