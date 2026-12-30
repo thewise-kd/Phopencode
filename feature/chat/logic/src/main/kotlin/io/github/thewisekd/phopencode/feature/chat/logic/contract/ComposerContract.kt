@@ -1,6 +1,8 @@
 package io.github.thewisekd.phopencode.feature.chat.logic.contract
 
 import io.github.thewisekd.phopencode.core.api.PromptDelivery
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
+import io.github.thewisekd.phopencode.core.navigation.PendingImage
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PromptAttachment
 
 /**
@@ -14,7 +16,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Pr
  * order attached; a skill by its ID. A draft with a skill attached may be blank: it goes as an empty
  * `Prompt.text`, which the server takes, and the skill does the asking. The draft and the attachments are cleared only once the server accepted the
  * prompt: a failed send keeps them, and neither changes while a prompt is on its way. Stopping is
- * `SessionApi.stop`.
+ * `SessionApi.stop`. [images] also allow empty text, but are discarded after every send attempt.
  *
  * @property draft The text as typed. Prints masked.
  * @property attachments What goes along with the draft, each once, in the order attached (P7.8
@@ -35,17 +37,20 @@ data class ComposerState(
     val sending: Boolean = false,
     val stopping: Boolean = false,
     val error: ComposerError? = null,
+    val images: List<PendingImage> = emptyList(),
+    val attachmentError: AttachmentError? = null,
+    val readingImage: Boolean = false,
 ) {
     /**
      * Whether [ComposerIntent.Send] would send; while running it sends with [delivery]. A blank
-     * draft is sent only with a skill attached.
+     * draft is sent only with a skill or image attached.
      */
     val canSend: Boolean
-        get() = enabled && !sending && hasContent
+        get() = enabled && !sending && !readingImage && hasContent
 
-    /** Something to send: text, or a skill, which may go with an empty text. */
+    /** Something to send: text, a skill or an image. */
     val hasContent: Boolean
-        get() = draft.isNotBlank() || attachments.any { it is PromptAttachment.Skill }
+        get() = draft.isNotBlank() || images.isNotEmpty() || attachments.any { it is PromptAttachment.Skill }
 
     /** Whether [ComposerIntent.Stop] would stop anything. */
     val canStop: Boolean
@@ -56,14 +61,29 @@ data class ComposerState(
             "running=$running, sending=$sending, stopping=$stopping, error=$error)"
 }
 
+enum class AttachmentError { Image, Limit, File }
+
 enum class ComposerAction {
     Send,
     Stop,
 }
 
-data class ComposerError(val action: ComposerAction, val reason: ChatFailure)
+data class ComposerError(val action: ComposerAction, val reason: ChatFailure, val imagesRemoved: Boolean = false)
 
 sealed interface ComposerIntent {
+    /** Ownership of any image passes to the composer, even on rejection. */
+    data class Handoff(val payload: ChatHandoffPayload) : ComposerIntent
+
+    /** The graph handles this by opening the system photo picker. */
+    data object PickImage : ComposerIntent
+
+    data object ReadingImage : ComposerIntent
+
+    /** Transfers ownership of the selected image. Null indicates a read or picker failure. */
+    data class ImageResult(val image: PendingImage?) : ComposerIntent
+
+    data class RemoveImage(val image: PendingImage) : ComposerIntent
+
     data class DraftChanged(val draft: String) : ComposerIntent {
         override fun toString(): String = "DraftChanged(***)"
     }

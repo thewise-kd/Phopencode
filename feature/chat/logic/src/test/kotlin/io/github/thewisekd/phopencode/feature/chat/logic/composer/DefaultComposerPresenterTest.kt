@@ -14,9 +14,12 @@ import io.github.thewisekd.phopencode.core.model.Session
 import io.github.thewisekd.phopencode.core.model.SessionActivity
 import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.model.SessionStatus
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
+import io.github.thewisekd.phopencode.core.navigation.PendingImage
 import io.github.thewisekd.phopencode.core.session.reducer.SessionState
 import io.github.thewisekd.phopencode.core.session.sync.SyncPhase
 import io.github.thewisekd.phopencode.core.testing.api.FakeOpencodeClient
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.AttachmentError
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatAvailability
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatSession
@@ -28,11 +31,13 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PromptAttachment
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -440,6 +445,145 @@ class DefaultComposerPresenterTest {
     private val file = PromptAttachment.File("src/" + "secret-plan.md")
     private val agent = PromptAttachment.Agent("explore")
     private val skill = PromptAttachment.Skill("review")
+
+    private fun image() = PendingImage(byteArrayOf(1, 2, 3), "image/png", "private.png")
+
+    @Test
+    fun `handoffs append without sending, preserve draft and attachments, and go with the next prompt`() = runTest {
+        val (chat, presenter) = setup()
+        val image = image()
+        presenter.onIntent(ComposerIntent.DraftChanged("$text\n"))
+        presenter.onIntent(ComposerIntent.Attach(agent))
+        presenter.onIntent(ComposerIntent.Handoff(ChatHandoffPayload("excerpt", file.path, image)))
+        presenter.onIntent(ComposerIntent.Handoff(ChatHandoffPayload(filePath = file.path)))
+        runCurrent()
+        assertEquals(0, chat.promptCalls())
+        with(presenter.state.value) {
+            assertEquals("$text\n\nexcerpt", draft)
+            assertEquals(listOf(agent, file), attachments)
+            assertEquals(listOf(image), images)
+            assertFalse(toString().contains(image.fileName))
+            assertFalse(toString().contains("excerpt"))
+        }
+
+        chat.client.control.stall()
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        val prompt = chat.sent.single()
+        assertEquals("$text\n\nexcerpt", prompt.text)
+        assertEquals(listOf(file.path), prompt.files)
+        assertEquals(listOf(agent.id), prompt.agents)
+        assertContentEquals(byteArrayOf(1, 2, 3), prompt.images.single().bytes)
+        assertEquals(image.fileName, prompt.images.single().name)
+        assertEquals(image.mimeType, prompt.images.single().mimeType)
+        chat.client.control.resume()
+        runCurrent()
+        assertTrue(image.bytes.isEmpty())
+        assertTrue(prompt.images.single().bytes.all { it == 0.toByte() })
+        assertTrue(presenter.state.value.images.isEmpty())
+    }
+
+    @Test
+    fun `images alone can be sent and there is a hard limit across picker and handoff`() = runTest {
+        val (chat, presenter) = setup(SessionStatus.Running)
+        val images = List(4) { image() }
+        images.forEach { presenter.onIntent(ComposerIntent.ImageResult(it)) }
+        val fifth = image()
+        presenter.onIntent(ComposerIntent.Handoff(ChatHandoffPayload(image = fifth)))
+        assertTrue(fifth.bytes.isEmpty())
+        assertEquals(AttachmentError.Limit, presenter.state.value.attachmentError)
+        assertEquals(images, presenter.state.value.images)
+        assertTrue(presenter.state.value.canSend)
+        presenter.onIntent(ComposerIntent.Send)
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        val sent = chat.sent.single()
+        assertEquals("", sent.text)
+        assertEquals(PromptDelivery.Steer, sent.delivery)
+        assertEquals(4, sent.images.size)
+        assertTrue(images.all { it.bytes.isEmpty() })
+        assertFalse(presenter.state.value.canSend)
+    }
+
+    @Test
+    fun `remove, rejected selection and screen close never retain discarded images`() = runTest {
+        val (_, presenter) = setup()
+        val one = image()
+        val two = image()
+        presenter.onIntent(ComposerIntent.ImageResult(one))
+        presenter.onIntent(ComposerIntent.ImageResult(two))
+        presenter.onIntent(ComposerIntent.RemoveImage(one))
+        assertTrue(one.bytes.isEmpty())
+        assertEquals(listOf(two), presenter.state.value.images)
+        presenter.onIntent(ComposerIntent.ImageResult(null))
+        assertEquals(AttachmentError.Image, presenter.state.value.attachmentError)
+        presenter.onIntent(ComposerIntent.DismissError)
+        assertNull(presenter.state.value.attachmentError)
+        backgroundScope.cancel()
+        runCurrent()
+        assertTrue(two.bytes.isEmpty())
+        val late = image()
+        presenter.onIntent(ComposerIntent.ImageResult(late))
+        assertTrue(late.bytes.isEmpty())
+    }
+
+    @Test
+    fun `cancelling an in-flight prompt wipes the network copy and the draft image`() = runTest {
+        val (chat, presenter) = setup()
+        val image = image()
+        chat.client.control.stall()
+        presenter.onIntent(ComposerIntent.ImageResult(image))
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        val bytes = chat.sent.single().images.single().bytes
+        backgroundScope.cancel()
+        runCurrent()
+        assertTrue(image.bytes.isEmpty())
+        assertTrue(bytes.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun `failed prompts wipe images but preserve typed text`() = runTest {
+        val (chat, presenter) = setup()
+        val image = image()
+        presenter.onIntent(ComposerIntent.ImageResult(image))
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        chat.client.control.failNext(ApiError.Network)
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        assertTrue(chat.sent.single().images.single().bytes.all { it == 0.toByte() })
+        assertTrue(image.bytes.isEmpty())
+        assertTrue(presenter.state.value.images.isEmpty())
+        assertEquals(text, presenter.state.value.draft)
+        assertEquals(ChatFailure.Unreachable, presenter.state.value.error?.reason)
+        assertTrue(presenter.state.value.error!!.imagesRemoved)
+    }
+
+    @Test
+    fun `a slow picker read never sends a partial draft or submits automatically when done`() = runTest {
+        val (chat, presenter) = setup()
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        presenter.onIntent(ComposerIntent.ReadingImage)
+        assertFalse(presenter.state.value.canSend)
+        presenter.onIntent(ComposerIntent.Send)
+        presenter.onIntent(ComposerIntent.SendSkill(text, text, skill))
+        presenter.onIntent(ComposerIntent.ImageResult(image()))
+        runCurrent()
+        assertTrue(presenter.state.value.canSend)
+        assertEquals(0, chat.promptCalls())
+    }
+
+    @Test
+    fun `a palette data URI is rejected as a file and never reaches Prompt`() = runTest {
+        val (chat, presenter) = setup()
+        presenter.onIntent(ComposerIntent.Attach(PromptAttachment.File("  dAtA:private")))
+        assertEquals(AttachmentError.File, presenter.state.value.attachmentError)
+        assertTrue(presenter.state.value.attachments.isEmpty())
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+        assertEquals(listOf(Prompt(text)), chat.sent)
+    }
 
     @Test
     fun `attachments go along as the prompt's files, agents and skills, and clear once accepted`() = runTest {

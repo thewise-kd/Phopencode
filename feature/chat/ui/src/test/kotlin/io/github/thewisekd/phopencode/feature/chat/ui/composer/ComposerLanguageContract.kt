@@ -1,13 +1,20 @@
 package io.github.thewisekd.phopencode.feature.chat.ui.composer
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import io.github.thewisekd.phopencode.core.navigation.PendingImage
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.AttachmentError
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerAction
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerError
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
@@ -18,6 +25,10 @@ import kotlin.test.assertEquals
  * failed ([failed]) followed by the sentence of why ([reasons]), with one space.
  */
 internal data class ExpectedComposerStrings(
+    val attach: String,
+    val removeSecond: String,
+    val rejected: String,
+    val full: String,
     val fieldHint: String,
     val send: String,
     val stop: String,
@@ -39,6 +50,29 @@ abstract class ComposerLanguageContract {
     private fun shows(text: String) = compose.onNodeWithText(text).performScrollTo().assertIsDisplayed()
 
     private fun named(name: String) = compose.onNodeWithContentDescription(name).performScrollTo().assertIsDisplayed()
+
+    @Test
+    fun `image actions have accessible names and full touch targets, and an image permits Send`() {
+        val images = List(4) { PendingImage(byteArrayOf(1), "image/png", "private.png") }
+        val harness = compose.setComposer(ready())
+        named(strings.attach).assertTouchSizeIsAtLeast(48.dp).performClick()
+        harness.state.value = running().copy(images = images)
+        named(strings.attach).assertIsNotEnabled()
+        named(strings.send).assertIsEnabled()
+        named(strings.removeSecond).assertTouchSizeIsAtLeast(48.dp).performClick()
+        assertEquals(listOf(ComposerIntent.PickImage, ComposerIntent.RemoveImage(images[1])), harness.intents)
+        harness.state.value = ready().copy(images = images.take(2), sending = true)
+        named(strings.attach).assertIsNotEnabled()
+        named(strings.removeSecond).assertIsNotEnabled()
+    }
+
+    @Test
+    fun `image errors explain a rejection and a full draft`() {
+        val harness = compose.setComposer(ready().copy(attachmentError = AttachmentError.Image))
+        shows(strings.rejected)
+        harness.state.value = ready().copy(attachmentError = AttachmentError.Limit)
+        shows(strings.full)
+    }
 
     @Test
     fun `an idle composer shows its field with the hint, and Send`() {

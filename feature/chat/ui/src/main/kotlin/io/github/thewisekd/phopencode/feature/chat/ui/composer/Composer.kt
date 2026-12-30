@@ -1,8 +1,12 @@
 package io.github.thewisekd.phopencode.feature.chat.ui.composer
 
+import android.graphics.BitmapFactory
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -12,11 +16,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -25,11 +31,19 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -41,15 +55,20 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
+import io.github.thewisekd.phopencode.core.api.Prompt
 import io.github.thewisekd.phopencode.core.api.PromptDelivery
+import io.github.thewisekd.phopencode.core.navigation.PendingImage
 import io.github.thewisekd.phopencode.core.ui.component.ErrorBanner
 import io.github.thewisekd.phopencode.core.ui.icon.PhopencodeIcons
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.AttachmentError
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerAction
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
 import io.github.thewisekd.phopencode.feature.chat.ui.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** The delivery chips' visible height; their touch target is the full 48dp. */
 private val CHIP_HEIGHT = 32.dp
@@ -69,7 +88,7 @@ private const val DISABLED_ALPHA = 0.38f
  * field, with a hint for `/` and `@` while empty; and under it [controls], as the chat's agent and
  * model chips, with the round button at the end.
  *
- * The button sends or stops, in the same place: while the work runs with nothing typed and no skill
+ * The button sends or stops, in the same place: while the work runs with nothing typed and no skill or image
  * attached it is Stop, in the error tone, enabled by [ComposerState.canStop]; otherwise it is Send,
  * enabled by [ComposerState.canSend], so a prompt typed while running is sent with the chosen
  * delivery rather than stopping the work. It is an icon, named for a screen reader. Sending and
@@ -96,11 +115,21 @@ fun Composer(
         modifier = modifier.padding(horizontal = spacing.md, vertical = spacing.sm),
         verticalArrangement = Arrangement.spacedBy(spacing.sm),
     ) {
-        state.error?.let { error ->
+        val attachmentError = state.attachmentError
+        if (attachmentError != null) {
+            ErrorBanner(
+                message = when (attachmentError) {
+                    AttachmentError.Image -> stringResource(R.string.chat_composer_image_rejected)
+                    AttachmentError.Limit -> stringResource(R.string.chat_composer_image_limit, Prompt.MAX_IMAGES)
+                    AttachmentError.File -> stringResource(R.string.chat_composer_file_rejected)
+                },
+                onDismiss = { onIntent(ComposerIntent.DismissError) },
+            )
+        } else state.error?.let { error ->
             ErrorBanner(
                 message = stringResource(
                     R.string.chat_composer_error,
-                    stringResource(error.action.failedRes()),
+                    stringResource(if (error.imagesRemoved) R.string.chat_composer_images_removed else error.action.failedRes()),
                     stringResource(error.reason.reasonRes()),
                 ),
                 onDismiss = { onIntent(ComposerIntent.DismissError) },
@@ -122,19 +151,81 @@ fun Composer(
                     when {
                         state.sending -> StillProgress(stringResource(R.string.chat_composer_sending))
                         state.stopping -> StillProgress(stringResource(R.string.chat_composer_stopping))
+                        state.readingImage -> StillProgress(stringResource(R.string.chat_composer_reading_image))
                     }
-                    Field(state, onIntent, if (bounded) Modifier.weight(1f, fill = false) else Modifier)
+                    if (state.images.isNotEmpty()) ImageChips(state, onIntent)
+                    // TextField may save internal editing state. Drafts, including handoff text,
+                    // belong only to the back stack entry's in-memory presenter.
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                        Field(state, onIntent, if (bounded) Modifier.weight(1f, fill = false) else Modifier)
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(start = spacing.sm, end = spacing.xs),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(spacing.sm),
                     ) {
                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) { controls() }
+                        IconButton(
+                            onClick = { onIntent(ComposerIntent.PickImage) },
+                            enabled = state.enabled && !state.sending && !state.readingImage && state.images.size < Prompt.MAX_IMAGES,
+                            modifier = Modifier.size(48.dp).testTag(COMPOSER_ATTACH_TAG),
+                        ) {
+                            Icon(PhopencodeIcons.Attach, stringResource(R.string.chat_composer_attach_image))
+                        }
                         SendOrStop(state, onIntent)
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ImageChips(state: ComposerState, onIntent: (ComposerIntent) -> Unit) {
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = PhopencodeTheme.spacing.sm)) {
+        state.images.forEachIndexed { index, image ->
+            key(image) {
+                IconButton(
+                    onClick = { onIntent(ComposerIntent.RemoveImage(image)) },
+                    enabled = !state.sending,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Box {
+                        val thumbnail by produceState<ImageBitmap?>(null, image) {
+                            value = withContext(Dispatchers.Default) { thumbnail(image) }
+                        }
+                        thumbnail?.let {
+                            Image(it, null, Modifier.size(40.dp).clip(MaterialTheme.shapes.small), contentScale = ContentScale.Crop)
+                        }
+                        Surface(
+                            modifier = Modifier.align(Alignment.TopEnd),
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.inverseSurface,
+                        ) {
+                            Icon(PhopencodeIcons.Close, stringResource(R.string.chat_composer_remove_image, index + 1), Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Decode a small preview directly from memory, never through an image loader or disk cache. */
+private fun thumbnail(image: PendingImage): ImageBitmap? {
+    val bytes = image.bytes
+    try {
+        if (bytes.isEmpty()) return null
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        val edge = maxOf(options.outWidth, options.outHeight)
+        if (edge !in 1..2048) return null
+        options.inJustDecodeBounds = false
+        options.inSampleSize = 1
+        while (edge / options.inSampleSize > 192) options.inSampleSize *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
+    } finally {
+        bytes.fill(0)
     }
 }
 
@@ -165,8 +256,7 @@ private fun Field(state: ComposerState, onIntent: (ComposerIntent) -> Unit, modi
 }
 
 /**
- * The round button: Stop while the work runs and there is nothing to send, neither text nor a
- * skill; Send otherwise.
+ * The round button: Stop while the work runs and there is nothing to send; Send otherwise.
  */
 @Composable
 private fun SendOrStop(state: ComposerState, onIntent: (ComposerIntent) -> Unit) {

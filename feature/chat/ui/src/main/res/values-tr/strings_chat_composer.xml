@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="chat_composer_attach_image">Görsel ekle</string>
+    <string name="chat_composer_remove_image">%1$d. görseli kaldır</string>
+    <string name="chat_composer_reading_image">Görsel hazırlanıyor…</string>
+    <string name="chat_composer_images_removed">Mesaj gönderilemedi. Yeniden denemeden önce görselleri tekrar ekleyin.</string>
+    <string name="chat_composer_image_rejected">Bu görsel eklenemedi. Daha küçük bir PNG, JPEG veya WebP görseli seçin.</string>
+    <string name="chat_composer_image_limit">Her mesaja en fazla %1$d görsel ekleyebilirsiniz.</string>
+    <string name="chat_composer_file_rejected">Bu dosya eklenemedi. Projeden bir dosya seçin.</string>
     <!-- Placeholder of the empty message field: what to type, and the "/" and "@" shortcuts. -->
     <string name="chat_composer_field_hint">Mesaj yaz… komutlar için /, dosyalar için @</string>
     <string name="chat_composer_send">Gönder</string>

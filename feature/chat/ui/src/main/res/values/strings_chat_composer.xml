@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="chat_composer_attach_image">Attach image</string>
+    <string name="chat_composer_remove_image">Remove image %1$d</string>
+    <string name="chat_composer_reading_image">Preparing image…</string>
+    <string name="chat_composer_images_removed">The message could not be sent. Reattach the images before retrying.</string>
+    <string name="chat_composer_image_rejected">Could not attach this image. Choose a smaller PNG, JPEG or WebP image.</string>
+    <string name="chat_composer_image_limit">You can attach up to %1$d images per message.</string>
+    <string name="chat_composer_file_rejected">Could not attach this file. Choose a file from the project.</string>
     <!-- Placeholder of the empty message field: what to type, and the "/" and "@" shortcuts. -->
     <string name="chat_composer_field_hint">Message… / for commands, @ for files</string>
     <string name="chat_composer_send">Send</string>
