@@ -50,6 +50,7 @@ class SettingsFileTest {
     private fun repository(opened: TestStores.Opened<Preferences>): SettingsRepository =
         DataStoreSettingsRepository(
             opened.store,
+            stores.policy(opened),
             FakeSecretStore(),
             DataStoreProfileRepository(stores.profiles().store),
             DataStoreKnownHostsStore(stores.knownHosts().store),
@@ -93,14 +94,15 @@ class SettingsFileTest {
         val first = stores.settings()
         repository(first).markGuideSeen()
         val second = stores.reopen(first) { stores.settings(it) }
-        assertEquals(AppSettings(guideSeen = true), repository(second).observe().first())
+        val reopened = repository(second)
+        assertEquals(AppSettings(guideSeen = true), reopened.observe().first())
 
-        repository(second).apply {
+        reopened.apply {
             deleteAllData()
             acceptPreviewNotice()
         }
         val third = stores.reopen(second) { stores.settings(it) }
-        assertEquals(AppSettings(previewNoticeAccepted = true), repository(third).observe().first())
+        assertEquals(AppSettings(previewNoticeAccepted = true, appLockGeneration = 1), repository(third).observe().first())
     }
 
     @Test
@@ -142,7 +144,7 @@ class SettingsFileTest {
 
         val reopened = repository(stores.reopen(first) { stores.settings(it) })
 
-        assertEquals(AppSettings(), reopened.observe().first())
+        assertEquals(AppSettings(appLockGeneration = 1), reopened.observe().first())
     }
 
     @Test
@@ -166,6 +168,32 @@ class SettingsFileTest {
         assertEquals(AppSettings(), repository.observe().first())
         repository.setTheme(ThemePreference.LIGHT)
         assertEquals(ThemePreference.LIGHT, repository.observe().first().theme)
+    }
+
+    @Test
+    fun `a malformed lock toggle is not imported as unlocked`() = runTest {
+        val opened = stores.settings()
+        opened.store.edit { it[stringPreferencesKey("app_lock_enabled")] = "wrong type" }
+        val policy = repository(opened).observeForAppLock().first()
+        assertTrue(policy.appLockEnabled)
+        assertEquals(0, policy.appLockGraceSeconds)
+    }
+
+    @Test
+    fun `a policy read failure never emits unlocked defaults to the lock observer`() = runTest {
+        val opened = stores.settings()
+        val policy = SwitchableDataStore(stores.policy(opened))
+        val repository = DataStoreSettingsRepository(
+            opened.store, policy, FakeSecretStore(),
+            DataStoreProfileRepository(stores.profiles().store),
+            DataStoreKnownHostsStore(stores.knownHosts().store),
+            DataStoreSshKeyIndex(stores.keyIndex().store),
+            DataStoreRecentFoldersStore(stores.recentFolders().store),
+        )
+        repository.setAppLock(true, 60)
+        policy.readFailures.set(1)
+        assertTrue(repository.observeForAppLock().first().appLockEnabled)
+        assertEquals(2, policy.reads.get())
     }
 
     @Test
@@ -204,6 +232,7 @@ class SettingsFileTest {
         }
         val repository = DataStoreSettingsRepository(
             failing,
+            stores.policy(opened),
             FakeSecretStore(),
             DataStoreProfileRepository(stores.profiles().store),
             DataStoreKnownHostsStore(stores.knownHosts().store),
@@ -219,7 +248,7 @@ class SettingsFileTest {
         val opened = stores.settings()
         val secrets = FakeSecretStore().apply { unavailable = true }
         val repository = DataStoreSettingsRepository(
-            opened.store, secrets,
+            opened.store, stores.policy(opened), secrets,
             DataStoreProfileRepository(stores.profiles().store),
             DataStoreKnownHostsStore(stores.knownHosts().store),
             DataStoreSshKeyIndex(stores.keyIndex().store),
@@ -231,7 +260,7 @@ class SettingsFileTest {
         assertEquals(AppLanguage.TURKISH, repository.observe().first().language)
         opened.store.failing = false
         assertFailsWith<SettingsClearedException> { repository.deleteAllData() }
-        assertEquals(AppSettings(), repository.observe().first())
+        assertEquals(AppSettings(appLockGeneration = 1), repository.observe().first())
     }
 
     @Test

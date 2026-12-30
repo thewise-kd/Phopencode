@@ -68,7 +68,7 @@ Everything lives in the app's private storage, which other apps cannot read.
 | Approved host keys: host, port, SHA-256 fingerprint | DataStore file |
 | SSH key list: name, type, fingerprint, public key | DataStore file; it holds references to the private keys, never the keys |
 | Recent folders per server, and settings (language, theme, file size limit) | DataStore files |
-| App lock (P18): enabled and grace period | DataStore preferences; initially off, immediate |
+| App lock (P18): enabled, grace period and generation | Separate DataStore file; initially off, immediate |
 | Usage guide finished or skipped (`guideSeen`), first preview notice accepted (`previewNoticeAccepted`) | Two DataStore flags, both initially false |
 | Notification permission already requested (`keepalive_notifications_asked`), deliberate disconnect (`restore_disconnected`) | Markers in the no-backup folder |
 
@@ -102,7 +102,11 @@ notification link such as `phopencode://pending`. Authentication is required on 
 when returning after the background grace period (immediate, 1 minute or 5 minutes). Rotation
 alone does not relock the app. Cancelling or losing access to device authentication leaves a
 locked screen covered. Restore Android's screen lock and tap **Unlock** to retry. Switching the
-lock off requires a new authentication.
+lock off requires a new authentication. Each lock change or data wipe invalidates outstanding
+prompts, even if the same policy is restored before the prompt returns.
+
+Resetting corrupt ordinary preferences leaves the lock policy intact. If the lock file itself
+is corrupt, the app requires authentication with no grace period.
 
 This protects the interface. It does not add encryption, require a prompt for each use of a
 stored key, disconnect SSH or hide notifications.

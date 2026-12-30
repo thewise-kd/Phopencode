@@ -317,8 +317,7 @@ class FakeSettingsRepository(
 
     override suspend fun setAppLock(enabled: Boolean, graceSeconds: Int) {
         failIf(unavailable)
-        require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
-        settings.update { it.copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds) }
+        settings.update { it.withNewAppLock(enabled, graceSeconds) }
     }
 
     override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
@@ -326,7 +325,7 @@ class FakeSettingsRepository(
         require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
         settings.update {
             if (!it.sameAppLockAs(expected)) return false
-            it.copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds)
+            it.withNewAppLock(enabled, graceSeconds)
         }
         return true
     }
@@ -350,7 +349,7 @@ class FakeSettingsRepository(
             { recentFolders.clear() },
             {
                 failIf(unavailable)
-                settings.value = AppSettings()
+                settings.update { it.cleared() }
             },
         )
         var failure: IOException? = null

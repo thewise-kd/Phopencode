@@ -29,8 +29,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Test
@@ -70,34 +72,35 @@ private class MemorySettings : SettingsRepository {
     override fun observe(): Flow<AppSettings> = settings
 
     override suspend fun setLanguage(language: AppLanguage) {
-        settings.value = settings.value.copy(language = language)
+        settings.update { it.copy(language = language) }
     }
 
     override suspend fun setTheme(theme: ThemePreference) {
-        settings.value = settings.value.copy(theme = theme)
+        settings.update { it.copy(theme = theme) }
     }
 
     override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
-        val current = settings.value
-        return current.sameAppLockAs(expected) && settings.compareAndSet(
-            current, current.copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds),
-        )
+        settings.update {
+            if (!it.sameAppLockAs(expected)) return false
+            it.withNewAppLock(enabled, graceSeconds)
+        }
+        return true
     }
 
     override suspend fun setFileSizeLimit(bytes: Long) {
-        settings.value = settings.value.copy(fileSizeLimitBytes = bytes)
+        settings.update { it.copy(fileSizeLimitBytes = bytes) }
     }
 
     override suspend fun markGuideSeen() {
-        settings.value = settings.value.copy(guideSeen = true)
+        settings.update { it.copy(guideSeen = true) }
     }
 
     override suspend fun acceptPreviewNotice() {
-        settings.value = settings.value.copy(previewNoticeAccepted = true)
+        settings.update { it.copy(previewNoticeAccepted = true) }
     }
 
     override suspend fun deleteAllData() {
-        settings.value = AppSettings()
+        settings.update { it.cleared() }
     }
 }
 
@@ -132,12 +135,13 @@ class SettingsModuleTest {
     }
 
     @Test
-    fun `the preferences start loading, one presenter per destination`() {
+    fun `the preferences start loading, one presenter per destination`() = runTest {
         val koin = koin()
-        val first = koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, screenScope) }
+        // Keep the first read queued until the initial state has been checked.
+        val first = koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, backgroundScope) }
 
         assertEquals(PreferencesState(), first.state.value)
-        assertNotSame(first, koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, screenScope) })
+        assertNotSame(first, koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, backgroundScope) })
     }
 
     @Test

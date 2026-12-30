@@ -19,6 +19,8 @@ enum class ThemePreference { SYSTEM, LIGHT, DARK }
  *   itself. Set by [SettingsRepository.markGuideSeen].
  * @property previewNoticeAccepted The user confirmed the live preview notice, so it is not shown
  *   again. Set by [SettingsRepository.acceptPreviewNotice].
+ * @property appLockGeneration Incremented atomically on every policy write, including a wipe.
+ *   Even if observation skips intervening changes, old prompts cannot match the new policy.
  */
 data class AppSettings(
     val language: AppLanguage = AppLanguage.SYSTEM,
@@ -28,9 +30,18 @@ data class AppSettings(
     val previewNoticeAccepted: Boolean = false,
     val appLockEnabled: Boolean = false,
     val appLockGraceSeconds: Int = DEFAULT_APP_LOCK_GRACE_SECONDS,
+    val appLockGeneration: Long = 0,
 ) {
     fun sameAppLockAs(other: AppSettings): Boolean =
-        appLockEnabled == other.appLockEnabled && appLockGraceSeconds == other.appLockGraceSeconds
+        appLockGeneration == other.appLockGeneration && appLockEnabled == other.appLockEnabled &&
+            appLockGraceSeconds == other.appLockGraceSeconds
+
+    fun withNewAppLock(enabled: Boolean, graceSeconds: Int): AppSettings {
+        require(graceSeconds in APP_LOCK_GRACE_OPTIONS)
+        return copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds, appLockGeneration = appLockGeneration + 1)
+    }
+
+    fun cleared(): AppSettings = AppSettings(appLockGeneration = appLockGeneration + 1)
 
     companion object {
         const val DEFAULT_FILE_SIZE_LIMIT_BYTES: Long = 1024L * 1024L
@@ -52,7 +63,7 @@ interface SettingsRepository {
     }
 
     /**
-     * Like [setAppLock], only if both lock fields still match [expected] at write time. A delayed
+     * Like [setAppLock], only if the policy and generation still match [expected] at write time. A delayed
      * authentication result or grace edit must not overwrite a concurrent change or a wipe.
      */
     suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {

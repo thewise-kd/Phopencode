@@ -7,7 +7,6 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
-import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
@@ -23,10 +22,10 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 
 private val LANGUAGE = stringPreferencesKey("language")
@@ -34,8 +33,6 @@ private val THEME = stringPreferencesKey("theme")
 private val FILE_SIZE_LIMIT = longPreferencesKey("file_size_limit_bytes")
 private val GUIDE_SEEN = booleanPreferencesKey("guide_seen")
 private val PREVIEW_NOTICE_ACCEPTED = booleanPreferencesKey("preview_notice_accepted")
-private val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
-private val APP_LOCK_GRACE = intPreferencesKey("app_lock_grace_seconds")
 
 /** How long an observer waits before reading a settings file again that failed to read. */
 private val READ_RETRY_DELAY = 1.seconds
@@ -45,17 +42,14 @@ private val READ_RETRY_DELAY = 1.seconds
  * another type is the default. Lookups go through [Preferences.asMap], because a typed lookup of a
  * value stored with another type throws.
  */
-private fun Preferences.toSettings(): AppSettings {
+private fun Preferences.toSettings(policy: AppSettings): AppSettings {
     val values = asMap()
-    return AppSettings(
+    return policy.copy(
         language = enumOrNull<AppLanguage>(values[LANGUAGE]) ?: AppLanguage.SYSTEM,
         theme = enumOrNull<ThemePreference>(values[THEME]) ?: ThemePreference.SYSTEM,
         fileSizeLimitBytes = values[FILE_SIZE_LIMIT] as? Long ?: AppSettings.DEFAULT_FILE_SIZE_LIMIT_BYTES,
         guideSeen = values[GUIDE_SEEN] as? Boolean ?: false,
         previewNoticeAccepted = values[PREVIEW_NOTICE_ACCEPTED] as? Boolean ?: false,
-        appLockEnabled = values[APP_LOCK_ENABLED] as? Boolean ?: false,
-        appLockGraceSeconds = (values[APP_LOCK_GRACE] as? Int)?.takeIf { it in AppSettings.APP_LOCK_GRACE_OPTIONS }
-            ?: AppSettings.DEFAULT_APP_LOCK_GRACE_SECONDS,
     )
 }
 
@@ -67,6 +61,7 @@ private inline fun <reified E : Enum<E>> enumOrNull(stored: Any?): E? = enumValu
  */
 internal class DataStoreSettingsRepository(
     private val store: DataStore<Preferences>,
+    private val policy: DataStore<AppSettings>,
     private val secrets: SecretStore,
     private val profiles: DataStoreProfileRepository,
     private val knownHosts: DataStoreKnownHostsStore,
@@ -86,7 +81,9 @@ internal class DataStoreSettingsRepository(
         // Only a first read needs fallback defaults. A transient failure must not replace a
         // language (or other preference) already known to this collector.
         var loaded = false
-        emitAll(store.data.map { it.toSettings().also { loaded = true } }.retryWhen { cause, _ ->
+        emitAll(store.data.combine(policy.data) { preferences, lock ->
+            preferences.toSettings(lock).also { loaded = true }
+        }.retryWhen { cause, _ ->
             if (cause !is IOException) return@retryWhen false
             if (allowFallback && !loaded) emit(AppSettings())
             delay(READ_RETRY_DELAY)
@@ -112,11 +109,10 @@ internal class DataStoreSettingsRepository(
     private suspend fun writeAppLock(expected: AppSettings?, enabled: Boolean, graceSeconds: Int): Boolean {
         require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
         var changed = false
-        store.edit {
-            if (expected != null && !it.toSettings().sameAppLockAs(expected)) return@edit
-            it[APP_LOCK_ENABLED] = enabled
-            it[APP_LOCK_GRACE] = graceSeconds
+        policy.updateData {
+            if (expected != null && !it.sameAppLockAs(expected)) return@updateData it
             changed = true
+            it.withNewAppLock(enabled, graceSeconds)
         }
         return changed
     }
@@ -148,6 +144,7 @@ internal class DataStoreSettingsRepository(
             {
                 store.edit { it.clear() }
                 settingsCleared = true
+                policy.updateData { it.cleared() }
             },
         )
         var failure: Exception? = null

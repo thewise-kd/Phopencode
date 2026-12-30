@@ -46,7 +46,7 @@ class RepositoryContractsTest(private val contract: String, private val case: St
         private val knownHostStore = stores.knownHosts().store
         private val keyIndexStore = stores.keyIndex().store
         private val recentFoldersStore = stores.recentFolders().store
-        private val settingsStore = stores.settings().store
+        private val settingsStore = stores.settings()
         private val profileRepository = DataStoreProfileRepository(profileStore)
         private val knownHostsRepository = DataStoreKnownHostsStore(knownHostStore)
         private val keyIndexRepository = DataStoreSshKeyIndex(keyIndexStore)
@@ -58,7 +58,8 @@ class RepositoryContractsTest(private val contract: String, private val case: St
         override val keyIndex = keyIndexRepository
         override val recentFolders = recentFoldersRepository
         override val settings = DataStoreSettingsRepository(
-            settingsStore,
+            settingsStore.store,
+            stores.policy(settingsStore),
             secretStore,
             profileRepository,
             knownHostsRepository,
@@ -76,7 +77,7 @@ class RepositoryContractsTest(private val contract: String, private val case: St
             knownHostStore.failing = part == StoragePart.KnownHosts
             keyIndexStore.failing = part == StoragePart.KeyIndex
             recentFoldersStore.failing = part == StoragePart.RecentFolders
-            settingsStore.failing = part == StoragePart.Settings
+            settingsStore.store.failing = part == StoragePart.Settings
         }
     }
 

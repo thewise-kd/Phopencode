@@ -78,7 +78,7 @@ import kotlinx.coroutines.yield
  * worker. The state and the applied locale are correct under that assumption. Interleavings with
  * another concurrent writer of the settings are out of scope (accepted for P10.8).
  *
- * App lock is also changed by other destinations. Its two fields follow live reads and are
+ * App lock is also changed by other destinations. Its fields and generation follow live reads and are
  * compared again in storage after authentication. No prompt result is saved or reused.
  * Nothing is sent to a server, and no process is stopped. The state holds preferences only.
  *
@@ -210,10 +210,7 @@ class DefaultPreferencesPresenter(
                     val previous = known
                     if (previous == null || !previous.sameAppLockAs(stored)) {
                         lockRevision++
-                        known = previous?.copy(
-                            appLockEnabled = stored.appLockEnabled,
-                            appLockGraceSeconds = stored.appLockGraceSeconds,
-                        ) ?: stored
+                        known = previous?.withLockFrom(stored) ?: stored
                     }
                     mutableState.update { show(it.copy(loading = false), stored) }
                 }
@@ -230,6 +227,12 @@ class DefaultPreferencesPresenter(
             known?.let { stored -> mutableState.update { show(it, stored) } }
         }
     }
+
+    private fun AppSettings.withLockFrom(stored: AppSettings) = copy(
+        appLockEnabled = stored.appLockEnabled,
+        appLockGraceSeconds = stored.appLockGraceSeconds,
+        appLockGeneration = stored.appLockGeneration,
+    )
 
     /** Under [lock]: [state] showing [stored]; the limit field follows it unless the user typed. */
     private fun show(state: PreferencesState, stored: AppSettings): PreferencesState =
@@ -287,10 +290,7 @@ class DefaultPreferencesPresenter(
                 check(settings.compareAndSetAppLock(item.expected, target.appLockEnabled, target.appLockGraceSeconds))
             }) {
                 // A live observation may already have delivered a newer lock while saving.
-                if (item.revision != lockRevision) it else it.copy(
-                    appLockEnabled = target.appLockEnabled,
-                    appLockGraceSeconds = target.appLockGraceSeconds,
-                )
+                if (item.revision != lockRevision) it else it.withNewAppLock(target.appLockEnabled, target.appLockGraceSeconds)
             }
         } finally {
             synchronized(lock) { mutableState.update { it.copy(appLockBusy = false) } }
@@ -320,6 +320,7 @@ class DefaultPreferencesPresenter(
     }
 
     private suspend fun deleteAll(order: Long) {
+        val before = synchronized(lock) { checkNotNull(known) }
         var cleared = false
         val failed = failsWith {
             disconnector.disconnect()
@@ -339,13 +340,16 @@ class DefaultPreferencesPresenter(
             return
         }
         appliedOrder = maxOf(order, appliedOrder)
-        val defaults = AppSettings()
+        val defaults = before.cleared()
         synchronized(lock) {
             edited = false
-            known = defaults
+            // The reset (or a subsequent lock change) may already have reached the collector.
+            val latest = known
+            val reset = if (latest != null && !latest.sameAppLockAs(before)) defaults.withLockFrom(latest) else defaults
+            known = reset
             mutableState.update {
                 // While observing works, the stored settings come from it alone; see the class comment.
-                val shown = if (observationEnded) show(it, defaults) else it
+                val shown = if (observationEnded) show(it, reset) else it
                 shown.copy(
                     fileSizeLimitText = mibText(shown.fileSizeLimitBytes),
                     fileSizeProblem = null,
