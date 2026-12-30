@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.core.navigation
 
 import java.nio.charset.CharacterCodingException
+import kotlinx.serialization.json.Json
 
 /**
  * An already re-encoded image, never a route argument. Construction copies the input; the caller
@@ -154,8 +155,8 @@ class ChatHandoffStore(private val currentGeneration: () -> Long? = { 0L }) {
 object ChatSnippets {
     private const val LIMIT = ChatHandoffPayload.MAX_TEXT_BYTES
     private val bridgeSecret = Regex("phopencode_secret=[^\\s&#]*", RegexOption.IGNORE_CASE)
-    // Logged queries can contain unencoded JSON. A quote is not a safe place to stop redacting.
     private val webAddress = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
+    private val queryKey = Regex("""\?[\w.-]+""")
     // Even a single non-whitespace run can contain multiple addresses, e.g. a comma-separated list.
     private val userInfo = Regex("(https?://|^//)[^/]*@", RegexOption.IGNORE_CASE)
     private val partialAuthority = Regex("""(?:https?:)?//[^/\s?#]*\z""", RegexOption.IGNORE_CASE)
@@ -175,7 +176,7 @@ object ChatSnippets {
         val safeText = if (kind == "RefusedRequest" || message == url) {
             redactUrl(text)
         } else {
-            webAddress.replace(text) { redactUrl(it.value) }
+            redactMessage(text)
         }
         val body = buildString {
             append("Preview console: ${level.take(64)} / ${kind.take(64)}\n")
@@ -183,6 +184,32 @@ object ChatSnippets {
             append(safeText)
         }
         return fenced("text", bridgeSecret.replace(body, "***"))
+    }
+
+    private fun redactMessage(text: String): String = buildString {
+        var start = 0
+        for (match in webAddress.findAll(text)) {
+            append(text, start, match.range.first)
+            append(redactUrl(match.value))
+            start = match.range.last + 1
+            val marker = match.value.indexOfFirst { it == '?' || it == '#' }
+            if (marker >= 0 && start < text.length && !closedQuery(match.value.substring(marker))) return@buildString
+        }
+        append(text, start, text.length)
+    }
+
+    // Whitespace may be part of a raw query. Keep subsequent text only after a complete,
+    // self-delimited value. Don't attempt to parse nested structures from an untrusted page.
+    private fun closedQuery(query: String): Boolean {
+        if (!queryKey.matches(query.substringBefore('='))) return false
+        val value = query.substringAfter('=', "")
+        if (value.isEmpty() || value.first() !in "\"[{" || value.drop(1).any { it == '[' || it == '{' }) return false
+        return try {
+            Json.parseToJsonElement(value)
+            true
+        } catch (_: IllegalArgumentException) {
+            false
+        }
     }
 
     private fun redactUrl(url: String): String {

@@ -208,6 +208,22 @@ class ChatHandoffTest {
     }
 
     @Test
+    fun `ambiguous query whitespace redacts through the end of the console message`() {
+        val prefix = "fetch https://example.invalid/"
+        for (value in listOf(
+            """{"token": "private"}""",
+            "\"two private words\"",
+            "{\n\t\"token\": \"private\"\n}",
+            " unquoted private text",
+        )) {
+            val message = "$prefix?filter=$value failed"
+            val snippet = ChatSnippets.console("Log", "Console", null, message)
+            assertTrue(prefix in snippet)
+            assertFalse("filter" in snippet || "private" in snippet || "failed" in snippet)
+        }
+    }
+
+    @Test
     fun `a long query cannot bring cut credentials into the snippet when stripped`() {
         val prefix = "https://example.invalid/?token="
         val partial = " https://user:pwd"
