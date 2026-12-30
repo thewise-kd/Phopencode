@@ -1,0 +1,74 @@
+package io.github.thewisekd.phopencode.lock
+
+import io.github.thewisekd.phopencode.core.storage_api.AppSettings
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import org.junit.Test
+
+class AppLockControllerTest {
+    private var now = 7L
+    private val lock = AppLockController { now }
+    private val enabled = AppSettings(appLockEnabled = true)
+
+    @Test
+    fun `the first real read is required even for an authentication success`() {
+        lock.resume()
+        lock.result(true)
+        assertTrue(lock.covered)
+        assertFalse(lock.needsAuthentication)
+        lock.update(enabled)
+        assertTrue(lock.needsAuthentication)
+        lock.result(false)
+        assertTrue(lock.covered)
+        lock.result(true)
+        assertFalse(lock.covered)
+        lock.update(enabled.copy(guideSeen = true))
+        assertFalse(lock.covered)
+    }
+
+    @Test
+    fun `cover immediately in background even with grace and check monotonic time on return`() {
+        lock.update(enabled.copy(appLockGraceSeconds = 60))
+        lock.resume()
+        lock.result(true)
+        lock.stop(changingConfigurations = false)
+        assertTrue(lock.covered)
+        now += 59_999
+        lock.resume()
+        assertFalse(lock.covered)
+        lock.stop(changingConfigurations = false)
+        now += 60_000
+        lock.resume()
+        assertTrue(lock.needsAuthentication)
+    }
+
+    @Test
+    fun `enabling protects the next return but not a rotation`() {
+        lock.resume()
+        lock.update(AppSettings())
+        lock.update(enabled)
+        lock.stop(changingConfigurations = true)
+        now += 600_000
+        lock.resume()
+        assertFalse(lock.covered)
+        lock.stop(changingConfigurations = false)
+        lock.resume()
+        assertTrue(lock.covered)
+        lock.update(AppSettings())
+        assertFalse(lock.covered)
+    }
+
+    @Test
+    fun `a credential activity result before resume is consumed on return but cannot authorize a later return`() {
+        lock.update(enabled)
+        lock.resume()
+        lock.stop(changingConfigurations = false)
+        lock.result(true)
+        assertTrue(lock.covered)
+        lock.resume()
+        assertFalse(lock.covered)
+        lock.stop(changingConfigurations = false)
+        lock.resume()
+        assertTrue(lock.covered)
+    }
+}

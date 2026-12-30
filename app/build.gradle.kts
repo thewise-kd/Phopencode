@@ -67,6 +67,7 @@ dependencies {
     implementation(project(":feature:notify:ui"))
     implementation(project(":feature:preview:ui"))
     implementation(project(":feature:settings:ui"))
+    implementation(project(":feature:settings:logic"))
     // The app's data wipe clears the same queue and catalogs as the feature UI modules.
     implementation(project(":feature:catalog:logic"))
     implementation(project(":feature:files:logic"))

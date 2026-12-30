@@ -301,7 +301,11 @@ class MainActivityTest {
     fun `a wipe reset bypasses a stalled guide read and a late value cannot reopen the guide`() {
         val reset = GlobalContext.get().get<GuideReset>()
         val settings = ThemeSettingsFake(null)
-        loadKoinModules(module { single<SettingsRepository> { settings } })
+        // Stall only the guide read: an unknown app-lock policy must cover even the guide.
+        val stalledGuide = object : SettingsRepository by settings {
+            override fun observeForAppLock() = kotlinx.coroutines.flow.flowOf(AppSettings())
+        }
+        loadKoinModules(module { single<SettingsRepository> { stalledGuide } })
         launch { scenario ->
             reset.pending.value = true
             compose.onNodeWithTag(placeholderTag(SettingsRoute.Guide)).assertIsDisplayed()
