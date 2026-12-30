@@ -1,9 +1,11 @@
 package io.github.thewisekd.phopencode
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.view.WindowManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -41,6 +43,10 @@ import org.koin.core.context.loadKoinModules
 import org.koin.dsl.module
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowActivity
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -176,14 +182,30 @@ class MainActivityTest {
         }
     }
 
+    // Robolectric 4.17 does not track this per-activity setting.
+    @Implements(Activity::class)
+    class RecentsShadow : ShadowActivity() {
+        var recentsEnabled = true
+            private set
+
+        @Implementation(minSdk = 33)
+        protected fun setRecentsScreenshotEnabled(enabled: Boolean) {
+            recentsEnabled = enabled
+        }
+    }
+
     @Test
-    fun `the window allows system screenshots by default including after recreation`() {
+    @Config(shadows = [RecentsShadow::class])
+    fun `the window allows system screenshots but hides supported Recents previews after launch and recreation`() {
         storeGuide(seen = true)
         launch { scenario ->
             repeat(2) { index ->
                 if (index == 1) scenario.recreate()
                 scenario.onActivity { activity ->
                     assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        assertFalse(Shadow.extract<RecentsShadow>(activity).recentsEnabled)
+                    }
                 }
             }
         }
