@@ -87,10 +87,11 @@ anahtarların hiçbir yedeğe girmez.
 gösterirken onları sunucudan yükler. İndirdiğin bir dosya yalnızca sistem dosya seçicisinde
 seçtiğin yere gider. Sohbetten kopyaladığın metin Android panosuna gider.
 
-**Ekran yakalama (P16).** `MainActivity`, penceresinde `FLAG_SECURE` kullanır. Android bu
-pencerenin ekran görüntüsünün ve kaydının alınmasını engeller, içeriğini son uygulamalar
-ekranında gizler. Bu koruma kopyalanan metni, bildirimleri ya da başkasının elindeki kilidi
-açık telefonu kapsamaz.
+**Ekran yakalama (P18).** Phopencode, sohbet dahil tüm ekranlarda varsayılan olarak ekran
+görüntüsü ve ekran kaydı almana izin verir. Paylaşmadan önce gizli bilgilerin görünmediğini
+kontrol et. Android 13 ve üzerinde `MainActivity`, uygulama içeriğini son uygulamalar ekranında
+gizlemek için `setRecentsScreenshotEnabled(false)` çağrısını yapar. Daha eski sürümlerde son
+uygulamalar ekranında en son açtığın ekran görünebilir.
 
 ### Uygulama kilidi (P18)
 

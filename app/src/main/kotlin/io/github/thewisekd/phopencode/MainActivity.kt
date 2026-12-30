@@ -2,9 +2,9 @@ package io.github.thewisekd.phopencode
 
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.View
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -78,7 +78,7 @@ import org.koin.android.ext.android.inject
 
 /**
  * The only activity. [ProvideAppLanguage] applies the stored preference below API 33; on newer
- * phones Android owns the app locale. The whole window is protected from screen capture.
+ * phones Android owns the app locale.
  *
  * The theme follows the stored [ThemePreference] (see [rememberDarkTheme]); a change recomposes
  * the content in place, without recreating the activity. The system bar icons follow the same
@@ -122,9 +122,9 @@ class MainActivity : ComponentActivity() {
         private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
         host = PromptHost(lock, promptFactory.create(this, lock::complete), settings, this)
         lifecycleScope.launch {
             flow { emitAll(settings.observeForAppLock()) }.retryWhen { error, _ ->

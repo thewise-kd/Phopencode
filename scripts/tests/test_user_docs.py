@@ -291,7 +291,7 @@ class ReleasedTest(unittest.TestCase):
             text = read(doc)
             for term in (f"**{PUBLISHED_TAG}**", "P16", "KeepAliveService", "TransferService", "guideSeen",
                          "previewNoticeAccepted", "ServiceWorkerController", "Reporting-Endpoints",
-                         "report-uri", "FLAG_SECURE", "deleteAllData()", "io.heckel.ntfy",
+                         "report-uri", "setRecentsScreenshotEnabled(false)", "deleteAllData()", "io.heckel.ntfy",
                          "SecretStore", "VPN"):
                 with self.subTest(doc=doc, term=term):
                     self.assertTrue(term in text, "%s omits %s" % (doc, term))

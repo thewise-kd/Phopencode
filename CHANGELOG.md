@@ -33,6 +33,10 @@ its release page, where the signed APK and its SHA-256 hash are published.
 
 ### Changed
 
+- System screenshots and screen recording are enabled by default, including in chat. Android 13
+  and later hide the app's contents in Recents.
+- **Türkçe:** Sohbet dahil tüm ekranlarda ekran görüntüsü ve ekran kaydı alma varsayılan olarak
+  açık. Android 13 ve üzerinde uygulama içeriği son uygulamalar ekranında gizlenir.
 - Refreshed the light and dark themes and improved contrast for text and icons in the Chat and
   Sessions top bars.
 - **Türkçe:** Açık ve koyu temalar yenilendi. Sohbet ve Oturumlar ekranlarının üst çubuklarında

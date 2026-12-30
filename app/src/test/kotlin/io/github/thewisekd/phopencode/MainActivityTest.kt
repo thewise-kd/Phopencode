@@ -177,13 +177,13 @@ class MainActivityTest {
     }
 
     @Test
-    fun `the window protects all screens against capture including after recreation`() {
+    fun `the window allows system screenshots by default including after recreation`() {
         storeGuide(seen = true)
         launch { scenario ->
             repeat(2) { index ->
                 if (index == 1) scenario.recreate()
                 scenario.onActivity { activity ->
-                    assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                    assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }
         }

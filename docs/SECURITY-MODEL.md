@@ -86,9 +86,10 @@ keys never reach a backup.
 it loads them from the server when it shows them. A file you download goes only where you choose
 in the system file picker. Text you copy from chat goes to the Android clipboard.
 
-**Screen capture (P16).** `MainActivity` sets `FLAG_SECURE` on its window. Android blocks
-screenshots and recording of that window and hides its contents in Recents. This does not
-protect copied text, notifications or an unlocked phone in someone else's hands.
+**Screen capture (P18).** Phopencode allows system screenshots and screen recording by default,
+including in chat. Check for visible secrets before sharing a capture. On Android 13 and later,
+`MainActivity` calls `setRecentsScreenshotEnabled(false)` to hide the app's contents in Recents.
+On older versions, Recents may show the last visible screen.
 
 ### App lock (P18)
 
