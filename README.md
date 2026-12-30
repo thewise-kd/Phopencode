@@ -152,6 +152,20 @@ sequence your server expects. The app sends it to the SSH server's IP before eac
 reconnection. The sequence is encrypted on the phone, but anyone who observes it on the network
 can replay it. It does not replace SSH keys or a VPN. See the [setup guide](docs/INSTALL.md).
 
+### Development builds: app lock and chat tools
+
+These features are not in the published v0.2.0 APK:
+
+- **App lock** in Settings asks for biometrics or your device PIN, pattern or password on startup
+  and after a chosen time in the background. It's off by default.
+- **Send to chat** brings a live preview console entry, viewport screenshot, file excerpt or Git
+  diff hunk back to the active draft for review. Files and diffs also attach the file path. Remove
+  that attachment to share just the excerpt.
+- **Attach image** uses Android's photo picker. Send up to four images per prompt, with or without
+  text. The app re-encodes photos in memory to strip EXIF/GPS metadata.
+
+See [setup and limits](docs/INSTALL.md#development-builds-app-lock-and-chat-tools).
+
 ## How it works
 
 ```text

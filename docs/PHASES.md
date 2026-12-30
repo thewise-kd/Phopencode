@@ -967,7 +967,7 @@ P17 adds optional `knockd` support in development builds, after v0.2.0. Each ser
 
 ### P18: Native Compose visual refresh, biometric app lock, one-tap send to chat and image attachments
 
-P18 refreshes the shared Compose theme and top bars, adds an optional biometric / device-credential app lock, and supports one-tap "Send to chat" from the live preview console, file viewer and Git diff screens. Chat prompts can include in-memory images and live-preview screenshots with EXIF/GPS metadata stripped. No new module; one new AndroidX dependency (`androidx.biometric:biometric`) added in its own group (`G1`).
+P18 refreshes the shared Compose theme and top bars in development builds after v0.2.0 and adds an optional biometric / device-credential app lock. "Send to chat" adds preview console entries, file excerpts and Git diffs to the active draft without submitting it. File and diff actions also attach the project-relative path separately. Chat prompts can include up to four images from the Android picker or live preview viewport, prepared in memory without EXIF/GPS metadata. No new module; one new AndroidX dependency (`androidx.biometric:biometric`) added in its own group (`G1`).
 
 **G0 (independent after P17.5): Native Compose visual refresh — can ship ahead of G1–G4**
 

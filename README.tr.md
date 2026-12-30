@@ -160,6 +160,22 @@ bağlantı denemesinden önce diziyi SSH sunucusunun IP adresine gönderir. Dizi
 saklanır ama ağ trafiğini izleyen biri diziyi tekrar gönderebilir. Port tıklatma SSH anahtarlarının
 ya da VPN'in yerini almaz. Ayrıntılar için [kurulum kılavuzuna](docs/INSTALL.tr.md) bak.
 
+### Geliştirme derlemelerinde uygulama kilidi ve sohbet araçları
+
+Yayımlanan v0.2.0 APK'sında bu özellikler yoktur:
+
+- Ayarlar'daki **Uygulama kilidi**, açılışta ve arka planda seçtiğin süre geçince biyometrik
+  doğrulama ya da cihazının PIN'ini, desenini veya parolasını ister. Varsayılan olarak kapalıdır.
+- **Sohbete gönder** ile canlı önizlemeden bir konsol kaydını veya ekran görüntüsünü, dosyadan
+  bir alıntıyı ya da Git farkından bir değişiklik bloğunu etkin sohbetin taslağına ekleyip
+  inceleyebilirsin. Dosya ve farklarda dosya yolu da eklenir. Yalnızca alıntıyı paylaşmak için
+  bu eki kaldır.
+- **Görsel ekle** Android'in fotoğraf seçicisini açar. Her mesajda metinle veya metinsiz en fazla
+  dört görsel gönderebilirsin. Uygulama fotoğrafları bellekte yeniden kodlayıp EXIF/GPS üst
+  verilerini kaldırır.
+
+Bkz. [ayarlar ve sınırlar](docs/INSTALL.tr.md#geliştirme-derlemelerinde-uygulama-kilidi-ve-sohbet-araçları).
+
 ## Nasıl çalışır
 
 ```text

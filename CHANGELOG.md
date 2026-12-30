@@ -18,6 +18,25 @@ its release page, where the signed APK and its SHA-256 hash are published.
   kapalıdır. Uygulama TCP/UDP dizisini telefonda şifreli saklar ve her SSH bağlantısı ve yeniden
   bağlantı denemesinden önce gönderir. İsteğe bağlı kapatma dizisini yalnızca bağlantıyı sen
   kestiğinde göndermeyi dener.
+- **App lock** (optional) uses Android biometrics or the device screen lock on startup and after
+  a configurable time in the background.
+- **Türkçe:** İsteğe bağlı **Uygulama kilidi**, açılışta ve arka planda belirlediğin süre geçince
+  Android'in biyometrik doğrulamasını ya da cihazın ekran kilidini kullanır.
+- **Send to chat** adds a preview console entry or screenshot, a file excerpt or a Git diff to
+  the active draft. Files and diffs also attach the project-relative path.
+- **Türkçe:** **Sohbete gönder** ile önizlemeden bir konsol kaydı veya ekran görüntüsü, dosyadan
+  bir alıntı ya da Git farkı etkin taslağa eklenir. Dosya ve farklarda projeye göre dosya yolu da eklenir.
+- **Attach image** lets you pick photos for chat. Up to four images per prompt, including preview
+  screenshots, are prepared in memory without EXIF/GPS metadata.
+- **Türkçe:** **Görsel ekle** ile sohbet için fotoğraf seçebilirsin. Önizleme ekran görüntüleri
+  dahil mesaj başına en fazla dört görsel bellekte, EXIF/GPS üst verileri olmadan hazırlanır.
+
+### Changed
+
+- Refreshed the light and dark themes and improved contrast for text and icons in the Chat and
+  Sessions top bars.
+- **Türkçe:** Açık ve koyu temalar yenilendi. Sohbet ve Oturumlar ekranlarının üst çubuklarında
+  metin ve simgelerin kontrastı artırıldı.
 
 ## [0.2.0] - 2026-11-30
 

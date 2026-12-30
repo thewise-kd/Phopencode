@@ -232,6 +232,39 @@ Sohbette mesajını yazdığın gibi kopyalamak için mesajın işlem menüsünd
 Tamamlanan yanıtı Markdown olarak kopyalamak için altındaki kopyalama düğmesine dokun;
 yalnızca bir kısmını seçmek için yanıta uzun bas.
 
+### Geliştirme derlemelerinde uygulama kilidi ve sohbet araçları
+
+Yayımlanan v0.2.0 APK'sında bu seçenekler yoktur.
+
+**Uygulama kilidi.** Önce Android'de ekran kilidi ayarla. Sunucu listesinden **Ayarlar →
+Uygulama kilidi** seçeneğini aç (varsayılan olarak kapalıdır). **Hemen** (varsayılan),
+**1 dakika sonra** veya **5 dakika sonra** seçeneklerinden birini seç. Uygulama sıfırdan
+başladığında ya da arka planda bu süre geçtikten sonra döndüğünde biyometrik doğrulamayı veya
+cihazının PIN'ini, desenini ya da parolasını kullan. Yeniden denemek için **Kilidi aç**'a dokun.
+Kilidi devre dışı bırakmak için yeniden doğrulama gerekir. Kilitlenince SSH bağlantısı kesilmez.
+
+**Sohbete gönder.** Bağlantı açıkken bir sohbete gir. Sohbete dönmeni sağlayan seçenekleri
+görmek için aşağıdaki ekranları oturum listesinden değil, bu sohbetten aç:
+
+- **Canlı önizleme:** bir konsol kaydı seç veya sayfanın o anda görünen kısmını uygulama
+  düğmeleri olmadan yakalamak için **Ekran görüntüsünü sohbete gönder**'e dokun.
+- **Dosyalar:** görüntüleyiciden metin dosyasının başını ya da arama sonucundan açtığın satırı
+  ekle. Metin dışındaki dosyalarda yalnızca dosya yolu eklenir; göndermek için bir mesaj yaz.
+- **Git:** metin farkında dosyadaki değişiklikleri ya da tek bir değişiklik bloğunu seç.
+
+Metin taslağının sonuna eklenir (alıntı başına en fazla 8 KiB). **Dosya ve farklarda proje
+köküne göre dosya yolu da eklenir.** Böylece opencode sunucudaki dosyanın tamamını okuyabilir.
+Yalnızca alıntıyı göndermek için dosya ekini **×** ile kaldır. İkisini de kaldırmak için
+taslaktaki alıntıyı da sil. **Gönder**'e dokunmadan önce metin ve görsellerde özel bilgi olup
+olmadığını kontrol et. Sohbete dönmek mesajı göndermez.
+
+**Görsel ekle.** Sohbette Android'in fotoğraf seçicisinden her seferinde bir JPEG, PNG ya da
+WebP dosyası seç. 4 MiB'tan büyük dosyalar küçültülmeden reddedilir. Phopencode görseli bellekte
+yeniden kodlar, EXIF/GPS üst verilerini kaldırır ve uzun kenarı 2048 pikselle sınırlar.
+Önizleme ekran görüntüleri dahil en fazla dört görseli metinle veya metinsiz gönderebilirsin.
+Bir görseli kaldırmak için küçük resmine dokun. Gönderim başarısız olursa metin kalır ama
+görselleri yeniden eklemen gerekir.
+
 ## 4. Bildirimleri ayarla (isteğe bağlı)
 
 ### ntfy nedir
@@ -414,8 +447,8 @@ alt kısmının üzerinde konsol paneli açılır. Panelde şunlar listelenir:
 - sayfanın kökeni dışına çıktığı için önizlemenin reddettiği istekler.
 
 Düzeye göre süzebilir ve listeyi temizleyebilirsin. Metin seçilip kopyalanabilir. Konsol en
-yeni 500 kaydı tutar, her birini 4 KiB'ta keser, kayıtları yalnızca bellekte saklar, hiçbir yere
-göndermez ve önizleme kapanınca siler.
+yeni 500 kaydı bellekte tutar, her birini 4 KiB'ta keser ve önizleme kapanınca listeyi temizler.
+Geliştirme derlemelerinde sohbete eklediğin alıntı önizleme kapandıktan sonra taslakta kalır.
 
 ### Mobil ve masaüstü görünümü
 

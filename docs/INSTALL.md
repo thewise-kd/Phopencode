@@ -222,6 +222,37 @@ reconnect to the same server. If it cannot, you return to the server list.
 In chat, tap **Copy** in a prompt's actions to copy it as typed. Use the copy button below a
 finished answer for its Markdown, or long-press the answer to select just part of it.
 
+### Development builds: app lock and chat tools
+
+These options are not in the published v0.2.0 APK.
+
+**App lock.** Set up a screen lock in Android first. From the server list, open **Settings →
+App lock** (off by default). Choose **Immediately** (the default), **After 1 minute** or
+**After 5 minutes**. On a cold start or when returning after that time in the background, use
+biometrics or your device PIN, pattern or password. Tap **Unlock** to retry. Turning the switch
+off requires fresh authentication. Locking the app does not disconnect SSH.
+
+**Send to chat.** Start in a connected chat. Open one of these screens from there, rather than
+from the session list, to see the actions that return to the chat:
+
+- **Live preview:** choose a console entry or tap **Send screenshot to chat** to capture the
+  current page viewport without the app controls.
+- **Files:** from the viewer, add the beginning of a text file or the line opened from a search
+  result. A non-text file adds only its path; add a message to send it.
+- **Git:** in a text diff, choose the file's changes or a single hunk.
+
+Text is appended to your draft (up to 8 KiB per snippet). **Files and diffs also attach the
+project-relative path.** This lets opencode read the whole file on the server. To send only the
+excerpt, remove the file chip with **×**. To discard both, also delete the excerpt from the draft.
+Check the text and images for private information before you tap **Send**. Returning to chat
+does not submit a prompt.
+
+**Attach image.** In chat, pick one JPEG, PNG or WebP at a time with Android's photo picker.
+Files over 4 MiB are rejected before resizing. Phopencode re-encodes the image in memory,
+stripping EXIF/GPS metadata and limiting the long edge to 2048 pixels. You can send up to four
+images, including preview screenshots, with or without text. Tap a thumbnail to remove it.
+If sending fails, the text stays but you need to attach the images again.
+
 ## 4. Set up notifications (optional)
 
 ### What ntfy is
@@ -403,8 +434,9 @@ console panel over the bottom of the page. It lists:
 - requests the preview refused because they leave the page's origin.
 
 You can filter by level and clear the list. The text can be selected and copied. The console
-keeps at most the 500 newest entries, cuts each at 4 KiB, holds them in memory only, never sends
-them anywhere and drops them when the preview closes.
+keeps the newest 500 entries in memory, cuts each at 4 KiB and clears the list when the preview
+closes. In development builds, a snippet you added to a chat stays in the draft after the
+preview closes.
 
 ### Mobile and desktop view
 
