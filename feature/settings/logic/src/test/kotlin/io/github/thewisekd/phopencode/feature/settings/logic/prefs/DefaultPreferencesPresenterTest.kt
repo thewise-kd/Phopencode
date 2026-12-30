@@ -148,9 +148,13 @@ class DefaultPreferencesPresenterTest {
             return available
         }
 
-        override suspend fun authenticateToDisable(): Boolean {
+        val writes = mutableListOf<Pair<AppSettings, Boolean>>()
+
+        override suspend fun authenticateToDisable(expected: AppSettings, write: suspend () -> Boolean): Boolean {
             calls += "prompt"
-            return prompt?.await() ?: success
+            if (!(prompt?.await() ?: success)) return false
+            writes += expected to write()
+            return true
         }
     }
 
@@ -318,6 +322,7 @@ class DefaultPreferencesPresenterTest {
         presenter.onIntent(disable)
         runCurrent()
         assertEquals(4, calls.count { it == "prompt" })
+        assertEquals(listOf(locked to false, locked to true), auth.writes)
         assertEquals(locked.withNewAppLock(false, 300), settings.stored.value)
         assertFalse(presenter.state.value.appLockEnabled)
         assertNull(presenter.state.value.error)
@@ -362,6 +367,7 @@ class DefaultPreferencesPresenterTest {
         settings.saveGate!!.complete(Unit)
         runCurrent()
         assertEquals(updated, settings.stored.value)
+        assertEquals(listOf(false), auth.writes.map { it.second })
         assertEquals(PreferencesError.SaveFailed, presenter.state.value.error)
     }
 

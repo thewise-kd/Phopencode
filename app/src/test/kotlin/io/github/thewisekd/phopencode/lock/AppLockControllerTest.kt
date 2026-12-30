@@ -3,6 +3,11 @@ package io.github.thewisekd.phopencode.lock
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
 
 class AppLockControllerTest {
@@ -60,7 +65,7 @@ class AppLockControllerTest {
     }
 
     @Test
-    fun `only the confirming task can carry its local disable through re-enable`() {
+    fun `only the confirming task can carry its local disable through re-enable`() = runBlocking {
         val other = AppLockController { now }
         for (task in listOf(lock, other)) {
             task.update(enabled)
@@ -69,7 +74,7 @@ class AppLockControllerTest {
             task.stop(changingConfigurations = false)
             task.start()
         }
-        assertTrue(lock.confirmDisable(enabled))
+        assertTrue(lock.confirmDisable(enabled) { true })
         val disabled = enabled.withNewAppLock(false, 0)
         for (task in listOf(lock, other)) {
             task.resume()
@@ -82,25 +87,66 @@ class AppLockControllerTest {
     }
 
     @Test
-    fun `a stale disable result or another stop cannot carry authorization into a new policy`() {
+    fun `a stale disable result or another stop cannot carry authorization into a new policy`() = runBlocking {
         lock.update(enabled)
         lock.resume()
         lock.result(enabled, true)
         lock.stop(changingConfigurations = false)
-        assertFalse(lock.confirmDisable(enabled))
+        assertFalse(lock.confirmDisable(enabled) { error("stopped") })
         lock.start()
         val changed = enabled.withNewAppLock(true, 0)
         lock.update(changed)
-        assertFalse(lock.confirmDisable(enabled))
+        assertFalse(lock.confirmDisable(enabled) { error("stale policy") })
         lock.resume()
         assertTrue(lock.covered)
         lock.result(changed, true)
-        assertTrue(lock.confirmDisable(changed))
+        assertTrue(lock.confirmDisable(changed) { true })
         lock.stop(changingConfigurations = false)
         lock.resume()
         val disabled = changed.withNewAppLock(false, 0)
         lock.update(disabled)
         lock.update(disabled.withNewAppLock(true, 0))
+        assertTrue(lock.covered)
+    }
+
+    @Test
+    fun `observing disabled before the conditional write returns still requires local commit`() = runBlocking {
+        val disabled = enabled.withNewAppLock(false, 0)
+        for (won in listOf(false, true)) {
+            val task = AppLockController { now }
+            task.update(enabled)
+            task.resume()
+            task.result(enabled, true)
+            task.stop(changingConfigurations = false)
+            task.start()
+            task.confirmDisable(enabled) {
+                task.resume()
+                assertTrue(task.covered)
+                task.update(disabled)
+                won
+            }
+            task.update(disabled.withNewAppLock(true, 0))
+            assertTrue(task.covered != won)
+        }
+    }
+
+    @Test
+    fun `cancelling the disable write ends prompt suppression and discards the prediction`() = runBlocking {
+        lock.update(enabled)
+        lock.resume()
+        lock.result(enabled, true)
+        lock.stop(changingConfigurations = false)
+        lock.start()
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            lock.confirmDisable(enabled) { awaitCancellation() }
+        }
+        lock.resume()
+        assertTrue(lock.awaitingDisable)
+        job.cancelAndJoin()
+        assertFalse(lock.awaitingDisable)
+        assertTrue(lock.covered)
+        lock.update(enabled.cleared())
+        lock.update(enabled.cleared().withNewAppLock(true, 0))
         assertTrue(lock.covered)
     }
 

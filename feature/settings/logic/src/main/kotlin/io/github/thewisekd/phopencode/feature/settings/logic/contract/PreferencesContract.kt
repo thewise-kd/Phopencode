@@ -14,7 +14,12 @@ import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 interface AppLockAuthentication {
     fun canAuthenticate(): Boolean
 
-    suspend fun authenticateToDisable(): Boolean
+    /**
+     * Authenticate for [expected] and call [write] once on success. The return value reports
+     * authentication; [write] reports whether this request won the conditional save. Only that
+     * commit can preserve the authenticated task's session, even if another write looks identical.
+     */
+    suspend fun authenticateToDisable(expected: AppSettings, write: suspend () -> Boolean): Boolean
 }
 
 /**

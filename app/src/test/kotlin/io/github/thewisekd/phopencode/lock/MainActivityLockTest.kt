@@ -279,10 +279,50 @@ class MainActivityLockTest {
 
     @Test
     fun `a local disable committed after credential return allows re-enabling until the next return`() {
+        withPendingDisable { scenario, commit ->
+            commit.complete(Unit)
+            val tag = "settings:prefs:app-lock"
+            awaitNode(tag).performScrollTo().assertIsOff().performClick()
+            compose.onNodeWithTag(tag).assertIsOn().assertIsDisplayed()
+            assertEquals(2, prompts.size)
+            scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+            checkLock("Unlock")
+            assertEquals(3, prompts.size)
+        }
+    }
+
+    @Test
+    fun `a failed disable write restores the automatic prompt without another resume`() {
+        withPendingDisable { scenario, commit ->
+            commit.completeExceptionally(java.io.IOException("write failed"))
+            checkLock("Unlock")
+            assertEquals(3, prompts.size)
+            scenario.onActivity { prompts.last()(true) }
+            awaitNode("settings:prefs:app-lock").performScrollTo().assertIsOn()
+        }
+    }
+
+    @Test
+    fun `a wipe winning the conditional disable cannot authorize a subsequent re-enable`() {
+        withPendingDisable { _, commit ->
+            runBlocking { enabled.deleteAllData() }
+            compose.waitForIdle()
+            runBlocking { enabled.setAppLock(true, 0) }
+            checkLock("Unlock")
+            commit.complete(Unit)
+            checkLock("Unlock")
+        }
+    }
+
+    private fun withPendingDisable(check: (ActivityScenario<MainActivity>, CompletableDeferred<Unit>) -> Unit) {
         val commit = CompletableDeferred<Unit>()
+        val writing = CompletableDeferred<Unit>()
         install(object : SettingsRepository by enabled {
             override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
-                if (!enabled) commit.await()
+                if (!enabled) {
+                    writing.complete(Unit)
+                    commit.await()
+                }
                 return this@MainActivityLockTest.enabled.compareAndSetAppLock(expected, enabled, graceSeconds)
             }
         })
@@ -297,13 +337,9 @@ class MainActivityLockTest {
             scenario.onActivity { prompts.last()(true) }
             scenario.moveToState(Lifecycle.State.RESUMED)
             checkLock("Unlock")
-            commit.complete(Unit)
-            awaitNode(tag).performScrollTo().assertIsOff().performClick()
-            compose.onNodeWithTag(tag).assertIsOn().assertIsDisplayed()
+            assertTrue(writing.isCompleted)
             assertEquals(2, prompts.size)
-            scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
-            checkLock("Unlock")
-            assertEquals(3, prompts.size)
+            check(scenario, commit)
         }
     }
 
@@ -332,7 +368,9 @@ class MainActivityLockTest {
     fun `settings uses the same device policy and no host cannot authorize disabling`() {
         val authentication = GlobalContext.get().get<AppLockAuthentication>()
         assertIs<BiometricAuthenticator>(authentication)
-        assertFalse(runBlocking { authentication.authenticateToDisable() })
+        assertFalse(runBlocking {
+            authentication.authenticateToDisable(AppSettings(appLockEnabled = true)) { error("no host") }
+        })
         for (api in 26..36) {
             val biometric = if (api < 30) Authenticators.BIOMETRIC_WEAK else Authenticators.BIOMETRIC_STRONG
             assertEquals(biometric or Authenticators.DEVICE_CREDENTIAL, allowedAuthenticators(api))

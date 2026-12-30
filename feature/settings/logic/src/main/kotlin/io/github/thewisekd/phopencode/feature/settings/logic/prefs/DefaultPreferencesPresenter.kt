@@ -273,7 +273,8 @@ class DefaultPreferencesPresenter(
                 var authorized = false
                 val failed = failsWith {
                     available = authentication?.canAuthenticate() == true
-                    authorized = available && (target.appLockEnabled || authentication?.authenticateToDisable() == true)
+                    authorized = available && (target.appLockEnabled ||
+                        authentication?.authenticateToDisable(item.expected) { saveLock(item) } == true)
                 }
                 if (failed || !authorized) {
                     val error = if (available) PreferencesError.AuthenticationFailed
@@ -284,16 +285,22 @@ class DefaultPreferencesPresenter(
                     return
                 }
             }
-            currentCoroutineContext().ensureActive()
-            if (synchronized(lock) { item.revision != lockRevision }) return
-            save({
-                check(settings.compareAndSetAppLock(item.expected, target.appLockEnabled, target.appLockGraceSeconds))
-            }) {
-                // A live observation may already have delivered a newer lock while saving.
-                if (item.revision != lockRevision) it else it.withNewAppLock(target.appLockEnabled, target.appLockGraceSeconds)
-            }
+            // Disabling runs the save inside the authenticated request above.
+            if (target.appLockEnabled) saveLock(item)
         } finally {
             synchronized(lock) { mutableState.update { it.copy(appLockBusy = false) } }
+        }
+    }
+
+    private suspend fun saveLock(item: Work.AppLock): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (synchronized(lock) { item.revision != lockRevision }) return false
+        val target = item.target
+        return save({
+            check(settings.compareAndSetAppLock(item.expected, target.appLockEnabled, target.appLockGraceSeconds))
+        }) {
+            // A live observation may already have delivered a newer lock while saving.
+            if (item.revision != lockRevision) it else it.withNewAppLock(target.appLockEnabled, target.appLockGraceSeconds)
         }
     }
 

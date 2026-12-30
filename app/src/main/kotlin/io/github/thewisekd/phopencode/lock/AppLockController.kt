@@ -20,7 +20,11 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
     private val enabled get() = policy?.appLockEnabled
     private var verification: Job? = null
     private var successBeforeResume = false
-    private var localToggle: AppSettings? = null
+    private class Disable(val target: AppSettings) {
+        var committed = false
+    }
+
+    private var disable by mutableStateOf<Disable?>(null)
     private var backgroundSince: Long? = null
     private var state by mutableStateOf(Lifecycle.State.CREATED)
     private var authorized by mutableStateOf(false)
@@ -28,7 +32,7 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
     internal var skipNextPrompt = false
 
     val needsAuthentication get() = enabled == true && !authorized
-    val awaitingDisable get() = localToggle?.appLockEnabled == false
+    val awaitingDisable get() = disable != null && enabled == true
     val resumed get() = state == Lifecycle.State.RESUMED
     val covered get() = enabled == null || needsAuthentication || enabled == true && !resumed
 
@@ -37,13 +41,16 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
         // An initially open session can enable the lock without covering the settings switch.
         // A transient disable or wipe must never grant authorization to an already locked task.
         if (policy == null) authorized = !settings.appLockEnabled
-        // Only this task's authenticated disable followed by the matching re-enable can
-        // keep Settings open. A skipped generation or any other policy ends the sequence.
-        val matches = localToggle?.sameAppLockAs(settings) == true
-        if (matches && settings.appLockEnabled) authorized = true
-        localToggle = if (matches && !settings.appLockEnabled) {
-            settings.withNewAppLock(true, settings.appLockGraceSeconds)
-        } else null
+        // The observer can see the disabled policy before the save returns. A wipe can
+        // emit that exact policy too, so require both observation and our own commit.
+        val attempt = disable
+        if (attempt != null && !attempt.target.sameAppLockAs(settings)) {
+            val target = attempt.target
+            if (attempt.committed && policy?.sameAppLockAs(target) == true &&
+                target.withNewAppLock(true, target.appLockGraceSeconds).sameAppLockAs(settings)
+            ) authorized = true
+            disable = null
+        }
         verification?.cancel()
         successBeforeResume = false
         policy = settings
@@ -73,7 +80,7 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
     fun stop(changingConfigurations: Boolean) {
         state = Lifecycle.State.CREATED
         if (changingConfigurations) return
-        localToggle = null
+        disable = null
         verification?.cancel()
         successBeforeResume = false
         if (backgroundSince == null) backgroundSince = now()
@@ -82,17 +89,23 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
     fun disablePolicy(): AppSettings? = policy?.takeIf { it.appLockEnabled && !covered && pending == null }
 
     /** A credential may return before resume. It does not itself unlock the current policy. */
-    fun confirmDisable(expected: AppSettings): Boolean {
+    suspend fun confirmDisable(expected: AppSettings, write: suspend () -> Boolean): Boolean {
         if (!state.isAtLeast(Lifecycle.State.STARTED) || policy?.sameAppLockAs(expected) != true) return false
-        localToggle = expected.withNewAppLock(false, expected.appLockGraceSeconds)
-        return true
+        val attempt = Disable(expected.withNewAppLock(false, expected.appLockGraceSeconds))
+        disable = attempt
+        try {
+            attempt.committed = write()
+            return true
+        } finally {
+            if (!attempt.committed && disable === attempt) disable = null
+        }
     }
 
     /** Capture the issuing generation in the retained callback, never in the recreated host. */
     fun unlockCallback(settings: SettingsRepository): ((Boolean) -> Unit)? {
         val expected = policy ?: return null
         if (!needsAuthentication || pending != null || verification?.isActive == true) return null
-        localToggle = null
+        disable = null
         return { success ->
             if (success && canAccept(expected)) {
                 // The activity's observer may still be catching up, especially after rotation.

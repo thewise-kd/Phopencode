@@ -10,6 +10,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators
 import androidx.biometric.registerForAuthenticationResult
 import io.github.thewisekd.phopencode.R
+import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.AppLockAuthentication
 import kotlinx.coroutines.CompletableDeferred
@@ -98,14 +99,17 @@ internal class BiometricAuthenticator(
 
     override fun canAuthenticate() = factory.canAuthenticate(context)
 
-    override suspend fun authenticateToDisable(): Boolean = withContext(Dispatchers.Main.immediate) {
+    override suspend fun authenticateToDisable(
+        expected: AppSettings,
+        write: suspend () -> Boolean,
+    ): Boolean = withContext(Dispatchers.Main.immediate) {
         val host = active ?: return@withContext false
         val lock = host.controller
-        val expected = lock.disablePolicy() ?: return@withContext false
+        if (lock.disablePolicy()?.sameAppLockAs(expected) != true) return@withContext false
         val result = CompletableDeferred<Boolean>()
         host.launch(R.string.app_lock_disable) { result.complete(it) }
         try {
-            result.await() && (active == null || active?.controller === lock) && lock.confirmDisable(expected)
+            result.await() && (active == null || active?.controller === lock) && lock.confirmDisable(expected, write)
         } finally {
             // Keep the slot reserved until the terminal result. A cancelled request on API <29
             // may still return from a credential Activity, and must not complete a new request.

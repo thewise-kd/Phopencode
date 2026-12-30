@@ -167,7 +167,7 @@ class MainActivity : ComponentActivity() {
                     if (lock.covered) {
                         LockOverlay(lock.needsAuthentication, host::unlock)
                         SideEffect { content.visibility = View.VISIBLE }
-                        LaunchedEffect(lock.needsAuthentication, lock.resumed) {
+                        LaunchedEffect(lock.needsAuthentication, lock.resumed, lock.awaitingDisable) {
                             if (lock.resumed && lock.needsAuthentication) {
                                 if (!lock.skipNextPrompt && !lock.awaitingDisable) host.unlock()
                                 lock.skipNextPrompt = false

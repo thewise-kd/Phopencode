@@ -148,7 +148,7 @@ class SettingsModuleTest {
     fun `the app supplies device authentication and a cancelled prompt leaves the lock on`() = runBlocking {
         val koin = koin(object : AppLockAuthentication {
             override fun canAuthenticate() = true
-            override suspend fun authenticateToDisable() = false
+            override suspend fun authenticateToDisable(expected: AppSettings, write: suspend () -> Boolean) = false
         })
         val presenter = koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, screenScope) }
         withTimeout(5_000) {
