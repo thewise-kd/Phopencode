@@ -16,6 +16,7 @@ import io.github.thewisekd.phopencode.core.navigation.PendingImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assume.assumeFalse
@@ -35,6 +36,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -159,6 +161,81 @@ class ImageAttachmentReaderTest {
     }
 
     @Test
+    fun `deadline and cancellation abandon even reads surviving close and bound late workers`() = runBlocking {
+        val timedOut = ProxyStream()
+        val cancelled = ProxyStream()
+        val opens = AtomicInteger()
+        provide("image/png") {
+            when (opens.incrementAndGet()) {
+                1 -> timedOut
+                2 -> cancelled
+                else -> throw AssertionError("provider opened while both workers were stalled")
+            }
+        }
+        val timed = ImageAttachmentReader(resolver, readTimeoutMillis = 1_000) { _, _ -> openStream() }
+        try {
+            val first = async { timed.read(uri) }
+            withTimeout(5_000) {
+                timedOut.reading.await()
+                timedOut.closed.await()
+                assertNull(first.await())
+            }
+
+            val second = async { reader.read(uri) }
+            withTimeout(5_000) {
+                cancelled.reading.await()
+                second.cancel()
+                cancelled.closed.await()
+                second.join()
+                assertTrue(second.isCancelled)
+                // A retry cannot queue behind or add to abandoned workers.
+                assertNull(reader.read(uri))
+            }
+            assertEquals(2, opens.get())
+            assertEquals(42, timedOut.buffer[0].toInt())
+            assertEquals(42, cancelled.buffer[0].toInt())
+        } finally {
+            timedOut.release.complete(Unit)
+            cancelled.release.complete(Unit)
+        }
+        for (stream in listOf(timedOut, cancelled)) {
+            withTimeout(5_000) { stream.returning.await() }
+            awaitWipe(stream.buffer)
+        }
+        provide("image/png") { picture().inputStream() }
+        assertNotNull(reader.read(uri)).close()
+    }
+
+    // Like an in-flight proxy FD read, closing the descriptor does not stop the provider
+    // from writing into the supplied buffer much later.
+    private class ProxyStream : InputStream() {
+        val reading = CompletableDeferred<Unit>()
+        val closed = CompletableDeferred<Unit>()
+        val release = CompletableFuture<Unit>()
+        val returning = CompletableDeferred<Unit>()
+        lateinit var buffer: ByteArray
+
+        override fun read(): Int = error("expected a bulk read")
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            buffer = b
+            b[off] = 42
+            reading.complete(Unit)
+            release.join()
+            b[off + 1] = 43
+            returning.complete(Unit)
+            return 2
+        }
+
+        override fun close() { closed.complete(Unit) }
+    }
+
+    private suspend fun awaitWipe(buffer: ByteArray) {
+        withTimeout(5_000) {
+            while (buffer.any { it != 0.toByte() }) delay(10)
+        }
+    }
+
+    @Test
     fun `cancellation closes the stalled pipe while its writer stays open`() = runBlocking {
         withStalledPipe { pipe ->
             val task = async { reader.read(uri) }
@@ -193,8 +270,9 @@ class ImageAttachmentReaderTest {
             StalledPipe(readEnd).use { pipe ->
                 provide("image/png") { pipe }
                 checkRead(pipe)
+                pipe.closed.get(5, TimeUnit.SECONDS)
                 assertFalse(descriptor.valid())
-                assertTrue(pipe.buffer.all { it == 0.toByte() })
+                awaitWipe(pipe.buffer)
             }
         }
     }
@@ -203,7 +281,7 @@ class ImageAttachmentReaderTest {
         FilterInputStream(ParcelFileDescriptor.AutoCloseInputStream(readEnd)) {
         val reading = CompletableDeferred<Unit>()
         lateinit var buffer: ByteArray
-        private val closed = CompletableFuture<Unit>()
+        val closed = CompletableFuture<Unit>()
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             val count = super.read(b, off, len)

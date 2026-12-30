@@ -11,8 +11,11 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.CancellationSignal
 import io.github.thewisekd.phopencode.core.navigation.PendingImage
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -21,12 +24,21 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import kotlin.coroutines.CoroutineContext
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 
 private const val MAX_EDGE = 2048
-private val providerOpens = Dispatchers.IO.limitedParallelism(2)
+private val providerSlots = Semaphore(2)
+private val providerIo = Dispatchers.IO.asExecutor()
+
+private class ImageInput(val type: String) {
+    val buffer = ByteArray(PendingImage.MAX_BYTES + 1)
+    var length = 0
+    fun wipe() = buffer.fill(0)
+}
 
 /** Converts a picker grant to pixels only. Neither the provider's name nor its metadata is sent. */
 internal class ImageAttachmentReader(
@@ -49,21 +61,17 @@ internal class ImageAttachmentReader(
         try {
             withContext(Dispatchers.IO) {
                 if (uri.scheme != ContentResolver.SCHEME_CONTENT) return@withContext
-                var buffer: ByteArray? = null
+                var input: ImageInput? = null
                 try {
-                    // Only our deadline is a rejection; cancellation of the chat still propagates.
-                    val (type, length) = withTimeoutOrNull(readTimeoutMillis) {
-                        val (type, stream) = open(uri) ?: return@withTimeoutOrNull null
-                        stream.use {
-                            val bytes = ByteArray(PendingImage.MAX_BYTES + 1)
-                            buffer = bytes
-                            type to it.readBounded(bytes)
-                        }
+                    // Keep ownership even if timeout wins just after delivery. Only our
+                    // deadline is a rejection; cancellation of the chat still propagates.
+                    val source = withTimeoutOrNull(readTimeoutMillis) {
+                        load(uri).also { input = it }
                     } ?: return@withContext
-                    if (length !in 1..PendingImage.MAX_BYTES) return@withContext
-                    pending = transcode(checkNotNull(buffer), length, type)
+                    if (source.length !in 1..PendingImage.MAX_BYTES) return@withContext
+                    pending = transcode(source.buffer, source.length, source.type)
                 } finally {
-                    buffer?.fill(0)
+                    input?.wipe()
                 }
             }
             currentCoroutineContext().ensureActive()
@@ -79,42 +87,78 @@ internal class ImageAttachmentReader(
         }
     }
 
-    // Provider IPC (including getType) can ignore cancellation. Bound abandoned opens and
-    // close any late result without retaining an image buffer or waiting for the provider.
-    private suspend fun open(uri: Uri): Pair<String, InputStream>? = suspendCancellableCoroutine { waiting ->
+    // A provider can ignore both cancellation and descriptor close. Slots belong to
+    // workers, not waiters: never queue retries behind abandoned reads.
+    private suspend fun load(uri: Uri): ImageInput? = suspendCancellableCoroutine { waiting ->
+        if (!providerSlots.tryAcquire()) {
+            waiting.resume(null)
+            return@suspendCancellableCoroutine
+        }
         val signal = CancellationSignal()
+        val stream = AtomicReference<InputStream?>()
+        val recipient = AtomicReference<CancellableContinuation<ImageInput?>?>(waiting)
+        val cleanup = CompletableDeferred<Unit>()
         waiting.invokeOnCancellation {
-            Dispatchers.IO.dispatch(waiting.context) { runCatching { signal.cancel() } }
-        }
-        providerOpens.dispatch(waiting.context) {
-            if (!waiting.isActive) return@dispatch
-            val result = try {
-                val type = resolver.getType(uri)
-                if (waiting.isActive && (type == "image/jpeg" || type == "image/png" || type == "image/webp")) {
-                    openStream(uri, signal)?.let { type to it }
-                } else null
-            } catch (failure: Throwable) {
-                waiting.resumeWithException(failure)
-                return@dispatch
+            // Drop the chat continuation even if the worker never returns.
+            if (recipient.getAndSet(null) == null) return@invokeOnCancellation
+            providerIo.execute {
+                runCatching { stream.getAndSet(null)?.close() ?: signal.cancel() }
+                cleanup.complete(Unit)
             }
-            waiting.resume(result) { _, late, _ -> runCatching { late?.second?.close() } }
+        }
+        providerIo.execute {
+            val result = runCatching {
+                readProvider(uri, signal, stream) { recipient.get() != null }
+            }
+            val target = recipient.getAndSet(null)
+            if (target == null) {
+                result.getOrNull()?.wipe()
+                // Close or cancellation IPC can itself block. Count both against
+                // the same slot without making either worker wait for the other.
+                cleanup.invokeOnCompletion { providerSlots.release() }
+                return@execute
+            }
+            providerSlots.release()
+            // Cancellation may still win between resume and dispatch to the caller.
+            result.fold(
+                onSuccess = { target.resume(it) { _, late, _ -> late?.wipe() } },
+                onFailure = { target.resumeWithException(it) },
+            )
+        }
+    }
+
+    private fun readProvider(
+        uri: Uri,
+        signal: CancellationSignal,
+        stream: AtomicReference<InputStream?>,
+        active: () -> Boolean,
+    ): ImageInput? {
+        if (!active()) return null
+        val type = resolver.getType(uri) ?: return null
+        if (type != "image/jpeg" && type != "image/png" && type != "image/webp") return null
+        if (!active()) return null
+        val opened = openStream(uri, signal) ?: return null
+        stream.set(opened)
+        var input: ImageInput? = null
+        try {
+            try {
+                if (!active()) return null
+                input = ImageInput(type)
+                input.length = opened.readBounded(input.buffer, active)
+            } finally {
+                stream.getAndSet(null)?.close()
+            }
+            return input
+        } catch (failure: Throwable) {
+            input?.wipe()
+            throw failure
         }
     }
 }
 
-private suspend fun InputStream.readBounded(buffer: ByteArray): Int = suspendCancellableCoroutine { reading ->
-    // A native pipe read may ignore Thread.interrupt(). Close from outside the blocked
-    // worker, but keep the worker responsible for wiping the buffer after read returns.
-    reading.invokeOnCancellation {
-        Dispatchers.IO.dispatch(reading.context) { runCatching { close() } }
-    }
-    if (reading.isActive) reading.resumeWith(runCatching { readBounded(buffer, reading.context) })
-}
-
-private fun InputStream.readBounded(buffer: ByteArray, context: CoroutineContext): Int {
+private fun InputStream.readBounded(buffer: ByteArray, active: () -> Boolean): Int {
     var count = 0
-    while (count < buffer.size) {
-        context.ensureActive()
+    while (count < buffer.size && active()) {
         val read = read(buffer, count, minOf(DEFAULT_BUFFER_SIZE, buffer.size - count))
         if (read == -1) break
         if (read <= 0) return 0
