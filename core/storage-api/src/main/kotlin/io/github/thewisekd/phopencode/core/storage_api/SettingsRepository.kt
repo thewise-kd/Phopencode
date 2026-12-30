@@ -3,8 +3,9 @@ package io.github.thewisekd.phopencode.core.storage_api
 import kotlinx.coroutines.flow.Flow
 import java.io.IOException
 
-/** A wipe failed elsewhere but the preferences were durably reset. The whole wipe still needs retrying. */
-class SettingsClearedException(cause: IOException) : IOException("Preferences cleared, data deletion incomplete", cause)
+/** Ordinary preferences were reset. [appLockCleared] says whether the separate lock policy reset also committed. */
+class SettingsClearedException(cause: IOException, val appLockCleared: Boolean = true) :
+    IOException("Preferences cleared, data deletion incomplete", cause)
 
 enum class AppLanguage { SYSTEM, TURKISH, ENGLISH }
 

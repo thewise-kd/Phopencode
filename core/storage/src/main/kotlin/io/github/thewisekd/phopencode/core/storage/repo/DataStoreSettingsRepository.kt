@@ -20,13 +20,21 @@ import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private val LANGUAGE = stringPreferencesKey("language")
 private val THEME = stringPreferencesKey("theme")
@@ -68,6 +76,12 @@ internal class DataStoreSettingsRepository(
     private val keyIndex: DataStoreSshKeyIndex,
     private val recentFolders: DataStoreRecentFoldersStore,
 ) : SettingsRepository {
+    private val resetMutex = Mutex()
+
+    // Null pauses publication across the two writes. Always restart both subscriptions with a
+    // fresh token, even when a slow collector misses the pause or the second write failed.
+    private val readEpoch = MutableStateFlow<Any?>(Any())
+
     /**
      * A settings file that cannot be read gives the defaults, so the app still starts, and is read
      * again after [READ_RETRY_DELAY], so the observer still gets later changes. Other errors and
@@ -77,13 +91,17 @@ internal class DataStoreSettingsRepository(
 
     override fun observeForAppLock(): Flow<AppSettings> = readSettings(allowFallback = false)
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun readSettings(allowFallback: Boolean): Flow<AppSettings> = flow {
         // Only a first read needs fallback defaults. A transient failure must not replace a
         // language (or other preference) already known to this collector.
         var loaded = false
-        emitAll(store.data.combine(policy.data) { preferences, lock ->
-            preferences.toSettings(lock).also { loaded = true }
-        }.retryWhen { cause, _ ->
+        emitAll(readEpoch.flatMapLatest { epoch ->
+            if (epoch == null) return@flatMapLatest emptyFlow()
+            store.data.combine(policy.data) { preferences, lock -> preferences.toSettings(lock) }
+                // The old subscriptions may still be running until flatMapLatest gets scheduled.
+                .filter { readEpoch.value === epoch }
+        }.onEach { loaded = true }.retryWhen { cause, _ ->
             if (cause !is IOException) return@retryWhen false
             if (allowFallback && !loaded) emit(AppSettings())
             delay(READ_RETRY_DELAY)
@@ -135,6 +153,7 @@ internal class DataStoreSettingsRepository(
      */
     override suspend fun deleteAllData() {
         var settingsCleared = false
+        var appLockCleared = false
         val parts: List<suspend () -> Unit> = listOf(
             { secrets.deleteAll() },
             { profiles.clear() },
@@ -142,9 +161,17 @@ internal class DataStoreSettingsRepository(
             { keyIndex.clear() },
             { recentFolders.clear() },
             {
-                store.edit { it.clear() }
-                settingsCleared = true
-                policy.updateData { it.cleared() }
+                resetMutex.withLock {
+                    readEpoch.value = null
+                    try {
+                        store.edit { it.clear() }
+                        settingsCleared = true
+                        policy.updateData { it.cleared() }
+                        appLockCleared = true
+                    } finally {
+                        readEpoch.value = Any()
+                    }
+                }
             },
         )
         var failure: Exception? = null
@@ -159,7 +186,7 @@ internal class DataStoreSettingsRepository(
         }
         failure?.let {
             val error = it as? IOException ?: IOException("Could not delete all data", it)
-            throw if (settingsCleared) SettingsClearedException(error) else error
+            throw if (settingsCleared) SettingsClearedException(error, appLockCleared) else error
         }
     }
 }

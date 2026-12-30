@@ -49,6 +49,7 @@ class DefaultPreferencesPresenterTest {
         var observed = 0
         var saveFailure: Throwable? = null
         var deleteFailure: Throwable? = null
+        var policyResetFailure: IOException? = null
         var saveGate: CompletableDeferred<Unit>? = null
         var deleteGate: CompletableDeferred<Unit>? = null
 
@@ -111,6 +112,11 @@ class DefaultPreferencesPresenterTest {
             calls += "deleteAllData"
             deleteGate?.await()
             deleteFailure?.let { throw it }
+            policyResetFailure?.let { failure ->
+                stored.update { it.copy(language = AppLanguage.SYSTEM, theme = ThemePreference.SYSTEM) }
+                deleteReturnGate?.await()
+                throw SettingsClearedException(failure, appLockCleared = false)
+            }
             stored.update { it.cleared() }
             deleteReturnGate?.await()
         }
@@ -758,6 +764,33 @@ class DefaultPreferencesPresenterTest {
         assertEquals(listOf("disconnect", "deleteAllData"), calls)
         assertEquals(1, settings.observed)
         assertEquals(PreferencesError.DeleteFailed, presenter.state.value.error)
+    }
+
+    @Test
+    fun `a failed policy reset keeps the confirmed lock editable without reopening settings`() = runTest {
+        val locked = AppSettings(language = AppLanguage.TURKISH, theme = ThemePreference.DARK).withNewAppLock(true, 60)
+        val settings = FakeSettings(locked)
+        val (presenter, events) = loaded(settings)
+        val gate = CompletableDeferred<Unit>()
+        settings.deleteReturnGate = gate
+        settings.policyResetFailure = IOException("lock file unavailable")
+        presenter.onIntent(PreferencesIntent.RequestDelete)
+        presenter.onIntent(PreferencesIntent.ConfirmDelete)
+        runCurrent()
+        assertEquals(ThemePreference.SYSTEM, presenter.state.value.theme)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(PreferencesError.DeleteFailed, presenter.state.value.error)
+        assertTrue(events.isEmpty())
+        assertEquals("apply(SYSTEM)", calls.last())
+        assertTrue(presenter.state.value.appLockEnabled)
+        auth.success = true
+        presenter.onIntent(PreferencesIntent.SetAppLock(false))
+        runCurrent()
+        assertTrue("prompt" in calls)
+        assertFalse(settings.stored.value.appLockEnabled)
+        assertEquals(locked.appLockGeneration + 1, settings.stored.value.appLockGeneration)
+        assertNull(presenter.state.value.error)
     }
 
     @Test

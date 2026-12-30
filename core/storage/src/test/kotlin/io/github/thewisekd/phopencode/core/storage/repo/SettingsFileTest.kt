@@ -14,9 +14,12 @@ import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.testing.storage.FakeSecretStore
 import java.io.IOException
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -47,10 +50,13 @@ class SettingsFileTest {
         stores.close()
     }
 
-    private fun repository(opened: TestStores.Opened<Preferences>): SettingsRepository =
+    private fun repository(
+        opened: TestStores.Opened<Preferences>,
+        policy: DataStore<AppSettings> = stores.policy(opened),
+    ): SettingsRepository =
         DataStoreSettingsRepository(
             opened.store,
-            stores.policy(opened),
+            policy,
             FakeSecretStore(),
             DataStoreProfileRepository(stores.profiles().store),
             DataStoreKnownHostsStore(stores.knownHosts().store),
@@ -244,6 +250,59 @@ class SettingsFileTest {
     }
 
     @Test
+    fun `existing and new observers wait for the policy reset before publishing a wipe`() = runTest {
+        val opened = stores.settings()
+        val policy = stores.policy(opened)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val gated = object : DataStore<AppSettings> by policy {
+            override suspend fun updateData(transform: suspend (t: AppSettings) -> AppSettings): AppSettings {
+                entered.complete(Unit)
+                release.await()
+                return policy.updateData(transform)
+            }
+        }
+        val locked = policy.updateData { it.withNewAppLock(true, 60) }
+        val repository = repository(opened, gated)
+        repository.setTheme(ThemePreference.DARK)
+        repository.observe().test {
+            assertEquals(locked.copy(theme = ThemePreference.DARK), awaitItem())
+            val wipe = async { repository.deleteAllData() }
+            entered.await()
+            val newObserver = async { repository.observeForAppLock().first() }
+            runCurrent()
+            try {
+                expectNoEvents()
+                assertFalse(newObserver.isCompleted)
+            } finally {
+                release.complete(Unit)
+            }
+            wipe.await()
+            assertEquals(locked.cleared(), awaitItem())
+            assertEquals(locked.cleared(), newObserver.await())
+        }
+    }
+
+    @Test
+    fun `a failed policy reset reports only preferences cleared and resumes observation`() = runTest {
+        val opened = stores.settings()
+        val policy = SwitchableDataStore(stores.policy(opened))
+        val repository = repository(opened, policy)
+        repository.setAppLock(true, 60)
+        repository.setTheme(ThemePreference.DARK)
+        repository.observeForAppLock().test {
+            val locked = awaitItem()
+            policy.failing = true
+            val partial = assertFailsWith<SettingsClearedException> { repository.deleteAllData() }
+            assertFalse(partial.appLockCleared)
+            assertEquals(locked.copy(theme = ThemePreference.SYSTEM), awaitItem())
+            policy.failing = false
+            assertTrue(repository.compareAndSetAppLock(locked, true, 300))
+            assertEquals(300, awaitItem().appLockGraceSeconds)
+        }
+    }
+
+    @Test
     fun `only a confirmed settings clear reports partial wipe with preferences erased`() = runTest {
         val opened = stores.settings()
         val secrets = FakeSecretStore().apply { unavailable = true }
@@ -259,7 +318,7 @@ class SettingsFileTest {
         assertTrue(assertFailsWith<IOException> { repository.deleteAllData() } !is SettingsClearedException)
         assertEquals(AppLanguage.TURKISH, repository.observe().first().language)
         opened.store.failing = false
-        assertFailsWith<SettingsClearedException> { repository.deleteAllData() }
+        assertTrue(assertFailsWith<SettingsClearedException> { repository.deleteAllData() }.appLockCleared)
         assertEquals(AppSettings(appLockGeneration = 1), repository.observe().first())
     }
 

@@ -322,14 +322,17 @@ class DefaultPreferencesPresenter(
     private suspend fun deleteAll(order: Long) {
         val before = synchronized(lock) { checkNotNull(known) }
         var cleared = false
+        var appLockCleared = false
         val failed = failsWith {
             disconnector.disconnect()
             try {
                 settings.deleteAllData()
                 cleared = true
+                appLockCleared = true
             } catch (partial: SettingsClearedException) {
                 // An observer's defaults could be a read failure. Only the write confirms erasure.
                 cleared = true
+                appLockCleared = partial.appLockCleared
                 throw partial
             }
         }
@@ -340,7 +343,8 @@ class DefaultPreferencesPresenter(
             return
         }
         appliedOrder = maxOf(order, appliedOrder)
-        val defaults = before.cleared()
+        // A failed policy write leaves the old lock and generation valid for the next edit.
+        val defaults = if (appLockCleared) before.cleared() else AppSettings().withLockFrom(before)
         synchronized(lock) {
             edited = false
             // The reset (or a subsequent lock change) may already have reached the collector.

@@ -540,9 +540,9 @@ fun settingsRepositoryContract(newHarness: suspend () -> SettingsHarness): List<
         settings.setAppLock(false, 60)
         expectEqual(expected.withNewAppLock(false, 60), seen.next("disabled"), "settings")
         settings.setAppLock(true, 300)
-        expectEqual(ThemePreference.DARK, seen.next("enabled").theme, "lock edits preserve ordinary preferences")
-        settings.setTheme(ThemePreference.SYSTEM)
-        val locked = seen.next("theme reset")
+        val locked = seen.next("enabled")
+        expectEqual(ThemePreference.DARK, locked.theme, "lock edits preserve ordinary preferences")
+        expectEqual(true, locked.appLockEnabled, "enabled before wipe")
         settings.deleteAllData()
         expectEqual(locked.cleared(), seen.next("reset"), "settings")
         expectEqual(false, settings.compareAndSetAppLock(locked, true, 60), "stale edit after wipe")
@@ -671,7 +671,7 @@ fun settingsRepositoryContract(newHarness: suspend () -> SettingsHarness): List<
         val seen = collect(harness.settings.observe())
         seen.next("current")
         harness.settings.deleteAllData()
-        expectEqual(AppSettings(), seen.next("after deleteAllData").copy(appLockGeneration = 0), "settings")
+        expectEqual(AppSettings(appLockGeneration = 1), seen.next("after deleteAllData"), "settings")
     }
     case("deleteAllData does nothing wrong with nothing stored, and can run twice") {
         val harness = newHarness()
