@@ -67,6 +67,7 @@ private class FakeChatSession(override val sessionId: SessionId) : ChatSession {
     var connected = true
 
     var calls = 0
+    var closeAfterEnqueue = false
 
     /** Every prompt the presenter handed over, as it handed it over. */
     val sent = mutableListOf<Prompt>()
@@ -75,7 +76,9 @@ private class FakeChatSession(override val sessionId: SessionId) : ChatSession {
         override val messages: MessageApi = object : MessageApi by client.messages {
             override suspend fun prompt(sessionId: SessionId, prompt: Prompt): InboxItem {
                 sent += prompt
-                return client.messages.prompt(sessionId, prompt)
+                val item = client.messages.prompt(sessionId, prompt)
+                if (closeAfterEnqueue) throw ApiException(ApiError.Closed, requestEnqueued = true)
+                return item
             }
         }
     }
@@ -329,13 +332,27 @@ class DefaultComposerPresenterTest {
     }
 
     @Test
-    fun `closed while awaiting a prompt reply warns to check history without resending`() = runTest {
+    fun `client closed after binding but before enqueue does not warn about uncertain delivery`() = runTest {
         val (chat, presenter) = setup()
         presenter.onIntent(ComposerIntent.DraftChanged(text))
         chat.client.control.failNext(ApiError.Closed)
         presenter.onIntent(ComposerIntent.Send)
         runCurrent()
 
+        assertEquals(text, chat.sent.single().text)
+        assertTrue(chat.prompts().isEmpty())
+        assertEquals(ComposerError(ComposerAction.Send, ChatFailure.NotConnected), presenter.state.value.error)
+    }
+
+    @Test
+    fun `closed after enqueue warns to check history without resending`() = runTest {
+        val (chat, presenter) = setup()
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        chat.closeAfterEnqueue = true
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(1, chat.prompts().size)
         assertEquals(text, chat.sent.single().text)
         assertEquals(text, presenter.state.value.draft)
         assertEquals(SendFailure.Network, presenter.state.value.error?.sendFailure)
