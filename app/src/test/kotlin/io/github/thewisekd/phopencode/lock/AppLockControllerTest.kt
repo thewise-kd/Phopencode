@@ -60,6 +60,51 @@ class AppLockControllerTest {
     }
 
     @Test
+    fun `only the confirming task can carry its local disable through re-enable`() {
+        val other = AppLockController { now }
+        for (task in listOf(lock, other)) {
+            task.update(enabled)
+            task.resume()
+            task.result(enabled, true)
+            task.stop(changingConfigurations = false)
+            task.start()
+        }
+        assertTrue(lock.confirmDisable(enabled))
+        val disabled = enabled.withNewAppLock(false, 0)
+        for (task in listOf(lock, other)) {
+            task.resume()
+            assertTrue(task.covered)
+            task.update(disabled)
+            task.update(disabled.withNewAppLock(true, 0))
+        }
+        assertFalse(lock.covered)
+        assertTrue(other.covered)
+    }
+
+    @Test
+    fun `a stale disable result or another stop cannot carry authorization into a new policy`() {
+        lock.update(enabled)
+        lock.resume()
+        lock.result(enabled, true)
+        lock.stop(changingConfigurations = false)
+        assertFalse(lock.confirmDisable(enabled))
+        lock.start()
+        val changed = enabled.withNewAppLock(true, 0)
+        lock.update(changed)
+        assertFalse(lock.confirmDisable(enabled))
+        lock.resume()
+        assertTrue(lock.covered)
+        lock.result(changed, true)
+        assertTrue(lock.confirmDisable(changed))
+        lock.stop(changingConfigurations = false)
+        lock.resume()
+        val disabled = changed.withNewAppLock(false, 0)
+        lock.update(disabled)
+        lock.update(disabled.withNewAppLock(true, 0))
+        assertTrue(lock.covered)
+    }
+
+    @Test
     fun `a started credential cannot survive a policy replacement before resume`() {
         lock.update(enabled)
         lock.resume()

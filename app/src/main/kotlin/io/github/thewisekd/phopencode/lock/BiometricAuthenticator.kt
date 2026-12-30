@@ -101,11 +101,11 @@ internal class BiometricAuthenticator(
     override suspend fun authenticateToDisable(): Boolean = withContext(Dispatchers.Main.immediate) {
         val host = active ?: return@withContext false
         val lock = host.controller
-        if (lock.covered || lock.pending != null) return@withContext false
+        val expected = lock.disablePolicy() ?: return@withContext false
         val result = CompletableDeferred<Boolean>()
         host.launch(R.string.app_lock_disable) { result.complete(it) }
         try {
-            result.await()
+            result.await() && (active == null || active?.controller === lock) && lock.confirmDisable(expected)
         } finally {
             // Keep the slot reserved until the terminal result. A cancelled request on API <29
             // may still return from a credential Activity, and must not complete a new request.

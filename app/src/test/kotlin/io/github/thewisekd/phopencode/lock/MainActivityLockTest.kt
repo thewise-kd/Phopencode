@@ -13,6 +13,8 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -44,6 +46,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import org.junit.Rule
 import org.junit.Test
@@ -271,6 +274,36 @@ class MainActivityLockTest {
             assertEquals(2, prompts.size)
             scenario.onActivity { prompts.last()(true) }
             compose.onNodeWithText("Unfinished draft").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun `a local disable committed after credential return allows re-enabling until the next return`() {
+        val commit = CompletableDeferred<Unit>()
+        install(object : SettingsRepository by enabled {
+            override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
+                if (!enabled) commit.await()
+                return this@MainActivityLockTest.enabled.compareAndSetAppLock(expected, enabled, graceSeconds)
+            }
+        })
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            unlockToServerList(scenario)
+            scenario.onActivity { assertNotNull(it.navController).navigate(SettingsRoute.Preferences) }
+            val tag = "settings:prefs:app-lock"
+            awaitNode(tag).performScrollTo().assertIsOn().performClick()
+            compose.waitForIdle()
+            assertEquals(2, prompts.size)
+            scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.STARTED)
+            scenario.onActivity { prompts.last()(true) }
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            checkLock("Unlock")
+            commit.complete(Unit)
+            awaitNode(tag).performScrollTo().assertIsOff().performClick()
+            compose.onNodeWithTag(tag).assertIsOn().assertIsDisplayed()
+            assertEquals(2, prompts.size)
+            scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+            checkLock("Unlock")
+            assertEquals(3, prompts.size)
         }
     }
 

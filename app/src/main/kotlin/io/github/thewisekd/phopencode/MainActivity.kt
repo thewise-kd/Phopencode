@@ -169,7 +169,7 @@ class MainActivity : ComponentActivity() {
                         SideEffect { content.visibility = View.VISIBLE }
                         LaunchedEffect(lock.needsAuthentication, lock.resumed) {
                             if (lock.resumed && lock.needsAuthentication) {
-                                if (!lock.skipNextPrompt) host.unlock()
+                                if (!lock.skipNextPrompt && !lock.awaitingDisable) host.unlock()
                                 lock.skipNextPrompt = false
                             }
                         }
