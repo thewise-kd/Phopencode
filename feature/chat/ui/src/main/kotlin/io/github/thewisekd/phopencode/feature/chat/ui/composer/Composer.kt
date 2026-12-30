@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -93,11 +94,12 @@ private const val DISABLED_ALPHA = 0.38f
  * enabled by [ComposerState.canSend], so a prompt typed while running is sent with the chosen
  * delivery rather than stopping the work. It is an icon, named for a screen reader. Sending and
  * stopping are still messages, not core/ui's `Loading`: its spinner never stops, and the app's
- * ActivityScenario tests would never come to rest. An error shows above the card with a dismiss
- * button; a failed send keeps the draft, as the presenter keeps it.
+ * ActivityScenario tests would never come to rest. A dismissible error shows above the card or
+ * inside its scrolling area on short windows; a failed send keeps the draft.
  *
  * The field grows with the draft up to [COMPOSER_MAX_LINES] lines, then scrolls inside, so the
- * timeline keeps its room; when even that does not fit, the field gives way first. The chat places the composer under the timeline inside the screen's
+ * timeline keeps its room. When that does not fit, everything above the action row can scroll.
+ * The chat places the composer under the timeline inside the screen's
  * insets, keyboard included (`ChatScreen` applies `safeDrawingPadding`), so the composer applies no
  * insets of its own: it would pad twice.
  *
@@ -111,53 +113,43 @@ fun Composer(
     controls: @Composable RowScope.() -> Unit = {},
 ) {
     val spacing = PhopencodeTheme.spacing
-    Column(
-        modifier = modifier.padding(horizontal = spacing.md, vertical = spacing.sm),
-        verticalArrangement = Arrangement.spacedBy(spacing.sm),
-    ) {
-        val attachmentError = state.attachmentError
-        if (attachmentError != null) {
-            ErrorBanner(
-                message = when (attachmentError) {
-                    AttachmentError.Image -> stringResource(R.string.chat_composer_image_rejected)
-                    AttachmentError.Limit -> stringResource(R.string.chat_composer_image_limit, Prompt.MAX_IMAGES)
-                    AttachmentError.File -> stringResource(R.string.chat_composer_file_rejected)
-                },
-                onDismiss = { onIntent(ComposerIntent.DismissError) },
-            )
-        } else state.error?.let { error ->
-            ErrorBanner(
-                message = stringResource(
-                    R.string.chat_composer_error,
-                    stringResource(if (error.imagesRemoved) R.string.chat_composer_images_removed else error.action.failedRes()),
-                    stringResource(error.reason.reasonRes()),
-                ),
-                onDismiss = { onIntent(ComposerIntent.DismissError) },
-            )
-        }
-        Surface(
-            modifier = Modifier.fillMaxWidth().testTag(COMPOSER_CARD_TAG),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    BoxWithConstraints(modifier) {
+        val bounded = constraints.hasBoundedHeight
+        val compact = maxHeight < (spacing.touchTarget + spacing.sm + spacing.xs) * 2
+        // An error above the card needs room for its message and dismiss button as well as
+        // the two composer rows. Otherwise let it scroll with the rest of the content.
+        val scrollError = maxHeight < spacing.touchTarget * 4
+        Column(
+            modifier = Modifier.padding(horizontal = spacing.md, vertical = if (compact) 0.dp else spacing.sm),
+            verticalArrangement = Arrangement.spacedBy(spacing.sm),
         ) {
-            BoxWithConstraints {
-                // Under a bounded height, as in the chat, the field is measured last: on a short
-                // window it gives way, so the button stays whole. Unbounded, it takes its own height.
-                val bounded = constraints.hasBoundedHeight
-                Column(Modifier.padding(vertical = spacing.xs)) {
-                    if (state.running) {
-                        DeliveryChoice(state, onIntent)
-                    }
-                    when {
-                        state.sending -> StillProgress(stringResource(R.string.chat_composer_sending))
-                        state.stopping -> StillProgress(stringResource(R.string.chat_composer_stopping))
-                        state.readingImage -> StillProgress(stringResource(R.string.chat_composer_reading_image))
-                    }
-                    if (state.images.isNotEmpty()) ImageChips(state, onIntent)
-                    // TextField may save internal editing state. Drafts, including handoff text,
-                    // belong only to the back stack entry's in-memory presenter.
-                    CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-                        Field(state, onIntent, if (bounded) Modifier.weight(1f, fill = false) else Modifier)
+            if (!scrollError) ComposerError(state, onIntent)
+            Surface(
+                modifier = Modifier.fillMaxWidth().testTag(COMPOSER_CARD_TAG),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Column(Modifier.padding(vertical = if (compact) 0.dp else spacing.xs)) {
+                    // Measure Send first. An unbounded parent already handles scrolling.
+                    val content = if (bounded) {
+                        // Show new inline errors even if the user scrolled down to the field.
+                        val scroll = key(scrollError, state.attachmentError, state.error) { rememberScrollState() }
+                        Modifier.weight(1f, fill = false).verticalScroll(scroll)
+                    } else Modifier
+                    Column(content) {
+                        if (scrollError) ComposerError(state, onIntent)
+                        if (state.running) DeliveryChoice(state, onIntent)
+                        when {
+                            state.sending -> StillProgress(stringResource(R.string.chat_composer_sending))
+                            state.stopping -> StillProgress(stringResource(R.string.chat_composer_stopping))
+                            state.readingImage -> StillProgress(stringResource(R.string.chat_composer_reading_image))
+                        }
+                        if (state.images.isNotEmpty()) ImageChips(state, onIntent)
+                        // TextField may save internal editing state. Drafts, including handoff text,
+                        // belong only to the back stack entry's in-memory presenter.
+                        CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                            Field(state, onIntent)
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(start = spacing.sm, end = spacing.xs),
@@ -177,6 +169,30 @@ fun Composer(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ComposerError(state: ComposerState, onIntent: (ComposerIntent) -> Unit) {
+    val attachmentError = state.attachmentError
+    if (attachmentError != null) {
+        ErrorBanner(
+            message = when (attachmentError) {
+                AttachmentError.Image -> stringResource(R.string.chat_composer_image_rejected)
+                AttachmentError.Limit -> stringResource(R.string.chat_composer_image_limit, Prompt.MAX_IMAGES)
+                AttachmentError.File -> stringResource(R.string.chat_composer_file_rejected)
+            },
+            onDismiss = { onIntent(ComposerIntent.DismissError) },
+        )
+    } else state.error?.let { error ->
+        ErrorBanner(
+            message = stringResource(
+                R.string.chat_composer_error,
+                stringResource(if (error.imagesRemoved) R.string.chat_composer_images_removed else error.action.failedRes()),
+                stringResource(error.reason.reasonRes()),
+            ),
+            onDismiss = { onIntent(ComposerIntent.DismissError) },
+        )
     }
 }
 
@@ -231,12 +247,12 @@ private fun thumbnail(image: PendingImage): ImageBitmap? {
 
 /** The field: filled, on the card's color, with no label and a hint while empty. */
 @Composable
-private fun Field(state: ComposerState, onIntent: (ComposerIntent) -> Unit, modifier: Modifier) {
+private fun Field(state: ComposerState, onIntent: (ComposerIntent) -> Unit) {
     val clear = Color.Transparent
     TextField(
         value = state.draft,
         onValueChange = { onIntent(ComposerIntent.DraftChanged(it)) },
-        modifier = modifier.fillMaxWidth().testTag(COMPOSER_FIELD_TAG),
+        modifier = Modifier.fillMaxWidth().testTag(COMPOSER_FIELD_TAG),
         enabled = state.enabled && !state.sending,
         placeholder = { Text(stringResource(R.string.chat_composer_field_hint)) },
         minLines = 1,

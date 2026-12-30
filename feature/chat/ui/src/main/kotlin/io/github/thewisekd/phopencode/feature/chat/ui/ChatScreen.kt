@@ -134,9 +134,8 @@ object ChatSlotTags {
  * - the command palette and the attachment chips;
  * - the composer, with the agent and model switcher's chips in its card.
  *
- * On a short window, as in landscape or with the keyboard open, the pending cards give way first,
- * so the timeline keeps [timelineMinHeight] and the composer stays whole: see
- * [ChatColumn].
+ * On a short window, as in landscape or with the keyboard open, the pending cards and composer
+ * content can scroll separately to leave room for the timeline: see [ChatColumn].
  *
  * When [StatusState.blocksChat] holds, as for a session the active server does not have, the
  * status takes the place of the others.
@@ -496,10 +495,9 @@ private val TIMELINE_MIN_HEIGHT: Dp = 120.dp
  * The chat's column: [top], [timeline], [interactions] and [bottom], stacked in that order, each
  * child of [top] and [bottom] at its own height and the timeline filling what is left.
  *
- * Height goes first to [bottom], from its last child up, so the composer stays whole; then to
- * [top]. The interactions get at most half the window, and never so much that the
- * timeline falls under [timelineMinHeight]; beyond that they scroll in their own area. On a tall
- * window that floor never binds, so this is a plain column with the interactions capped at half.
+ * Measure the composer first. With pending cards, leave space for the bar, [timelineMinHeight]
+ * and a row to scroll the cards. If a banner or additional controls eat into that space, share
+ * what remains between the timeline and cards. On a tall window the cards get up to half.
  */
 @Composable
 private fun ChatColumn(
@@ -508,21 +506,30 @@ private fun ChatColumn(
     interactions: @Composable () -> Unit,
     bottom: @Composable () -> Unit,
 ) {
+    val touchTarget = PhopencodeTheme.spacing.touchTarget
     Layout(
         contents = listOf(top, timeline, interactions, bottom),
         modifier = Modifier.fillMaxSize(),
     ) { (tops, timelines, cards, bottoms), constraints ->
         val width = constraints.maxWidth
         val height = constraints.maxHeight
+        val target = touchTarget.roundToPx()
+        val timelineFloor = timelineMinHeight(height.toDp()).roundToPx()
         fun upTo(max: Int) = Constraints(maxWidth = width, maxHeight = max.coerceAtLeast(0))
         var left = height
         val bottomPlaced = arrayOfNulls<Placeable>(bottoms.size)
         for (i in bottoms.indices.reversed()) {
-            bottomPlaced[i] = bottoms[i].measure(upTo(left)).also { left -= it.height }
+            // Even in a very short window keep a scrollable row above the composer's actions.
+            val budget = if (i == bottoms.lastIndex && cards.isNotEmpty()) {
+                (height - TOP_BAR_HEIGHT.roundToPx() - timelineFloor - target).coerceAtLeast(2 * target)
+            } else left
+            bottomPlaced[i] = bottoms[i].measure(upTo(minOf(left, budget))).also { left -= it.height }
         }
         val topPlaced = tops.map { child -> child.measure(upTo(left)).also { left -= it.height } }
         left = left.coerceAtLeast(0)
-        val floor = timelineMinHeight(height.toDp()).roundToPx().coerceAtMost(left)
+        // If the header grew, allow a partially visible row rather than losing the timeline.
+        val cardRow = if (cards.isEmpty()) 0 else minOf(target / 2, left / 3)
+        val floor = timelineFloor.coerceAtMost(left - cardRow)
         var cap = minOf(height / 2, left - floor)
         val cardPlaced = cards.map { child ->
             child.measure(upTo(cap)).also {

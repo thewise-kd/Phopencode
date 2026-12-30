@@ -18,6 +18,7 @@ import io.github.thewisekd.phopencode.core.model.MessageId
 import io.github.thewisekd.phopencode.core.model.PermissionRequestId
 import io.github.thewisekd.phopencode.core.model.SessionId
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
+import io.github.thewisekd.phopencode.core.navigation.PendingImage
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatStatus
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
@@ -79,6 +80,7 @@ class ChatShortWindowTest {
         status: StatusState = StatusState(ChatStatus.Idle),
         onBack: (() -> Unit)? = null,
         actions: ActionsState = ActionsState(),
+        composer: ComposerState = ComposerState(),
     ) {
         compose.setContent {
             PhopencodeTheme {
@@ -94,7 +96,7 @@ class ChatShortWindowTest {
                     onReasoningIntent = {},
                     tool = ToolState(),
                     onToolIntent = {},
-                    composer = ComposerState(),
+                    composer = composer,
                     onComposerIntent = {},
                     forms = forms,
                     onFormIntent = {},
@@ -139,6 +141,12 @@ class ChatShortWindowTest {
     fun `a short chat opened from Sessions keeps permissions and forms reachable`() = assertShortWindow(onBack = {})
 
     @Test
+    fun `an attached image leaves permissions and forms reachable on a short window`() {
+        val image = PendingImage(byteArrayOf(1), "image/png", "photo.png")
+        assertShortWindow(onBack = {}, composer = ComposerState(enabled = true, draft = "Look", images = listOf(image)))
+    }
+
+    @Test
     @Config(qualifiers = "en-w320dp-h640dp")
     fun `the disconnected strip leaves pending cards reachable with 272 dp above the composer`() {
         val forms = formsOf(2)
@@ -162,9 +170,9 @@ class ChatShortWindowTest {
         assertCardsReachable(forms, bounds("placeholder:$route"))
     }
 
-    private fun assertShortWindow(onBack: (() -> Unit)?) {
+    private fun assertShortWindow(onBack: (() -> Unit)?, composer: ComposerState = ComposerState()) {
         val forms = formsOf(2)
-        setChat(forms, onBack = onBack)
+        setChat(forms, onBack = onBack, composer = composer)
         val window = bounds("placeholder:$route")
         val timeline = bounds(ChatSlotTags.TIMELINE)
 

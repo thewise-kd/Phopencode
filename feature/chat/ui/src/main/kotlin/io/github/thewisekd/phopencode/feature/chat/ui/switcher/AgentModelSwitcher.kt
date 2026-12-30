@@ -129,17 +129,21 @@ private fun Control(state: SwitcherState, onIntent: (SwitcherIntent) -> Unit) {
         // so a long name ellipsizes instead of pushing another part out of view.
         val agentMax = maxWidth * AGENT_MAX_SHARE
         val variantMax = maxWidth * VARIANT_MAX_SHARE
+        // The icon, gap and padding alone cost 44dp. Give the names priority on narrow rows.
+        val compact = agentMax < 72.dp
         ControlRow(state, onIntent) {
-            Chip(Modifier.widthIn(max = agentMax)) {
-                Icon(
-                    imageVector = PhopencodeIcons.Agent,
-                    contentDescription = null,
-                    modifier = Modifier.size(CHIP_ICON_SIZE),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
+            Chip(Modifier.widthIn(max = agentMax), compact) {
+                if (!compact) {
+                    Icon(
+                        imageVector = PhopencodeIcons.Agent,
+                        contentDescription = null,
+                        modifier = Modifier.size(CHIP_ICON_SIZE),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 Part(agent, stringResource(R.string.chat_switcher_agent_label, agent), SWITCHER_AGENT_TAG, Modifier)
             }
-            Chip(Modifier.weight(1f, fill = false)) {
+            Chip(Modifier.weight(1f, fill = false), compact) {
                 Part(
                     model,
                     stringResource(R.string.chat_switcher_model_label, modelInFull),
@@ -185,13 +189,13 @@ private fun ControlRow(state: SwitcherState, onIntent: (SwitcherIntent) -> Unit,
 
 /** A compact outlined chip of the control; the control, not the chip, takes the tap. */
 @Composable
-private fun Chip(modifier: Modifier, content: @Composable RowScope.() -> Unit) {
+private fun Chip(modifier: Modifier, compact: Boolean, content: @Composable RowScope.() -> Unit) {
     val shape = MaterialTheme.shapes.small
     Row(
         modifier = modifier
             .heightIn(min = CHIP_HEIGHT)
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = if (compact) 4.dp else 10.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
