@@ -15,6 +15,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
@@ -27,6 +29,8 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -40,11 +44,13 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
 import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.core.ui.component.ConfirmDialog
 import io.github.thewisekd.phopencode.core.ui.component.EmptyState
@@ -58,10 +64,12 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.NavigationD
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageIntent
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageState
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageStatus
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.chatHandoff
 import io.github.thewisekd.phopencode.feature.preview.ui.R
 import io.github.thewisekd.phopencode.feature.preview.ui.page.console.ConsoleButton
 import io.github.thewisekd.phopencode.feature.preview.ui.page.console.ConsolePanel
 import io.github.thewisekd.phopencode.feature.preview.ui.page.viewport.ViewportToggle
+import kotlinx.coroutines.launch
 
 /** The key of the WebView's holder in the destination's view model store. */
 private const val WEB_HOLDER_KEY = "preview_page_web"
@@ -98,8 +106,9 @@ fun PageScreen(
     onIntent: (PageIntent) -> Unit,
     decide: (String) -> NavigationDecision,
     modifier: Modifier = Modifier,
+    onSend: ((ChatHandoffPayload) -> Boolean)? = null,
 ) {
-    PageScreenContent(route, state, onIntent, decide, modifier, newHolder = { PreviewWebHolder() })
+    PageScreenContent(route, state, onIntent, decide, modifier, newHolder = { PreviewWebHolder() }, onSend = onSend)
 }
 
 /** [PageScreen], with the WebView's holder made by [newHolder]: the Robolectric tests' seam. */
@@ -112,6 +121,7 @@ internal fun PageScreenContent(
     decide: (String) -> NavigationDecision,
     modifier: Modifier,
     newHolder: () -> PreviewWebHolder,
+    onSend: ((ChatHandoffPayload) -> Boolean)? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -142,13 +152,28 @@ internal fun PageScreenContent(
     var consoleOpen by rememberSaveable { mutableStateOf(false) }
     val canReload = state.status != PageStatus.Closed && !holder.startupFailed
     val reload = { onIntent(PageIntent.Reload) }
+    val notices = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val send: ((ChatHandoffPayload) -> Unit)? = onSend?.let { offer ->
+        { payload ->
+            if (!offer(payload)) {
+                scope.launch { notices.showSnackbar(context.getString(R.string.preview_page_send_failed)) }
+            }
+        }
+    }
 
     PhopencodeScaffold(
         title = stringResource(R.string.preview_page_title),
         subtitle = stringResource(R.string.preview_page_port, route.port),
         modifier = modifier.fillMaxSize().testTag("placeholder:$route"),
         onBack = { onIntent(PageIntent.Close) },
+        snackbarHost = { SnackbarHost(notices) },
         actions = {
+            if (send != null) {
+                key(holder.webView, state.load, state.status) {
+                    ScreenshotButton(holder, state, send, notices)
+                }
+            }
             ViewportToggle(mode = state.viewport, onIntent = onIntent, enabled = canReload)
             ConsoleButton(
                 errorCount = state.console.errorCount,
@@ -187,6 +212,7 @@ internal fun PageScreenContent(
                     console = state.console,
                     onIntent = onIntent,
                     onHide = { consoleOpen = false },
+                    onSend = send?.let { share -> { entry -> share(entry.chatHandoff()) } },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
@@ -213,6 +239,41 @@ internal fun PageScreenContent(
             },
             onDismiss = { onIntent(PageIntent.DismissExternal) },
         )
+    }
+}
+
+/** The capture scope leaves composition on reload, renderer loss or a change of destination. */
+@Composable
+private fun ScreenshotButton(
+    holder: PreviewWebHolder,
+    state: PageState,
+    send: (ChatHandoffPayload) -> Unit,
+    notices: SnackbarHostState,
+) {
+    val scope = rememberCoroutineScope()
+    var capturing by remember { mutableStateOf(false) }
+    val failed = stringResource(R.string.preview_page_screenshot_failed)
+    IconButton(
+        enabled = !capturing,
+        modifier = Modifier.size(48.dp).testTag(PageTags.SCREENSHOT),
+        onClick = {
+            if (!capturing) {
+                capturing = true
+                scope.launch {
+                    val web = holder.webView
+                    val image = if (web != null && state.status == PageStatus.Loaded) previewScreenshot(web) else null
+                    capturing = false
+                    if (image != null && holder.webView === web) {
+                        send(ChatHandoffPayload(image = image))
+                    } else {
+                        image?.close()
+                        notices.showSnackbar(failed)
+                    }
+                }
+            }
+        },
+    ) {
+        Icon(ScreenshotIcon, contentDescription = stringResource(R.string.preview_page_screenshot))
     }
 }
 

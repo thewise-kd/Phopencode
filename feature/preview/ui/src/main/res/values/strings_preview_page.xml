@@ -3,6 +3,10 @@
     <string name="preview_page_title">Live preview</string>
     <string name="preview_page_port">Port %1$d</string>
     <string name="preview_page_reload">Reload</string>
+    <string name="preview_page_send_to_chat">Send to chat</string>
+    <string name="preview_page_screenshot">Send screenshot to chat</string>
+    <string name="preview_page_screenshot_failed">Could not capture the preview. Try again.</string>
+    <string name="preview_page_send_failed">Could not send to chat. Reopen the preview from chat.</string>
     <string name="preview_page_opening">Opening the preview…</string>
     <string name="preview_page_loading">Loading the page…</string>
     <string name="preview_page_pulling">Release to reload</string>

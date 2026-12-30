@@ -86,8 +86,7 @@ private object KeepScrollInside : NestedScrollConnection {
  * - **Filter:** a chip per level and one for all send [PageIntent.FilterConsole].
  * - **Clear:** sends [PageIntent.ClearConsole]; off while there is nothing to clear.
  * - **Hide:** [onHide] folds the panel away; the toolbar's [ConsoleButton] opens it again.
- * - **Text:** selectable, so the user can copy it. It is the page's own text: the panel sends
- *   nothing but the filter and clear, never an entry's text, and logs nothing.
+ * - **Text:** selectable. When opened from chat, [onSend] hands off only the tapped entry.
  * - **TalkBack:** reads each entry as one item, its level, its text and where it came from.
  * - **Scrolling:** the list follows the newest entry while it is at its end, and stays put while
  *   the user reads further up.
@@ -98,6 +97,7 @@ internal fun ConsolePanel(
     onIntent: (PageIntent) -> Unit,
     onHide: () -> Unit,
     modifier: Modifier = Modifier,
+    onSend: ((ConsoleEntry) -> Unit)? = null,
 ) {
     Surface(
         modifier = modifier
@@ -117,7 +117,7 @@ internal fun ConsolePanel(
             if (shown.isEmpty()) {
                 Empty(filtered = console.entries.isNotEmpty())
             } else {
-                Entries(shown)
+                Entries(shown, onSend)
             }
         }
     }
@@ -203,13 +203,27 @@ private fun ColumnScope.Empty(filtered: Boolean) {
 }
 
 @Composable
-private fun ColumnScope.Entries(shown: List<ConsoleEntry>) {
+private fun ColumnScope.Entries(shown: List<ConsoleEntry>, onSend: ((ConsoleEntry) -> Unit)?) {
     val list = rememberLazyListState()
     FollowNewest(list, shown)
     SelectionContainer(modifier = Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(state = list, modifier = Modifier.fillMaxSize().testTag(ConsoleTags.LIST)) {
             itemsIndexed(shown) { index, entry ->
-                EntryRow(entry, Modifier.testTag(ConsoleTags.entry(index)))
+                Row(Modifier.fillMaxWidth().background(entry.level.style().container)) {
+                    EntryRow(entry, Modifier.weight(1f).testTag(ConsoleTags.entry(index)))
+                    if (onSend != null) {
+                        IconButton(
+                            onClick = { onSend(entry) },
+                            modifier = Modifier.size(48.dp).testTag(ConsoleTags.send(index)),
+                        ) {
+                            Icon(
+                                imageVector = PhopencodeIcons.Chat,
+                                contentDescription = stringResource(R.string.preview_page_send_to_chat),
+                                tint = entry.level.style().content,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -293,7 +307,6 @@ private fun EntryRow(entry: ConsoleEntry, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(style.container)
             .clearAndSetSemantics { contentDescription = description }
             .padding(horizontal = PhopencodeTheme.spacing.lg, vertical = PhopencodeTheme.spacing.xs),
         horizontalArrangement = Arrangement.spacedBy(PhopencodeTheme.spacing.sm),

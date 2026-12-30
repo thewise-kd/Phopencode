@@ -1,5 +1,13 @@
 package io.github.thewisekd.phopencode.feature.preview.logic.contract
 
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
+import io.github.thewisekd.phopencode.core.navigation.ChatSnippets
+
+/** Only share a recorded (bridge-secret stripped) entry, never the page's load request. */
+fun ConsoleEntry.chatHandoff(): ChatHandoffPayload = ChatHandoffPayload(
+    text = ChatSnippets.console(level.name, kind.name, source, text, line),
+)
+
 /**
  * The preview page, `PreviewRoute.Page(port)` (P13.11 logic, P13.13 screen, P13.14 console,
  * P13.15 viewport): the dev server on [port] of the server's loopback, shown in an isolated

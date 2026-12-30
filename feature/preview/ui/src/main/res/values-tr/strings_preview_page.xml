@@ -3,6 +3,10 @@
     <string name="preview_page_title">Canlı önizleme</string>
     <string name="preview_page_port">Port %1$d</string>
     <string name="preview_page_reload">Yeniden yükle</string>
+    <string name="preview_page_send_to_chat">Sohbete gönder</string>
+    <string name="preview_page_screenshot">Ekran görüntüsünü sohbete gönder</string>
+    <string name="preview_page_screenshot_failed">Önizlemenin ekran görüntüsü alınamadı. Tekrar deneyin.</string>
+    <string name="preview_page_send_failed">Sohbete gönderilemedi. Önizlemeyi sohbetten yeniden açın.</string>
     <string name="preview_page_opening">Önizleme açılıyor…</string>
     <string name="preview_page_loading">Sayfa yükleniyor…</string>
     <string name="preview_page_pulling">Yeniden yüklemek için bırakın</string>

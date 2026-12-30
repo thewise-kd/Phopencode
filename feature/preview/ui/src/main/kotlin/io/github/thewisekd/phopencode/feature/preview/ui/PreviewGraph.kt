@@ -11,10 +11,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
+import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
+import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageEvent
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PagePresenter
@@ -42,6 +47,7 @@ import org.koin.mp.KoinPlatform
  */
 fun NavGraphBuilder.previewGraph(navController: NavController) {
     composable<PreviewRoute.Ports> { entry ->
+        previewChat(navController, entry)
         val route = entry.toRoute<PreviewRoute.Ports>()
         val ports = rememberPresenter<PortsPresenter>(route)
         CollectEvents(ports) { event ->
@@ -54,13 +60,57 @@ fun NavGraphBuilder.previewGraph(navController: NavController) {
         PortsScreen(route, state, ports::onIntent)
     }
     composable<PreviewRoute.Page> { entry ->
+        val target = previewChat(navController, entry)
         val route = entry.toRoute<PreviewRoute.Page>()
         val page = rememberPresenter<PagePresenter>(route)
         CollectEvents(page) { event ->
-            if (event == PageEvent.Close) navController.popBackStack()
+            if (event == PageEvent.Close && navController.currentBackStackEntry === entry) navController.popBackStack()
         }
         val state by page.state.collectAsStateWithLifecycle()
-        PageScreen(route, state, page::onIntent, page::decide)
+        PageScreen(
+            route, state, page::onIntent, page::decide,
+            onSend = target?.let { chat -> { payload -> chat.send(navController, entry, payload) } },
+        )
+    }
+}
+
+/** Bind once at the picker (or a directly opened page), before opening a tunnel. Never search
+ * through a session list for an older chat, or acquire a new connection scope on rotation. */
+@Composable
+private fun previewChat(nav: NavController, entry: NavBackStackEntry): PreviewChat? {
+    if (nav.currentBackStackEntry !== entry) return null
+    val previous = nav.previousBackStackEntry
+    val picker = previous?.takeIf { it.destination.hasRoute<PreviewRoute.Ports>() }
+    val target = viewModel<PreviewChat>(viewModelStoreOwner = picker ?: entry) {
+        PreviewChat(KoinPlatform.getKoin().getOrNull(), previous)
+    }
+    return target.takeIf { it.available }
+}
+
+internal class PreviewChat(private val store: ChatHandoffStore?, previous: NavBackStackEntry?) : ViewModel() {
+    private val chat = previous?.takeIf { it.destination.hasRoute<ChatRoute.Chat>() }?.toRoute<ChatRoute.Chat>()
+    private val chatId = previous?.id
+    private val scope = store?.scope()
+    val available: Boolean get() = chat != null && scope != null && scope === store?.scope()
+
+    /** Main thread, including after encoding. Check the actual entries, not just their routes. */
+    fun send(nav: NavController, page: NavBackStackEntry, payload: ChatHandoffPayload): Boolean {
+        if (store == null || chat == null || nav.currentBackStackEntry !== page ||
+            page.lifecycle.currentState != Lifecycle.State.RESUMED ||
+            runCatching { nav.getBackStackEntry<ChatRoute.Chat>().id }.getOrNull() != chatId
+        ) {
+            payload.image?.close()
+            return false
+        }
+        if (!store.offer(chat.sessionId, payload, scope)) return false
+        val popped = try {
+            nav.popBackStack<ChatRoute.Chat>(inclusive = false)
+        } catch (_: IllegalStateException) {
+            false
+        }
+        if (popped) return true
+        store.clear(chat.sessionId, scope)
+        return false
     }
 }
 
