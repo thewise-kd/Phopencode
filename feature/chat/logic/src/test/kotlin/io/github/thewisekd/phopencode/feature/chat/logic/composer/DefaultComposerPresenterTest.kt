@@ -314,7 +314,7 @@ class DefaultComposerPresenterTest {
     }
 
     @Test
-    fun `a send the bound server cannot take keeps the text`() = runTest {
+    fun `closed before dispatch keeps the text without an uncertain delivery warning`() = runTest {
         val (chat, presenter) = setup()
         presenter.onIntent(ComposerIntent.DraftChanged(text))
         chat.connected = false
@@ -324,7 +324,21 @@ class DefaultComposerPresenterTest {
 
         assertEquals(text, presenter.state.value.draft)
         assertEquals(ComposerError(ComposerAction.Send, ChatFailure.NotConnected), presenter.state.value.error)
+        assertTrue(chat.sent.isEmpty())
         assertEquals(0, chat.promptCalls())
+    }
+
+    @Test
+    fun `closed while awaiting a prompt reply warns to check history without resending`() = runTest {
+        val (chat, presenter) = setup()
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        chat.client.control.failNext(ApiError.Closed)
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(text, chat.sent.single().text)
+        assertEquals(text, presenter.state.value.draft)
+        assertEquals(SendFailure.Network, presenter.state.value.error?.sendFailure)
     }
 
     @Test

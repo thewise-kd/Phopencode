@@ -289,14 +289,24 @@ class DefaultComposerPresenter(
         action: ComposerAction,
         hasImages: Boolean = false,
         block: suspend (OpencodeClient) -> Unit,
-    ): ComposerError? =
-        try {
-            session.call(block)
+    ): ComposerError? {
+        var promptStarted = false
+        return try {
+            session.call { client ->
+                promptStarted = action == ComposerAction.Send
+                block(client)
+            }
             null
         } catch (e: ApiException) {
-            val diagnostic = if (action == ComposerAction.Send) e.error.sendFailure() else null
+            val diagnostic = when {
+                action != ComposerAction.Send -> null
+                // A closed client may have lost the reply to an already accepted prompt.
+                promptStarted && e.error == ApiError.Closed -> SendFailure.Network
+                else -> e.error.sendFailure()
+            }
             ComposerError(action, ChatFailure.of(e.error), diagnostic, imagesRemoved = hasImages)
         }
+    }
 
     private fun ApiError.sendFailure(): SendFailure? = when (this) {
         is ApiError.Server -> SendFailure.Http(status)
