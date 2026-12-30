@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 
@@ -12,14 +13,14 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
     private var enabled: Boolean? by mutableStateOf(null)
     private var graceMillis = 0L
     private var backgroundSince: Long? = null
-    private var foreground by mutableStateOf(false)
+    private var state by mutableStateOf(Lifecycle.State.CREATED)
     private var authorized by mutableStateOf(false)
     internal var pending: ((Boolean) -> Unit)? = null
     internal var skipNextPrompt = false
 
     val needsAuthentication get() = enabled == true && !authorized
-    val resumed get() = foreground
-    val covered get() = enabled == null || needsAuthentication || enabled == true && !foreground
+    val resumed get() = state == Lifecycle.State.RESUMED
+    val covered get() = enabled == null || needsAuthentication || enabled == true && !resumed
 
     fun update(settings: AppSettings) {
         // Enabling from an open session applies on the next return, not over the settings switch.
@@ -28,28 +29,31 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
         graceMillis = settings.appLockGraceSeconds * 1_000L
     }
 
+    fun start() {
+        state = Lifecycle.State.STARTED
+    }
+
     fun resume() {
         backgroundSince?.let { since ->
             if (enabled == true && now() - since >= graceMillis) authorized = false
         }
         backgroundSince = null
-        foreground = true
+        state = Lifecycle.State.RESUMED
     }
 
     fun pause() {
-        foreground = false
+        state = Lifecycle.State.STARTED
     }
 
     fun stop(changingConfigurations: Boolean) {
-        if (changingConfigurations) return
-        foreground = false
-        if (backgroundSince == null) backgroundSince = now()
+        state = Lifecycle.State.CREATED
+        if (!changingConfigurations && backgroundSince == null) backgroundSince = now()
     }
 
     fun result(success: Boolean) {
-        if (needsAuthentication && success) {
-            // A system credential Activity returns its result *before* our onResume. Don't
-            // immediately invalidate that fresh success, or uncover a stopped activity.
+        // Ignore late callbacks while stopped. A credential Activity can return its result
+        // at start, before resume: that fresh success supersedes even immediate expiry.
+        if (needsAuthentication && success && state.isAtLeast(Lifecycle.State.STARTED)) {
             backgroundSince = null
             authorized = true
         }
@@ -58,7 +62,7 @@ internal class AppLockController(private val now: () -> Long = SystemClock::elap
     fun complete(success: Boolean) {
         val callback = pending ?: return
         pending = null
-        if (!foreground && !success) skipNextPrompt = true
+        if (!resumed && !success) skipNextPrompt = true
         callback(success)
     }
 

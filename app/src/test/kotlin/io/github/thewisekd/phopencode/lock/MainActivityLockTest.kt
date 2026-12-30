@@ -135,6 +135,18 @@ class MainActivityLockTest {
     }
 
     @Test
+    fun `immediate lock rejects a success before the activity starts again`() {
+        install()
+        ActivityScenario.launch<MainActivity>(pending).use { scenario ->
+            checkLock("Unlock")
+            scenario.moveToState(Lifecycle.State.CREATED)
+            scenario.onActivity { prompts.single()(true) }
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            checkLock("Unlock")
+        }
+    }
+
+    @Test
     fun `a dialog and back stack survive a lock and the system credential round trip`() {
         install()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -152,6 +164,7 @@ class MainActivityLockTest {
                 assertTrue(assertNotNull(it.navController?.currentDestination).hasRoute<SettingsRoute.Preferences>())
             }
             scenario.moveToState(Lifecycle.State.CREATED)
+            scenario.moveToState(Lifecycle.State.STARTED)
             scenario.onActivity { prompts.last()(true) }
             scenario.moveToState(Lifecycle.State.RESUMED)
             compose.onNodeWithText("Delete").assertIsDisplayed()

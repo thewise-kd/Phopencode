@@ -209,6 +209,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        // Be ready before AndroidX can dispatch a pending credential result.
+        lock.start()
+        super.onStart()
+    }
+
     override fun onResume() {
         super.onResume()
         authentication.resume(host)

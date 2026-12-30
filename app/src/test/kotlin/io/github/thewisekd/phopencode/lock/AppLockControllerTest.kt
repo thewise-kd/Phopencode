@@ -59,10 +59,26 @@ class AppLockControllerTest {
     }
 
     @Test
+    fun `a success while stopped cannot unlock a return after grace`() {
+        lock.update(enabled.copy(appLockGraceSeconds = 60))
+        lock.resume()
+        lock.stop(changingConfigurations = false)
+        lock.result(true)
+        assertTrue(lock.covered)
+        now += 600_000
+        lock.start()
+        lock.resume()
+        assertTrue(lock.needsAuthentication)
+        assertTrue(lock.covered)
+    }
+
+    @Test
     fun `a credential activity result before resume is consumed on return but cannot authorize a later return`() {
         lock.update(enabled)
         lock.resume()
         lock.stop(changingConfigurations = false)
+        now += 600_000
+        lock.start()
         lock.result(true)
         assertTrue(lock.covered)
         lock.resume()
