@@ -172,7 +172,7 @@ internal class HttpSseConnector(
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     awaitBelowLimit()
-                    val line = source.readSseLine(maxEventBytes.toLong() + LINE_OVERHEAD, attachments) {
+                    val line = source.readSseLine(maxEventBytes.toLong() + LINE_OVERHEAD, attachments, parser.firstLine) {
                         items.trySend(Queued(SseLineRead, 0L))
                     } ?: break
                     if (line.isEmpty()) attachments = AttachmentFilter(AttachmentPath.Event)
@@ -262,6 +262,7 @@ internal fun HttpTransport.eventStream(
 ): EventStream = EventStream(HttpSseConnector(this, types), policy)
 
 private val DATA_PREFIX = "data:".encodeUtf8()
+private val UTF8_BOM = "\uFEFF".encodeUtf8()
 
 /**
  * Reads one line ending in `\n` or `\r\n`, without its ending; null at the end of the body. Bytes
@@ -270,21 +271,35 @@ private val DATA_PREFIX = "data:".encodeUtf8()
  * Calls [onProgress] each time more bytes of a line still unfinished arrive, so that a long line on
  * a slow link is not taken for silence.
  */
-private fun BufferedSource.readSseLine(limit: Long, attachments: AttachmentFilter, onProgress: () -> Unit): String? {
+private fun BufferedSource.readSseLine(
+    limit: Long,
+    attachments: AttachmentFilter,
+    firstLine: Boolean,
+    onProgress: () -> Unit,
+): String? {
     val line = Buffer()
+    var offset = 0L
     while (request(1)) {
         val end = minOf(buffer.size, 8192L)
         val newline = buffer.indexOf('\n'.code.toByte(), 0, end)
         var count = if (newline == -1L) end else newline
+        // Account for the optional BOM even if split across reads. Leave it in the line for
+        // SseParser to remove exactly once, and don't count it against the line limit.
+        if (firstLine && line.size < UTF8_BOM.size) {
+            val bytes = minOf(count, UTF8_BOM.size - line.size)
+            line.write(buffer, bytes)
+            count -= bytes
+            if (line.rangeEquals(0, UTF8_BOM)) offset = UTF8_BOM.size.toLong()
+        }
         // Read even a split prefix incrementally so each arrival signals progress. Only data
         // lines contribute JSON; comments, IDs and event names must pass through untouched.
-        if (line.size < DATA_PREFIX.size) {
-            val prefix = minOf(count, DATA_PREFIX.size - line.size)
+        if (line.size < offset + DATA_PREFIX.size) {
+            val prefix = minOf(count, offset + DATA_PREFIX.size - line.size)
             line.write(buffer, prefix)
             count -= prefix
         }
-        if (line.rangeEquals(0, DATA_PREFIX)) attachments.copy(buffer, count, line) else line.write(buffer, count)
-        if (line.size > limit || attachments.skipped > AttachmentPath.Event.allowance) {
+        if (line.rangeEquals(offset, DATA_PREFIX)) attachments.copy(buffer, count, line) else line.write(buffer, count)
+        if (line.size - offset > limit || attachments.skipped > AttachmentPath.Event.allowance) {
             throw ApiException(ApiError.MalformedResponse)
         }
         if (newline != -1L) {

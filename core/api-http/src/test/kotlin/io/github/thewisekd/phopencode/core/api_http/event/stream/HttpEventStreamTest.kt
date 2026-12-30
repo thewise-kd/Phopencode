@@ -144,6 +144,46 @@ class HttpEventStreamTest {
     }
 
     @Test
+    fun `a split UTF-8 BOM allows a large first inbox event and the following event`() = runTest {
+        TestServer {
+            addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                val source = object : ForwardingSource(response.body.source()) {
+                    // Force the three BOM bytes and the data prefix to arrive one byte at a time.
+                    private var singles = 8
+
+                    override fun read(sink: Buffer, byteCount: Long): Long =
+                        super.read(sink, if (singles-- > 0) 1L else byteCount)
+                }
+                response.newBuilder().body(source.buffer().asResponseBody(response.body.contentType())).build()
+            }
+        }.use { t ->
+            val start = """{"type":"session.inbox.enqueued","data":{"inboxID":"m","sessionID":"s","""
+            val files = """"item":{"type":"user","payload":{"files":[{"data":""""
+            val end = """","name":"a.png"}],"text":"hi"}}}}"""
+            for (separator in listOf("", "\r\ndata: ")) {
+                val body = Buffer().writeUtf8("\uFEFFdata: $start$separator$files")
+                val chunk = ByteArray(8192) { 'A'.code.toByte() }
+                repeat(1280) { body.write(chunk) } // 10 MiB exceeds the default event limit.
+                body.writeUtf8("$end\r\n\r\n\uFEFFdata: ignored\n\ndata: next\n\n")
+                t.server.enqueue(MockResponse.Builder().addHeader("Content-Type", "text/event-stream").body(body).build())
+                val connection = HttpSseConnector(t.transport).open()
+                try {
+                    val events = mutableListOf<String>()
+                    while (true) {
+                        val item = connection.next() ?: break
+                        if (item is SseEvent) events += item.data
+                    }
+                    val join = if (separator.isEmpty()) "" else "\n"
+                    assertEquals(listOf("$start$join$files$end", "next"), events)
+                } finally {
+                    connection.close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun `the recorded stream arrives in order, without its heartbeat`() = realTime { h ->
         h.test.server.enqueue(sse(fixture("startup/sse-wire.txt")))
         h.stream()

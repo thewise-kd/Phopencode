@@ -52,7 +52,8 @@ internal class SseParser(private val maxEventBytes: Int = DEFAULT_MAX_EVENT_BYTE
     private var dataBytes = 0L
     private var type: String? = null
     private var lastId: String? = null
-    private var firstLine = true
+    var firstLine = true
+        private set
 
     init {
         require(maxEventBytes > 0) { "maxEventBytes must be positive" }
