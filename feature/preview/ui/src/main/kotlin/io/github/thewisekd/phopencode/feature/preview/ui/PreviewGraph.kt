@@ -20,6 +20,7 @@ import androidx.navigation.toRoute
 import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
 import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
+import io.github.thewisekd.phopencode.core.navigation.LegacyChat
 import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PageEvent
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PagePresenter
@@ -88,28 +89,35 @@ private fun previewChat(nav: NavController, entry: NavBackStackEntry): PreviewCh
 }
 
 internal class PreviewChat(private val store: ChatHandoffStore?, previous: NavBackStackEntry?) : ViewModel() {
-    private val chat = previous?.takeIf { it.destination.hasRoute<ChatRoute.Chat>() }?.toRoute<ChatRoute.Chat>()
+    private val sessionId = when {
+        previous == null -> null
+        previous.destination.hasRoute<ChatRoute.Chat>() -> previous.toRoute<ChatRoute.Chat>().sessionId
+        previous.destination.hasRoute<LegacyChat>() -> previous.toRoute<LegacyChat>().sessionId
+        else -> null
+    }
+    private val chatDestinationId = previous?.destination?.id
     private val chatId = previous?.id
     private val scope = store?.scope()
-    val available: Boolean get() = chat != null && scope != null && scope === store?.scope()
+    val available: Boolean get() = sessionId != null && scope != null && scope === store?.scope()
 
     /** Main thread, including after encoding. Check the actual entries, not just their routes. */
     fun send(nav: NavController, page: NavBackStackEntry, payload: ChatHandoffPayload): Boolean {
-        if (store == null || chat == null || nav.currentBackStackEntry !== page ||
+        val destinationId = chatDestinationId
+        if (store == null || sessionId == null || destinationId == null || nav.currentBackStackEntry !== page ||
             page.lifecycle.currentState != Lifecycle.State.RESUMED ||
-            runCatching { nav.getBackStackEntry<ChatRoute.Chat>().id }.getOrNull() != chatId
+            runCatching { nav.getBackStackEntry(destinationId).id }.getOrNull() != chatId
         ) {
             payload.image?.close()
             return false
         }
-        if (!store.offer(chat.sessionId, payload, scope)) return false
+        if (!store.offer(sessionId, payload, scope)) return false
         val popped = try {
-            nav.popBackStack<ChatRoute.Chat>(inclusive = false)
+            nav.popBackStack(destinationId, inclusive = false)
         } catch (_: IllegalStateException) {
             false
         }
         if (popped) return true
-        store.clear(chat.sessionId, scope)
+        store.clear(sessionId, scope)
         return false
     }
 }

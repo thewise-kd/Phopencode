@@ -21,6 +21,7 @@ import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.ChatSnippets
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
+import io.github.thewisekd.phopencode.core.navigation.LegacyChat
 import io.github.thewisekd.phopencode.core.navigation.Route
 import io.github.thewisekd.phopencode.core.navigation.SessionsRoute
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerContent
@@ -80,6 +81,7 @@ class ViewerHandoffTest {
                 NavHost(nav, startDestination = SessionsRoute.SessionList(ROOT)) {
                     composable<SessionsRoute.SessionList> {}
                     composable<ChatRoute.Chat> {}
+                    composable<LegacyChat> {}
                     composable<ChatRoute.TokenUsage> {}
                     filesGraph(nav)
                 }
@@ -114,6 +116,43 @@ class ViewerHandoffTest {
         assertEquals(ChatSnippets.file(CODE_PATH, "selected ``` line", line = 2), payload.text)
         assertNull(store.consume("older"))
         assertNull(store.consume(chat.sessionId))
+    }
+
+    @Test
+    fun `a restored chat alone can receive a file`() {
+        host()
+        compose.runOnIdle { nav.navigate(LegacyChat("restored")) }
+        val target = compose.runOnIdle { nav.currentBackStackEntry }
+        open(routeOf(CODE_PATH))
+
+        send()
+
+        compose.runOnIdle { assertSame(target, nav.currentBackStackEntry) }
+        assertEquals(CODE_PATH, store.consume("restored")?.filePath)
+    }
+
+    @Test
+    fun `a mixed stack returns to the nearest chat in either route order`() {
+        host()
+        open(chat)
+        compose.runOnIdle { nav.navigate(LegacyChat("restored")) }
+        val restored = compose.runOnIdle { nav.currentBackStackEntry }
+        open(ChatRoute.TokenUsage("restored"), routeOf(CODE_PATH))
+
+        send()
+
+        compose.runOnIdle { assertSame(restored, nav.currentBackStackEntry) }
+        assertEquals(CODE_PATH, store.consume("restored")?.filePath)
+        assertNull(store.consume(chat.sessionId))
+
+        open(chat)
+        val modern = compose.runOnIdle { nav.currentBackStackEntry }
+        open(routeOf(CODE_PATH))
+        send()
+
+        compose.runOnIdle { assertSame(modern, nav.currentBackStackEntry) }
+        assertEquals(CODE_PATH, store.consume(chat.sessionId)?.filePath)
+        assertNull(store.consume("restored"))
     }
 
     @Test

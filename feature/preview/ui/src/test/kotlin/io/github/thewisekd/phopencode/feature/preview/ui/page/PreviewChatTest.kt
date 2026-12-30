@@ -18,6 +18,7 @@ import androidx.navigation.toRoute
 import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
 import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
+import io.github.thewisekd.phopencode.core.navigation.LegacyChat
 import io.github.thewisekd.phopencode.core.navigation.PendingImage
 import io.github.thewisekd.phopencode.core.navigation.PreviewRoute
 import io.github.thewisekd.phopencode.core.navigation.Route
@@ -57,6 +58,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
@@ -103,6 +105,7 @@ class PreviewChatTest {
                 NavHost(nav, startDestination = list) {
                     composable<SessionsRoute.SessionList> {}
                     composable<ChatRoute.Chat> {}
+                    composable<LegacyChat> {}
                     previewGraph(nav)
                 }
             }
@@ -113,6 +116,21 @@ class PreviewChatTest {
 
     @Test fun `only the selected entry goes to the nearest chat through the picker`() {
         send("Send screenshot to chat", "Send to chat", "Could not capture the preview. Try again.")
+    }
+
+    @Test fun `a restored chat above a modern chat receives the preview through the picker`() {
+        open(chat)
+        compose.runOnIdle { nav.navigate(LegacyChat("restored")) }
+        val target = compose.runOnIdle { nav.currentBackStackEntry }
+        compose.runOnIdle { nav.navigate(PreviewRoute.Ports) }
+        compose.runOnIdle { nav.navigate(pageRoute) }
+
+        compose.onNodeWithTag(ConsoleTags.BUTTON).performClick()
+        compose.onNodeWithTag(ConsoleTags.send(0)).assertIsDisplayed().performClick()
+
+        compose.runOnIdle { assertSame(target, nav.currentBackStackEntry) }
+        assertTrue("other" in requireNotNull(store.consume("restored")?.text))
+        assertNull(store.consume(chat.sessionId))
     }
 
     @Test @Config(qualifiers = "tr-h900dp")
