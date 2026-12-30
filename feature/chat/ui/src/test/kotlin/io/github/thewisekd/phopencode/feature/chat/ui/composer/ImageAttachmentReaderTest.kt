@@ -2,11 +2,16 @@ package io.github.thewisekd.phopencode.feature.chat.ui.composer
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.pm.ProviderInfo
+import android.content.res.AssetFileDescriptor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
+import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import io.github.thewisekd.phopencode.core.navigation.PendingImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -18,15 +23,16 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowContentResolver
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
@@ -41,15 +47,31 @@ import kotlin.test.assertTrue
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
 class ImageAttachmentReaderTest {
     private val resolver = RuntimeEnvironment.getApplication().contentResolver
-    private val reader = ImageAttachmentReader(resolver)
+    private lateinit var openStream: () -> InputStream
+    private val reader = ImageAttachmentReader(resolver) { _, _ -> openStream() }
     private val uri = Uri.parse("content://picker/private-location.png")
 
     private fun provide(type: String?, open: () -> InputStream) {
-        ShadowContentResolver.registerProviderInternal("picker", object : ContentProvider() {
+        registerPicker(type) { error("unexpected descriptor") }
+        openStream = {
+            assertFalse(Looper.myLooper() == Looper.getMainLooper())
+            open()
+        }
+    }
+
+    private fun registerPicker(type: String?, open: (CancellationSignal?) -> AssetFileDescriptor?) {
+        val provider = object : ContentProvider() {
             override fun getType(uri: Uri): String? {
                 assertFalse(Looper.myLooper() == Looper.getMainLooper())
                 return type
             }
+
+            override fun openTypedAssetFile(
+                uri: Uri,
+                mimeTypeFilter: String,
+                opts: Bundle?,
+                signal: CancellationSignal?,
+            ) = open(signal)
 
             override fun onCreate() = true
             override fun insert(uri: Uri, values: ContentValues?) = error("unexpected insert")
@@ -63,11 +85,9 @@ class ImageAttachmentReaderTest {
                 args: Array<out String>?,
                 order: String?,
             ) = error("unexpected query")
-        })
-        shadowOf(resolver).registerInputStreamSupplier(uri) {
-            assertFalse(Looper.myLooper() == Looper.getMainLooper())
-            open()
         }
+        provider.attachInfo(RuntimeEnvironment.getApplication(), ProviderInfo().apply { authority = "picker" })
+        ShadowContentResolver.registerProviderInternal("picker", provider)
     }
 
     @Test
@@ -122,24 +142,85 @@ class ImageAttachmentReaderTest {
     }
 
     @Test
-    fun `cancellation interrupts a blocked read and closes the stream`() = runBlocking {
-        val reading = CompletableDeferred<Unit>()
-        var closed = false
-        provide("image/png") {
-            object : InputStream() {
-                override fun read(): Int {
-                    reading.complete(Unit)
-                    if (!CountDownLatch(1).await(10, TimeUnit.SECONDS)) throw AssertionError("not interrupted")
-                    return -1
+    fun `cancellation signals the provider while opening a descriptor`() = runBlocking {
+        val opening = CompletableDeferred<Unit>()
+        val cancelled = CountDownLatch(1)
+        registerPicker("image/png") { signal ->
+            assertNotNull(signal).setOnCancelListener { cancelled.countDown() }
+            opening.complete(Unit)
+            cancelled.await(10, TimeUnit.SECONDS)
+            null
+        }
+        val task = async { ImageAttachmentReader(resolver).read(uri) }
+        withTimeout(5_000) { opening.await() }
+        task.cancel()
+        withTimeout(5_000) { task.join() }
+        assertTrue(cancelled.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `cancellation closes the stalled pipe while its writer stays open`() = runBlocking {
+        withStalledPipe { pipe ->
+            val task = async { reader.read(uri) }
+            withTimeout(5_000) { pipe.reading.await() }
+            task.cancel()
+            withTimeout(5_000) { task.join() }
+            assertFailsWith<CancellationException> { task.await() }
+        }
+    }
+
+    @Test
+    fun `read deadline closes a stalled pipe and rejects the image without cancelling the caller`() = runBlocking {
+        withStalledPipe { pipe ->
+            val timed = ImageAttachmentReader(resolver, readTimeoutMillis = 1_000) { _, _ -> openStream() }
+            val task = async { timed.read(uri) }
+            try {
+                withTimeout(5_000) {
+                    pipe.reading.await()
+                    assertNull(task.await())
                 }
-                override fun close() { closed = true }
+            } finally {
+                task.cancel()
             }
         }
-        val task = async { reader.read(uri) }
-        withTimeout(5_000) { reading.await() }
-        task.cancel()
-        assertFailsWith<CancellationException> { task.await() }
-        assertTrue(closed)
+    }
+
+    private suspend fun withStalledPipe(checkRead: suspend (StalledPipe) -> Unit) {
+        val (readEnd, writeEnd) = ParcelFileDescriptor.createPipe()
+        ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { writer ->
+            writer.write(42)
+            val descriptor = readEnd.fileDescriptor
+            StalledPipe(readEnd).use { pipe ->
+                provide("image/png") { pipe }
+                checkRead(pipe)
+                assertFalse(descriptor.valid())
+                assertTrue(pipe.buffer.all { it == 0.toByte() })
+            }
+        }
+    }
+
+    private class StalledPipe(readEnd: ParcelFileDescriptor) :
+        FilterInputStream(ParcelFileDescriptor.AutoCloseInputStream(readEnd)) {
+        val reading = CompletableDeferred<Unit>()
+        lateinit var buffer: ByteArray
+        private val closed = CompletableFuture<Unit>()
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val count = super.read(b, off, len)
+            if (count != -1) return count
+            // Robolectric backs createPipe with a file. Model an open writer at EOF:
+            // only closing the read end releases the read, even after Thread.interrupt().
+            assertEquals(42, b[0].toInt())
+            buffer = b
+            reading.complete(Unit)
+            closed.join()
+            throw IOException("pipe closed")
+        }
+
+        override fun close() {
+            super.close()
+            closed.complete(Unit)
+        }
     }
 
     @Test
