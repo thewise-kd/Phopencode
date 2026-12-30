@@ -15,14 +15,14 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerAction
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerError
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
-import io.github.thewisekd.phopencode.feature.chat.logic.contract.ImageSendFailure
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.SendFailure
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
 
 /**
  * The texts of the composer in one language. [fieldHint] is the empty field's placeholder; [send]
- * and [stop] name the round icon button for a screen reader. Image sends lead with the reason;
+ * and [stop] name the round icon button for a screen reader. Specific send errors lead with the reason;
  * other errors say what failed ([failed]) followed by why ([reasons]).
  */
 internal data class ExpectedComposerStrings(
@@ -31,7 +31,9 @@ internal data class ExpectedComposerStrings(
     val rejected: String,
     val full: String,
     val reattach: String,
-    val imageReasons: Map<ImageSendFailure, String>,
+    val sendReasons: Map<SendFailure, String>,
+    val smallerImages: String,
+    val unavailable: String,
     val fieldHint: String,
     val send: String,
     val stop: String,
@@ -78,14 +80,21 @@ abstract class ComposerLanguageContract {
     }
 
     @Test
-    fun `image sends show the reason before the reattachment reminder`() {
+    fun `send diagnostics only include the reattachment reminder when images were discarded`() {
         val harness = compose.setComposer(ready())
-        for ((failure, reason) in strings.imageReasons) {
+        for ((failure, reason) in strings.sendReasons) {
             val error = ComposerError(ComposerAction.Send, ChatFailure.Unknown, failure)
-            harness.state.value = ready().copy(error = error)
-            shows("$reason ${strings.reattach}")
+            harness.state.value = ready(DRAFT).copy(error = error)
+            shows(reason)
+            compose.onNodeWithText(strings.reattach, substring = true).assertDoesNotExist()
+
+            harness.state.value = ready().copy(error = error.copy(imagesRemoved = true))
+            val advice = if (failure == SendFailure.Http(413)) " ${strings.smallerImages}" else ""
+            shows("$reason$advice ${strings.reattach}")
         }
-        val rejected = ComposerError(ComposerAction.Send, ChatFailure.Rejected, ImageSendFailure.Other)
+        val rejected = ComposerError(ComposerAction.Send, ChatFailure.Rejected, imagesRemoved = true)
+        harness.state.value = ready().copy(error = rejected.copy(sendFailure = SendFailure.ImageUnavailable))
+        shows("${strings.unavailable} ${strings.reattach}")
         harness.state.value = ready(DRAFT).copy(error = rejected)
         shows("${strings.reasons.getValue(ChatFailure.Rejected)} ${strings.reattach}")
     }

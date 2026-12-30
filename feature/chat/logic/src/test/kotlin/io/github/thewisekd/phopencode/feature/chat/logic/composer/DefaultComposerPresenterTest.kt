@@ -31,7 +31,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerError
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
-import io.github.thewisekd.phopencode.feature.chat.logic.contract.ImageSendFailure
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.SendFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PaletteEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PaletteIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PromptAttachment
@@ -298,7 +298,7 @@ class DefaultComposerPresenterTest {
         with(presenter.state.value) {
             assertEquals(text, draft)
             assertFalse(sending)
-            assertEquals(ComposerError(ComposerAction.Send, ChatFailure.Unreachable), error)
+            assertEquals(ComposerError(ComposerAction.Send, ChatFailure.Unreachable, SendFailure.Network), error)
             assertTrue(canSend)
         }
         assertTrue(seen.isEmpty())
@@ -567,23 +567,24 @@ class DefaultComposerPresenterTest {
         assertEquals(text, presenter.state.value.draft)
         assertEquals(ChatFailure.Unreachable, presenter.state.value.error?.reason)
         assertTrue(presenter.state.value.error!!.imagesRemoved)
-        assertEquals(ImageSendFailure.Network, presenter.state.value.error?.imageFailure)
+        assertEquals(SendFailure.Network, presenter.state.value.error?.sendFailure)
     }
 
     @Test
-    fun `image-only failures preserve safe diagnostics without retrying or announcing a send`() = runTest {
+    fun `text and image sends preserve safe diagnostics without retrying or announcing a send`() = runTest {
         val (chat, presenter) = setup()
         val sent = events(presenter)
         val echo = "private.png data:image/png;base64,private"
         val failures = listOf(
-            ApiError.Server(502, echo) to ImageSendFailure.Http(502),
-            ApiError.Unexpected(413, echo) to ImageSendFailure.Http(413),
-            ApiError.Unexpected(429, echo) to ImageSendFailure.Http(429),
-            ApiError.Timeout to ImageSendFailure.Timeout,
-            ApiError.MalformedResponse to ImageSendFailure.MalformedResponse,
-            ApiError.VersionTooOld(echo) to ImageSendFailure.VersionTooOld,
-            ApiError.BadRequest(echo) to ImageSendFailure.Other,
-            ApiError.Unexpected(detail = echo) to ImageSendFailure.Other,
+            ApiError.Server(502, echo) to SendFailure.Http(502),
+            ApiError.Unexpected(413, echo) to SendFailure.Http(413),
+            ApiError.Unexpected(429, echo) to SendFailure.Http(429),
+            ApiError.Network to SendFailure.Network,
+            ApiError.Timeout to SendFailure.Timeout,
+            ApiError.MalformedResponse to SendFailure.MalformedResponse,
+            ApiError.VersionTooOld(echo) to SendFailure.VersionTooOld,
+            ApiError.BadRequest(echo) to null,
+            ApiError.Unexpected(detail = echo) to null,
         )
         for ((error, diagnostic) in failures) {
             val photo = image()
@@ -593,13 +594,21 @@ class DefaultComposerPresenterTest {
             runCurrent()
 
             val state = presenter.state.value
-            assertEquals(ComposerError(ComposerAction.Send, ChatFailure.of(error), diagnostic), state.error)
+            assertEquals(ComposerError(ComposerAction.Send, ChatFailure.of(error), diagnostic, imagesRemoved = true), state.error)
             assertFalse(state.toString().contains(echo))
             assertTrue(photo.bytes.isEmpty())
             assertTrue(state.images.isEmpty())
             assertFalse(state.canSend)
         }
-        assertEquals(failures.size, chat.calls)
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        for ((error, diagnostic) in failures) {
+            chat.client.control.failNext(error)
+            presenter.onIntent(ComposerIntent.Send)
+            runCurrent()
+            assertEquals(ComposerError(ComposerAction.Send, ChatFailure.of(error), diagnostic), presenter.state.value.error)
+            assertEquals(text, presenter.state.value.draft)
+        }
+        assertEquals(2 * failures.size, chat.calls)
         assertTrue(sent.isEmpty())
     }
 
@@ -616,7 +625,8 @@ class DefaultComposerPresenterTest {
         runCurrent()
 
         assertEquals(0, chat.calls)
-        assertEquals(ImageSendFailure.Unavailable, presenter.state.value.error?.imageFailure)
+        assertEquals(SendFailure.ImageUnavailable, presenter.state.value.error?.sendFailure)
+        assertTrue(presenter.state.value.error!!.imagesRemoved)
         assertTrue(first.bytes.isEmpty())
         assertTrue(presenter.state.value.images.isEmpty())
         assertEquals(text, presenter.state.value.draft)
@@ -918,7 +928,7 @@ class DefaultComposerPresenterTest {
 
         assertEquals("/review now", presenter.state.value.draft)
         assertEquals(listOf<PromptAttachment>(file), presenter.state.value.attachments)
-        assertEquals(ComposerError(ComposerAction.Send, ChatFailure.ServerFailed), presenter.state.value.error)
+        assertEquals(ComposerError(ComposerAction.Send, ChatFailure.ServerFailed, SendFailure.Http(500)), presenter.state.value.error)
         assertTrue(seen.isEmpty())
     }
 
@@ -1022,7 +1032,7 @@ class DefaultComposerPresenterTest {
         runCurrent()
 
         assertEquals(listOf<PromptAttachment>(skill), presenter.state.value.attachments)
-        assertEquals(ComposerError(ComposerAction.Send, ChatFailure.Unreachable), presenter.state.value.error)
+        assertEquals(ComposerError(ComposerAction.Send, ChatFailure.Unreachable, SendFailure.Network), presenter.state.value.error)
         assertEquals(0, consumed)
         assertTrue(chat.prompts().isEmpty())
 

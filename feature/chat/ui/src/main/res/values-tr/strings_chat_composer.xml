@@ -5,9 +5,10 @@
     <string name="chat_composer_reading_image">Görsel hazırlanıyor…</string>
     <string name="chat_composer_images_removed">%1$s Yeniden denemeden önce görselleri tekrar ekleyin.</string>
     <string name="chat_composer_http_error">Sunucu HTTP %1$d yanıtı verdi.</string>
-    <string name="chat_composer_message_too_large">Mesaj çok büyük (HTTP %1$d). Daha küçük görseller kullanın.</string>
-    <string name="chat_composer_network_error">Ağ hatası. Bağlantınızı kontrol edin.</string>
-    <string name="chat_composer_timeout">İstek zaman aşımına uğradı.</string>
+    <string name="chat_composer_message_too_large">Mesaj çok büyük (HTTP %1$d).</string>
+    <string name="chat_composer_images_too_large">Mesaj çok büyük (HTTP %1$d). Daha küçük görseller kullanın.</string>
+    <string name="chat_composer_network_error">Ağ hatası. İki kez göndermemek için sohbet geçmişini kontrol edin.</string>
+    <string name="chat_composer_timeout">İstek zaman aşımına uğradı. İki kez göndermemek için sohbet geçmişini kontrol edin.</string>
     <string name="chat_composer_unreadable_reply">Sunucu yanıtı okunamadı. İki kez göndermemek için sohbet geçmişini kontrol edin.</string>
     <string name="chat_composer_server_too_old">Sunucu sürümü çok eski.</string>
     <string name="chat_composer_image_unavailable">Eklenen görsele artık erişilemiyor.</string>

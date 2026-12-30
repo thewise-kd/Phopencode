@@ -74,22 +74,18 @@ enum class ComposerAction {
 data class ComposerError(
     val action: ComposerAction,
     val reason: ChatFailure,
-    val imageFailure: ImageSendFailure? = null,
-) {
-    val imagesRemoved: Boolean get() = imageFailure != null
-}
+    val sendFailure: SendFailure? = null,
+    val imagesRemoved: Boolean = false,
+)
 
-/** Extra context for a failed prompt whose images were discarded. Never retain server text. */
-sealed interface ImageSendFailure {
-    data class Http(val status: Int) : ImageSendFailure
-    data object Network : ImageSendFailure
-    data object Timeout : ImageSendFailure
-    data object MalformedResponse : ImageSendFailure
-    data object VersionTooOld : ImageSendFailure
-    data object Unavailable : ImageSendFailure
-
-    /** [ComposerError.reason] already describes the failure. */
-    data object Other : ImageSendFailure
+/** Extra context when [ComposerError.reason] alone cannot explain a failed send. Never retain server text. */
+sealed interface SendFailure {
+    data class Http(val status: Int) : SendFailure
+    data object Network : SendFailure
+    data object Timeout : SendFailure
+    data object MalformedResponse : SendFailure
+    data object VersionTooOld : SendFailure
+    data object ImageUnavailable : SendFailure
 }
 
 sealed interface ComposerIntent {

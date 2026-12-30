@@ -19,7 +19,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerPresenter
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
-import io.github.thewisekd.phopencode.feature.chat.logic.contract.ImageSendFailure
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.SendFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PromptAttachment
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
@@ -243,7 +243,9 @@ class DefaultComposerPresenter(
         try {
             for (image in state.images) {
                 val bytes = image.bytes
-                if (bytes.isEmpty()) return ComposerError(ComposerAction.Send, ChatFailure.Rejected, ImageSendFailure.Unavailable)
+                if (bytes.isEmpty()) {
+                    return ComposerError(ComposerAction.Send, ChatFailure.Rejected, SendFailure.ImageUnavailable, imagesRemoved = true)
+                }
                 images += PromptImage(bytes, image.mimeType, image.fileName)
             }
             val prompt = Prompt(
@@ -292,16 +294,17 @@ class DefaultComposerPresenter(
             session.call(block)
             null
         } catch (e: ApiException) {
-            ComposerError(action, ChatFailure.of(e.error), if (hasImages) e.error.imageFailure() else null)
+            val diagnostic = if (action == ComposerAction.Send) e.error.sendFailure() else null
+            ComposerError(action, ChatFailure.of(e.error), diagnostic, imagesRemoved = hasImages)
         }
 
-    private fun ApiError.imageFailure(): ImageSendFailure = when (this) {
-        is ApiError.Server -> ImageSendFailure.Http(status)
-        is ApiError.Unexpected -> status?.let { ImageSendFailure.Http(it) } ?: ImageSendFailure.Other
-        ApiError.Network -> ImageSendFailure.Network
-        ApiError.Timeout -> ImageSendFailure.Timeout
-        ApiError.MalformedResponse -> ImageSendFailure.MalformedResponse
-        is ApiError.VersionTooOld -> ImageSendFailure.VersionTooOld
-        else -> ImageSendFailure.Other
+    private fun ApiError.sendFailure(): SendFailure? = when (this) {
+        is ApiError.Server -> SendFailure.Http(status)
+        is ApiError.Unexpected -> status?.let { SendFailure.Http(it) }
+        ApiError.Network -> SendFailure.Network
+        ApiError.Timeout -> SendFailure.Timeout
+        ApiError.MalformedResponse -> SendFailure.MalformedResponse
+        is ApiError.VersionTooOld -> SendFailure.VersionTooOld
+        else -> null
     }
 }

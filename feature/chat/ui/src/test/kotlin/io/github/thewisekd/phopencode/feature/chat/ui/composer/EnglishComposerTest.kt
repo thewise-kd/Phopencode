@@ -2,7 +2,7 @@ package io.github.thewisekd.phopencode.feature.chat.ui.composer
 
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerAction
-import io.github.thewisekd.phopencode.feature.chat.logic.contract.ImageSendFailure
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.SendFailure
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -17,15 +17,16 @@ class EnglishComposerTest : ComposerLanguageContract() {
         rejected = "Could not attach this image. Choose a smaller PNG, JPEG or WebP image.",
         full = "You can attach up to 4 images per message.",
         reattach = "Reattach the images before retrying.",
-        imageReasons = mapOf(
-            ImageSendFailure.Http(502) to "Server returned HTTP 502.",
-            ImageSendFailure.Http(413) to "Message too large (HTTP 413). Use smaller images.",
-            ImageSendFailure.Http(429) to "Server returned HTTP 429.",
-            ImageSendFailure.Network to "Network error. Check your connection.",
-            ImageSendFailure.Timeout to "The request timed out.",
-            ImageSendFailure.MalformedResponse to "Unreadable server reply. Check chat history to avoid sending twice.",
-            ImageSendFailure.Unavailable to "The attached image is no longer available.",
-            ImageSendFailure.VersionTooOld to "The server version is too old.",
+        smallerImages = "Use smaller images.",
+        unavailable = "The attached image is no longer available.",
+        sendReasons = mapOf(
+            SendFailure.Http(502) to "Server returned HTTP 502.",
+            SendFailure.Http(413) to "Message too large (HTTP 413).",
+            SendFailure.Http(429) to "Server returned HTTP 429.",
+            SendFailure.Network to "Network error. Check chat history to avoid sending twice.",
+            SendFailure.Timeout to "The request timed out. Check chat history to avoid sending twice.",
+            SendFailure.MalformedResponse to "Unreadable server reply. Check chat history to avoid sending twice.",
+            SendFailure.VersionTooOld to "The server version is too old.",
         ),
         fieldHint = "Message… / for commands, @ for files",
         send = "Send",
