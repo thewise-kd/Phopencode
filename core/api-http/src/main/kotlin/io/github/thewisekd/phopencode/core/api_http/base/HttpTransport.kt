@@ -18,6 +18,7 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
@@ -115,6 +116,12 @@ internal class HttpTransport(
         .addNetworkInterceptor(SingleAttemptInterceptor)
         .build()
 
+    // A prompt cannot safely be replayed if an idle socket has gone stale. Keep the same tunnel
+    // socket factory and dispatcher, but never borrow or retain idle HTTP connections for prompts.
+    private val promptClient = singleAttemptClient.newBuilder()
+        .connectionPool(ConnectionPool(0, 5, TimeUnit.MINUTES))
+        .build()
+
     val isClosed: Boolean
         get() = closed
 
@@ -177,7 +184,11 @@ internal class HttpTransport(
     suspend fun execute(request: ApiRequest, attachments: AttachmentPath? = null): HttpReply {
         ensureOpen()
         val okHttpRequest = toOkHttp(request)
-        val owner = if (request.repeatable) client else singleAttemptClient
+        val owner = when {
+            request.repeatable -> client
+            attachments == AttachmentPath.Prompt -> promptClient
+            else -> singleAttemptClient
+        }
         return suspendCancellableCoroutine { continuation ->
             // Made and started under the lock close() takes: either close() sees this call and
             // cancels it, or this sees `closed` and starts nothing.
@@ -259,6 +270,7 @@ internal class HttpTransport(
             started.forEach { it.cancel() }
             client.dispatcher.cancelAll()
             client.connectionPool.evictAll()
+            promptClient.connectionPool.evictAll()
             client.dispatcher.executorService.shutdown()
         }
     }

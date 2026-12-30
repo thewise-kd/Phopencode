@@ -27,6 +27,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
@@ -350,10 +351,32 @@ class MessageApiBehaviorTest {
         }
     }
 
-    /**
-     * A first call leaves a pooled connection; the next request on it is read whole and the server
-     * then closes it unanswered. OkHttp resends such a request unless it is marked not repeatable.
-     */
+    @Test
+    fun `text and image prompts each use a fresh connection while inbox GETs reuse theirs`() = runTest {
+        TestServer().use { t ->
+            val inbox = """{"data":[]}"""
+            t.enqueue(body = inbox)
+            repeat(2) { t.enqueue(body = Recordings.prompts.first().responseBody) }
+            t.enqueue(body = inbox)
+
+            val api = HttpMessageApi(t.transport)
+            api.inbox(session)
+            api.prompt(session, Prompt("hello"))
+            val image = PromptImage(byteArrayOf(1), "image/png", "test.png")
+            api.prompt(session, Prompt("", images = listOf(image)))
+            api.inbox(session)
+
+            val getConnection = t.server.takeRequest().connectionIndex
+            val textConnection = t.server.takeRequest().connectionIndex
+            val imageConnection = t.server.takeRequest().connectionIndex
+            assertNotEquals(getConnection, textConnection)
+            assertNotEquals(getConnection, imageConnection)
+            assertNotEquals(textConnection, imageConnection)
+            assertEquals(getConnection, t.server.takeRequest().connectionIndex)
+        }
+    }
+
+    /** Prime the pool, then read the next request in full and close its socket without answering. */
     private suspend fun TestServer.dropAfterReading() {
         enqueue(body = "{}")
         server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
