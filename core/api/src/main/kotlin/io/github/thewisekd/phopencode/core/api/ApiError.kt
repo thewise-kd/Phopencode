@@ -63,9 +63,10 @@ sealed class ApiError(val message: String) {
  *
  * @property responseTooLarge The reply exceeded a local size limit. A smaller request may succeed;
  *   repeating the same request will not help. The user-facing error stays [ApiError.MalformedResponse].
- * @property requestEnqueued For [ApiError.Closed], true if the HTTP transport had already queued
- *   the request. The server may have acted on it. False for calls rejected before enqueue and
- *   for other errors, where this flag says nothing about delivery.
+ * @property requestEnqueued Only meaningful for non-streaming HTTP calls that fail with [ApiError.Closed].
+ *   True if the transport had already queued the request and the server may have acted on it;
+ *   false if the transport rejected it before enqueue. SSE streams never set this flag, so false
+ *   does not mean that no stream request was sent.
  */
 class ApiException(
     val error: ApiError,
