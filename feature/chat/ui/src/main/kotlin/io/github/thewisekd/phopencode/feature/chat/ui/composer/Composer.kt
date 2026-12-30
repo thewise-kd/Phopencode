@@ -67,6 +67,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerAction
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.ImageSendFailure
 import io.github.thewisekd.phopencode.feature.chat.ui.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -183,15 +184,34 @@ private fun ComposerError(state: ComposerState, onIntent: (ComposerIntent) -> Un
             onDismiss = { onIntent(ComposerIntent.DismissError) },
         )
     } else state.error?.let { error ->
+        val imageFailure = error.imageFailure
         ErrorBanner(
-            message = stringResource(
-                R.string.chat_composer_error,
-                stringResource(if (error.imagesRemoved) R.string.chat_composer_images_removed else error.action.failedRes()),
-                stringResource(error.reason.reasonRes()),
-            ),
+            message = if (imageFailure != null) {
+                stringResource(R.string.chat_composer_images_removed, imageFailure.message(error.reason))
+            } else {
+                stringResource(
+                    R.string.chat_composer_error,
+                    stringResource(error.action.failedRes()),
+                    stringResource(error.reason.reasonRes()),
+                )
+            },
             onDismiss = { onIntent(ComposerIntent.DismissError) },
         )
     }
+}
+
+@Composable
+private fun ImageSendFailure.message(reason: ChatFailure): String = when (this) {
+    is ImageSendFailure.Http -> stringResource(
+        if (status == 413) R.string.chat_composer_message_too_large else R.string.chat_composer_http_error,
+        status,
+    )
+    ImageSendFailure.Network -> stringResource(R.string.chat_composer_network_error)
+    ImageSendFailure.Timeout -> stringResource(R.string.chat_composer_timeout)
+    ImageSendFailure.MalformedResponse -> stringResource(R.string.chat_composer_unreadable_reply)
+    ImageSendFailure.VersionTooOld -> stringResource(R.string.chat_composer_server_too_old)
+    ImageSendFailure.Unavailable -> stringResource(R.string.chat_composer_image_unavailable)
+    ImageSendFailure.Other -> stringResource(reason.reasonRes())
 }
 
 @Composable

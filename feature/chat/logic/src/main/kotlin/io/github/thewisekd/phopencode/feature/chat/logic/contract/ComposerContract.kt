@@ -71,7 +71,26 @@ enum class ComposerAction {
     Stop,
 }
 
-data class ComposerError(val action: ComposerAction, val reason: ChatFailure, val imagesRemoved: Boolean = false)
+data class ComposerError(
+    val action: ComposerAction,
+    val reason: ChatFailure,
+    val imageFailure: ImageSendFailure? = null,
+) {
+    val imagesRemoved: Boolean get() = imageFailure != null
+}
+
+/** Extra context for a failed prompt whose images were discarded. Never retain server text. */
+sealed interface ImageSendFailure {
+    data class Http(val status: Int) : ImageSendFailure
+    data object Network : ImageSendFailure
+    data object Timeout : ImageSendFailure
+    data object MalformedResponse : ImageSendFailure
+    data object VersionTooOld : ImageSendFailure
+    data object Unavailable : ImageSendFailure
+
+    /** [ComposerError.reason] already describes the failure. */
+    data object Other : ImageSendFailure
+}
 
 sealed interface ComposerIntent {
     /** Ownership of any image passes to the composer, even on rejection. */

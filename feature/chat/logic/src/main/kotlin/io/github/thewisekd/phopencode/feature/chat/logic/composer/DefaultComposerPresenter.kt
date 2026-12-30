@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.chat.logic.composer
 
+import io.github.thewisekd.phopencode.core.api.ApiError
 import io.github.thewisekd.phopencode.core.api.ApiException
 import io.github.thewisekd.phopencode.core.api.OpencodeClient
 import io.github.thewisekd.phopencode.core.api.Prompt
@@ -18,6 +19,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerPresenter
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.ImageSendFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PromptAttachment
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
@@ -228,11 +230,7 @@ class DefaultComposerPresenter(
                 if (failure == null) {
                     it.copy(draft = "", attachments = emptyList(), images = emptyList(), sending = false)
                 } else {
-                    it.copy(
-                        sending = false,
-                        images = emptyList(),
-                        error = ComposerError(ComposerAction.Send, failure, imagesRemoved = claimed.images.isNotEmpty()),
-                    )
+                    it.copy(sending = false, images = emptyList(), error = failure)
                 }
             }
             // Unlimited, so this never fails while the presenter lives: no accepted prompt goes unannounced.
@@ -240,12 +238,12 @@ class DefaultComposerPresenter(
         }
     }
 
-    private suspend fun submit(state: ComposerState, text: String, attached: List<PromptAttachment>): ChatFailure? {
+    private suspend fun submit(state: ComposerState, text: String, attached: List<PromptAttachment>): ComposerError? {
         val images = mutableListOf<PromptImage>()
         try {
             for (image in state.images) {
                 val bytes = image.bytes
-                if (bytes.isEmpty()) return ChatFailure.Rejected
+                if (bytes.isEmpty()) return ComposerError(ComposerAction.Send, ChatFailure.Rejected, ImageSendFailure.Unavailable)
                 images += PromptImage(bytes, image.mimeType, image.fileName)
             }
             val prompt = Prompt(
@@ -256,7 +254,9 @@ class DefaultComposerPresenter(
                 delivery = state.delivery.takeIf { state.running },
                 images = images,
             )
-            return attempt { client -> client.messages.prompt(session.sessionId, prompt) }
+            return attempt(ComposerAction.Send, hasImages = images.isNotEmpty()) { client ->
+                client.messages.prompt(session.sessionId, prompt)
+            }
         } finally {
             images.forEach(PromptImage::clear)
         }
@@ -265,10 +265,8 @@ class DefaultComposerPresenter(
     private fun stop() {
         claim({ it.canStop }) { it.copy(stopping = true, error = null, attachmentError = null) } ?: return
         scope.launch {
-            val failure = attempt { client -> client.sessions.stop(session.sessionId) }
-            mutableState.update {
-                it.copy(stopping = false, error = failure?.let { reason -> ComposerError(ComposerAction.Stop, reason) } ?: it.error)
-            }
+            val failure = attempt(ComposerAction.Stop) { client -> client.sessions.stop(session.sessionId) }
+            mutableState.update { it.copy(stopping = false, error = failure ?: it.error) }
         }
     }
 
@@ -285,11 +283,25 @@ class DefaultComposerPresenter(
     }
 
     /** Runs [block] on the bound server; null when it succeeded, else why it failed. */
-    private suspend fun attempt(block: suspend (OpencodeClient) -> Unit): ChatFailure? =
+    private suspend fun attempt(
+        action: ComposerAction,
+        hasImages: Boolean = false,
+        block: suspend (OpencodeClient) -> Unit,
+    ): ComposerError? =
         try {
             session.call(block)
             null
         } catch (e: ApiException) {
-            ChatFailure.of(e.error)
+            ComposerError(action, ChatFailure.of(e.error), if (hasImages) e.error.imageFailure() else null)
         }
+
+    private fun ApiError.imageFailure(): ImageSendFailure = when (this) {
+        is ApiError.Server -> ImageSendFailure.Http(status)
+        is ApiError.Unexpected -> status?.let { ImageSendFailure.Http(it) } ?: ImageSendFailure.Other
+        ApiError.Network -> ImageSendFailure.Network
+        ApiError.Timeout -> ImageSendFailure.Timeout
+        ApiError.MalformedResponse -> ImageSendFailure.MalformedResponse
+        is ApiError.VersionTooOld -> ImageSendFailure.VersionTooOld
+        else -> ImageSendFailure.Other
+    }
 }

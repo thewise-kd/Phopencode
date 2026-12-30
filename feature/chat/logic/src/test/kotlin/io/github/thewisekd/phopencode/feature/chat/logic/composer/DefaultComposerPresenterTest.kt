@@ -31,6 +31,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerError
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
+import io.github.thewisekd.phopencode.feature.chat.logic.contract.ImageSendFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PaletteEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PaletteIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.PromptAttachment
@@ -566,6 +567,59 @@ class DefaultComposerPresenterTest {
         assertEquals(text, presenter.state.value.draft)
         assertEquals(ChatFailure.Unreachable, presenter.state.value.error?.reason)
         assertTrue(presenter.state.value.error!!.imagesRemoved)
+        assertEquals(ImageSendFailure.Network, presenter.state.value.error?.imageFailure)
+    }
+
+    @Test
+    fun `image-only failures preserve safe diagnostics without retrying or announcing a send`() = runTest {
+        val (chat, presenter) = setup()
+        val sent = events(presenter)
+        val echo = "private.png data:image/png;base64,private"
+        val failures = listOf(
+            ApiError.Server(502, echo) to ImageSendFailure.Http(502),
+            ApiError.Unexpected(413, echo) to ImageSendFailure.Http(413),
+            ApiError.Unexpected(429, echo) to ImageSendFailure.Http(429),
+            ApiError.Timeout to ImageSendFailure.Timeout,
+            ApiError.MalformedResponse to ImageSendFailure.MalformedResponse,
+            ApiError.VersionTooOld(echo) to ImageSendFailure.VersionTooOld,
+            ApiError.BadRequest(echo) to ImageSendFailure.Other,
+            ApiError.Unexpected(detail = echo) to ImageSendFailure.Other,
+        )
+        for ((error, diagnostic) in failures) {
+            val photo = image()
+            presenter.onIntent(ComposerIntent.ImageResult(photo))
+            chat.client.control.failNext(error)
+            presenter.onIntent(ComposerIntent.Send)
+            runCurrent()
+
+            val state = presenter.state.value
+            assertEquals(ComposerError(ComposerAction.Send, ChatFailure.of(error), diagnostic), state.error)
+            assertFalse(state.toString().contains(echo))
+            assertTrue(photo.bytes.isEmpty())
+            assertTrue(state.images.isEmpty())
+            assertFalse(state.canSend)
+        }
+        assertEquals(failures.size, chat.calls)
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun `missing local image bytes reject the whole prompt before contacting the server`() = runTest {
+        val (chat, presenter) = setup()
+        val first = image()
+        val missing = image()
+        presenter.onIntent(ComposerIntent.DraftChanged(text))
+        presenter.onIntent(ComposerIntent.ImageResult(first))
+        presenter.onIntent(ComposerIntent.ImageResult(missing))
+        missing.close()
+        presenter.onIntent(ComposerIntent.Send)
+        runCurrent()
+
+        assertEquals(0, chat.calls)
+        assertEquals(ImageSendFailure.Unavailable, presenter.state.value.error?.imageFailure)
+        assertTrue(first.bytes.isEmpty())
+        assertTrue(presenter.state.value.images.isEmpty())
+        assertEquals(text, presenter.state.value.draft)
     }
 
     @Test
