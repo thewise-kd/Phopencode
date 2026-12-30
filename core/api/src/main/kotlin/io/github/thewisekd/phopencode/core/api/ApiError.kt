@@ -46,7 +46,7 @@ sealed class ApiError(val message: String) {
     /** The reply could not be understood. A decoder's text quotes the reply, so none is kept here. */
     data object MalformedResponse : ApiError("The server sent a reply this app cannot read.")
 
-    /** The call came after [OpencodeClient.close]. Retrying cannot help: it takes a new client. */
+    /** [OpencodeClient.close] interrupted or prevented the call. Further calls need a new client. */
     data object Closed : ApiError("This client has been closed.")
 
     /** Any other failure. [status] is null when there was no server reply. */
@@ -63,5 +63,12 @@ sealed class ApiError(val message: String) {
  *
  * @property responseTooLarge The reply exceeded a local size limit. A smaller request may succeed;
  *   repeating the same request will not help. The user-facing error stays [ApiError.MalformedResponse].
+ * @property requestEnqueued For [ApiError.Closed], true if the HTTP transport had already queued
+ *   the request. The server may have acted on it. False for calls rejected before enqueue and
+ *   for other errors, where this flag says nothing about delivery.
  */
-class ApiException(val error: ApiError, val responseTooLarge: Boolean = false) : Exception(error.message)
+class ApiException(
+    val error: ApiError,
+    val responseTooLarge: Boolean = false,
+    val requestEnqueued: Boolean = false,
+) : Exception(error.message)

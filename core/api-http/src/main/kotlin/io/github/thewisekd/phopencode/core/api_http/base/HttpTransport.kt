@@ -211,7 +211,17 @@ internal class HttpTransport(
     ) : Callback {
         override fun onFailure(call: Call, e: IOException) {
             forget(call)
-            continuation.resumeWithException(ApiException(errorFor(e)))
+            fail(e)
+        }
+
+        private fun fail(e: Exception) {
+            val error = (e as? ApiException)?.error ?: errorFor(e)
+            val failure = when {
+                error == ApiError.Closed -> ApiException(error, requestEnqueued = true)
+                e is ApiException -> e
+                else -> ApiException(error)
+            }
+            continuation.resumeWithException(failure)
         }
 
         override fun onResponse(call: Call, response: Response) {
@@ -219,7 +229,7 @@ internal class HttpTransport(
             val reply = try {
                 response.use { readReply(call, it, attachments) }
             } catch (e: Exception) {
-                continuation.resumeWithException(e.asApiException())
+                fail(e)
                 return
             } catch (e: Throwable) {
                 // Non-Exception Throwables (such as Error subclasses) must not be turned into an
@@ -319,9 +329,6 @@ internal class HttpTransport(
             buffer.clear()
         }
     }
-
-    private fun Throwable.asApiException(): ApiException =
-        this as? ApiException ?: ApiException(errorFor(this))
 
     /**
      * The error body, bounded: it is only read for its message. A read that breaks off gives no

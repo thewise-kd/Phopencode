@@ -10,6 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
@@ -50,11 +51,14 @@ class BodyReadTest {
 
     private suspend fun TestServer.closeWhileReading(status: Int): ApiError = withContext(Dispatchers.IO) {
         server.enqueue(slow(status))
-        val call = async { apiError { transport.execute(info) } }
+        val call = async { assertFailsWith<ApiException> { transport.execute(info) } }
         server.takeRequest(5, TimeUnit.SECONDS)
         delay(300) // The headers are in; the body is being read.
         transport.close()
-        withTimeout(5_000) { call.await() }
+        val failure = withTimeout(5_000) { call.await() }
+        assertNull(failure.cause)
+        assertTrue(failure.requestEnqueued, "status $status")
+        failure.error
     }
 
     @Test

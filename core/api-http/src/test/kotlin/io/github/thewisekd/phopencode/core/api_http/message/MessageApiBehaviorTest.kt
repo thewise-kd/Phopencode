@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.core.api_http.message
 
 import io.github.thewisekd.phopencode.core.api.ApiError
+import io.github.thewisekd.phopencode.core.api.ApiException
 import io.github.thewisekd.phopencode.core.api.InboxContent
 import io.github.thewisekd.phopencode.core.api.InboxItem
 import io.github.thewisekd.phopencode.core.api.Prompt
@@ -22,6 +23,7 @@ import io.github.thewisekd.phopencode.core.model.ToolContent
 import io.github.thewisekd.phopencode.core.model.ToolStatus
 import io.github.thewisekd.phopencode.core.model.VcsFile
 import io.github.thewisekd.phopencode.core.model.VcsFileStatus
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -31,7 +33,11 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.SocketEffect
 
@@ -373,6 +379,40 @@ class MessageApiBehaviorTest {
             assertNotEquals(getConnection, imageConnection)
             assertNotEquals(textConnection, imageConnection)
             assertEquals(getConnection, t.server.takeRequest().connectionIndex)
+        }
+    }
+
+    @Test
+    fun `a prompt on a closed transport was never enqueued`() = runTest {
+        TestServer().use { t ->
+            val api = HttpMessageApi(t.transport)
+            t.transport.close()
+            val failure = assertFailsWith<ApiException> { api.prompt(session, Prompt("hello")) }
+            assertEquals(ApiError.Closed, failure.error)
+            assertFalse(failure.requestEnqueued)
+            assertNull(failure.cause)
+            assertEquals(0, t.server.requestCount)
+        }
+    }
+
+    @Test
+    fun `closing after the server reads a prompt reports that it was enqueued`() = runTest {
+        TestServer().use { t ->
+            t.server.enqueue(MockResponse.Builder().headersDelay(30, TimeUnit.SECONDS).build())
+            val failure = withContext(Dispatchers.IO) {
+                val call = async {
+                    assertFailsWith<ApiException> { HttpMessageApi(t.transport).prompt(session, Prompt("hello")) }
+                }
+                val request = t.server.takeRequest(5, TimeUnit.SECONDS)
+                assertEquals("/api/session/ses_1/prompt", request?.target)
+                assertEquals("""{"text":"hello"}""", request?.body?.utf8())
+                t.transport.close()
+                withTimeout(5_000) { call.await() }
+            }
+            assertEquals(ApiError.Closed, failure.error)
+            assertTrue(failure.requestEnqueued)
+            assertNull(failure.cause)
+            assertEquals(1, t.server.requestCount)
         }
     }
 
