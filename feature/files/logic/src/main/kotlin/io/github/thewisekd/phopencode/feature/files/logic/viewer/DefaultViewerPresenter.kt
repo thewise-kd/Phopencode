@@ -56,6 +56,7 @@ import kotlinx.coroutines.yield
  *   cannot be read).
  * @param fileSizeLimitBytes Live configured file size limit from Settings; when given, governs the
  *   warning threshold and scaled hard ceiling on every load and refresh.
+ * @param requireRegularFile For external browsing, only read targets that the followed stat identifies as regular files.
  */
 class DefaultViewerPresenter(
     private val directory: String,
@@ -67,6 +68,7 @@ class DefaultViewerPresenter(
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
     private val fileSizeLimitBytes: Flow<Long>? = null,
     private val availableHeapBytes: () -> Long = FileSizeLimits::availableHeapBytes,
+    private val requireRegularFile: Boolean = false,
 ) : ViewerPresenter {
     private data class Limits(val warnBytes: Long, val maxBytes: Long)
 
@@ -234,7 +236,9 @@ class DefaultViewerPresenter(
     }
 
     private suspend fun content(entry: FileEntry, limits: Limits): ViewerContent {
-        if (entry.type == FileEntryType.Directory) throw FilesException(FilesFailure.Unsupported)
+        if (entry.type == FileEntryType.Directory || (requireRegularFile && entry.type != FileEntryType.File)) {
+            throw FilesException(FilesFailure.Unsupported)
+        }
         val size = entry.sizeBytes
         val opened = synchronized(lock) { model.openAnyway }
         if (size != null && size > limits.maxBytes) return ViewerContent.TooLarge(size, limits.maxBytes, canOpenAnyway = false)

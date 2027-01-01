@@ -82,6 +82,7 @@ val filesModule: Module = module {
             directory = route.directory,
             path = route.path,
             line = route.line,
+            requireRegularFile = route.readOnly,
             files = get(),
             scope = scope,
             fileSizeLimitBytes = get<SettingsRepository>().observe().map { it.fileSizeLimitBytes },
