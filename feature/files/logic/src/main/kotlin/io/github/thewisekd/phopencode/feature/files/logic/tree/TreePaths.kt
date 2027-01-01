@@ -4,18 +4,20 @@ package io.github.thewisekd.phopencode.feature.files.logic.tree
  * Path arithmetic of the tree, on server paths (always `/`-separated). Purely textual: nothing here
  * touches the server, and a symlink is not resolved.
  *
- * @param directory The project's folder; the root nothing may leave.
+ * @param directory The current SFTP boundary.
  */
 internal class TreePaths(directory: String) {
-    /** [directory] without `.`, `..`, repeated or trailing slashes. */
-    val root: String = normalize(directory) ?: directory
+    private val validRoot = sftpRoot(directory)
+
+    /** The normalized SFTP root, or the route spelling if invalid (nothing resolves under it). */
+    val root: String = validRoot ?: directory
 
     /**
      * [path], absolute or relative to [root], as a normalized absolute path inside [root]; null when
      * it is blank, malformed, or leaves [root].
      */
     fun resolve(path: String): String? {
-        if (path.isBlank() || '\u0000' in path) return null
+        if (validRoot == null || path.isBlank()) return null
         val absolute = if (path.startsWith("/")) path else "$root/$path"
         val normalized = normalize(absolute) ?: return null
         return normalized.takeIf(::isInside)
@@ -40,12 +42,25 @@ internal class TreePaths(directory: String) {
         path == root || path.startsWith(if (root == "/") "/" else "$root/")
 
     companion object {
+        /** Only a valid SFTP root can authorize a wider one. Never work out `..` to find it. */
+        fun browseParent(root: String): String? {
+            val absolute = sftpRoot(root) ?: return null
+            if (absolute == "/") return null
+            return absolute.substringBeforeLast('/').ifEmpty { "/" }
+        }
+
+        private fun sftpRoot(path: String): String? {
+            if (path.split('/').any { it == "." || it == ".." }) return null
+            return normalize(path)
+        }
+
         /**
          * An absolute path with `.` and `..` worked out and slashes collapsed; null when it is not
          * absolute or `..` climbs above `/`.
          */
         fun normalize(path: String): String? {
-            if (!path.startsWith("/")) return null
+            if (!path.startsWith("/") || '\u0000' in path) return null
+            if (path.any { it.isSurrogate() } && !Charsets.UTF_8.newEncoder().canEncode(path)) return null
             val segments = ArrayDeque<String>()
             for (segment in path.split('/')) {
                 when (segment) {

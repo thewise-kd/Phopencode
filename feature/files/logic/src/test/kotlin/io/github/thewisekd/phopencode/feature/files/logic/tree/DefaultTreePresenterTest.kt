@@ -480,6 +480,212 @@ class DefaultTreePresenterTest {
         assertEquals("$ROOT/src", presenter.state.value.folder)
     }
 
+    // Explicit parent browsing
+
+    @Test
+    fun `only browse parent at a scope root widens it, one level up to slash`() = runTest {
+        files.folders[ROOT] = emptyList()
+        files.folders["/srv"] = listOf(folder("${ROOT}x"))
+        files.folders["${ROOT}x"] = emptyList()
+        files.folders["/"] = listOf(folder("/srv"))
+        val presenter = presenter()
+        runCurrent()
+        assertTrue(presenter.state.value.canBrowseParent)
+
+        presenter.onIntent(TreeIntent.BrowseParent)
+        runCurrent()
+        with(presenter.state.value) {
+            assertEquals(ROOT, directory)
+            assertEquals("/srv", browseRoot)
+            assertTrue(outsideProject && isAtRoot && canBrowseParent)
+        }
+        presenter.onIntent(TreeIntent.Open(presenter.state.value.entries.single()))
+        runCurrent()
+        assertTrue(presenter.state.value.outsideProject)
+        assertFalse(presenter.state.value.canBrowseParent)
+        presenter.onIntent(TreeIntent.BrowseParent)
+        presenter.onIntent(TreeIntent.OpenFolder("/srv/../etc"))
+        presenter.onIntent(TreeIntent.OpenFolder("/"))
+        presenter.onIntent(TreeIntent.OpenFolder("${ROOT}x/../${ROOT.substringAfterLast('/')}"))
+        runCurrent()
+        assertEquals("${ROOT}x", presenter.state.value.folder)
+
+        presenter.onIntent(TreeIntent.Up)
+        runCurrent()
+        presenter.onIntent(TreeIntent.Up)
+        runCurrent()
+        assertEquals("/srv", presenter.state.value.folder)
+        presenter.onIntent(TreeIntent.BrowseParent)
+        runCurrent()
+        assertFalse(presenter.state.value.canBrowseParent)
+        presenter.onIntent(TreeIntent.BrowseParent)
+        runCurrent()
+        assertEquals("/", presenter.state.value.browseRoot)
+        assertEquals(
+            listOf(ROOT to ROOT, "/srv" to "/srv", "/srv" to "${ROOT}x", "/srv" to "/srv", "/" to "/"),
+            files.calls,
+        )
+        assertEquals(listOf(ROOT), git.calls)
+    }
+
+    @Test
+    fun `malformed or relative project paths cannot grant a parent scope`() = runTest {
+        for (path in listOf("", "relative/project", "/srv/../project", "/srv/./project", "/srv/bad\u0000", "/srv/\uD800", "/")) {
+            val presenter = presenter(directory = path)
+            runCurrent()
+            assertFalse(presenter.state.value.canBrowseParent)
+            val before = files.calls.size
+            presenter.onIntent(TreeIntent.BrowseParent)
+            runCurrent()
+            assertEquals(before, files.calls.size)
+            assertFalse(presenter.state.value.outsideProject)
+        }
+    }
+
+    @Test
+    fun `reentering the project by row or path restores its exact root and git badges`() = runTest {
+        val project = "$ROOT/"
+        files.folders[project] = listOf(file("$ROOT/readme"))
+        files.folders["/srv"] = listOf(folder(ROOT))
+        files.folders["$ROOT/src"] = emptyList()
+        git.changes = listOf(VcsFile("readme", VcsFileStatus.Added))
+        val presenter = presenter(project)
+        runCurrent()
+        presenter.onIntent(TreeIntent.BrowseParent)
+        runCurrent()
+        presenter.onIntent(TreeIntent.Open(presenter.state.value.entries.single()))
+        runCurrent()
+        with(presenter.state.value) {
+            assertEquals(project, browseRoot)
+            assertTrue(isAtRoot)
+            assertFalse(outsideProject)
+            assertEquals(GitBadge.Added, badge("readme"))
+        }
+        presenter.onIntent(TreeIntent.BrowseParent)
+        runCurrent()
+        presenter.onIntent(TreeIntent.OpenFolder("$ROOT/src"))
+        runCurrent()
+        assertEquals(project to "$ROOT/src", files.calls.last())
+        assertFalse(presenter.state.value.outsideProject)
+        assertEquals(listOf(project, project, project), git.calls)
+    }
+
+    @Test
+    fun `a project symlink in its parent is listed with project confinement from the start`() = runTest {
+        files.folders[ROOT] = emptyList()
+        files.folders["/srv"] = listOf(link(ROOT))
+        val presenter = presenter()
+        runCurrent()
+        presenter.onIntent(TreeIntent.BrowseParent)
+        runCurrent()
+        presenter.onIntent(TreeIntent.Open(presenter.state.value.entries.single()))
+        runCurrent()
+        assertEquals(listOf(ROOT to ROOT, "/srv" to "/srv", ROOT to ROOT), files.calls)
+        assertFalse(presenter.state.value.outsideProject)
+    }
+
+    @Test
+    fun `outside files and probes carry the chosen scope and project actions are blocked`() = runTest {
+        files.folders[ROOT] = emptyList()
+        files.folders["/srv"] = listOf(link("/srv/dir"))
+        files.folders["/srv/dir"] = listOf(file("/srv/dir/a"), link("/srv/dir/b"))
+        val presenter = presenter()
+        val events = events(presenter)
+        runCurrent()
+        presenter.onIntent(TreeIntent.BrowseParent)
+        runCurrent()
+        presenter.onIntent(TreeIntent.Open(presenter.state.value.entries.single()))
+        runCurrent()
+        val (a, b) = presenter.state.value.entries
+        presenter.onIntent(TreeIntent.Open(a))
+        presenter.onIntent(TreeIntent.NewFolder)
+        presenter.onIntent(TreeIntent.ShowActions(a))
+        presenter.onIntent(TreeIntent.OpenSearch)
+        presenter.onIntent(TreeIntent.OpenTransfer)
+        presenter.onIntent(TreeIntent.Open(b))
+        runCurrent()
+        assertEquals(
+            listOf<TreeEvent>(TreeEvent.OpenFile("/srv/dir/a", "/srv"), TreeEvent.OpenFile("/srv/dir/b", "/srv")),
+            events,
+        )
+        assertEquals(listOf(ROOT to ROOT, "/srv" to "/srv", "/srv" to "/srv/dir", "/srv" to "/srv/dir/b"), files.calls)
+        assertEquals(listOf(ROOT), git.calls)
+    }
+
+    @Test
+    fun `denied parent access clears project rows and allows return to project`() = runTest {
+        files.folders[ROOT] = listOf(file("$ROOT/a"))
+        files.failures["/srv"] = FilesException(FilesFailure.PermissionDenied)
+        val presenter = presenter()
+        runCurrent()
+        presenter.onIntent(TreeIntent.BrowseParent)
+        assertTrue(presenter.state.value.entries.isEmpty())
+        runCurrent()
+        assertEquals(FilesFailure.PermissionDenied, presenter.state.value.error)
+        assertTrue(presenter.state.value.outsideProject)
+        presenter.onIntent(TreeIntent.Up)
+        presenter.onIntent(TreeIntent.Retry)
+        runCurrent()
+        assertEquals("/srv" to "/srv", files.calls.last())
+        presenter.onIntent(TreeIntent.ReturnToProject)
+        runCurrent()
+        assertNull(presenter.state.value.error)
+        assertEquals(ROOT, presenter.state.value.browseRoot)
+        assertEquals(listOf("a"), presenter.state.value.names())
+        assertEquals(listOf(ROOT, ROOT), git.calls)
+    }
+
+    @Test
+    fun `return drops an outstanding parent refresh and probe and rejects stale or forged actions`() = runTest {
+        files.folders[ROOT] = listOf(file("$ROOT/a"))
+        files.folders["/srv"] = listOf(file("/srv/b"), link("/srv/link"))
+        val presenter = presenter()
+        val events = events(presenter)
+        runCurrent()
+        val projectRow = presenter.state.value.entries.single()
+        presenter.onIntent(TreeIntent.BrowseParent)
+        runCurrent()
+        presenter.onIntent(TreeIntent.Open(projectRow))
+        val (b, link) = presenter.state.value.entries
+        val gate = CompletableDeferred<Unit>()
+        files.gates["/srv"] = gate
+        files.gates["/srv/link"] = gate
+        presenter.onIntent(TreeIntent.Refresh)
+        runCurrent()
+        presenter.onIntent(TreeIntent.Open(link))
+        runCurrent()
+        presenter.onIntent(TreeIntent.ReturnToProject)
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("a"), presenter.state.value.names())
+        for (row in listOf(b, link, TreeEntry(file("$ROOT/forged")), TreeEntry(folder("$ROOT/a")))) {
+            presenter.onIntent(TreeIntent.Open(row))
+            presenter.onIntent(TreeIntent.ShowActions(row))
+            runCurrent()
+        }
+        assertTrue(events.isEmpty())
+        assertEquals(ROOT to ROOT, files.calls.last())
+        assertEquals(listOf(ROOT, ROOT), git.calls)
+    }
+
+    @Test
+    fun `even listed entries cannot escape or use traversal to pose as a child`() = runTest {
+        val unsafe = listOf(file("/etc/a"), link("$ROOT/../b"), folder("$ROOT/nested/../c"), file("$ROOT/nested/d"))
+        files.folders[ROOT] = unsafe
+        val presenter = presenter()
+        val events = events(presenter)
+        runCurrent()
+        for (entry in unsafe) {
+            presenter.onIntent(TreeIntent.Open(TreeEntry(entry)))
+            runCurrent()
+            presenter.onIntent(TreeIntent.ShowActions(TreeEntry(entry)))
+        }
+        runCurrent()
+        assertTrue(events.isEmpty())
+        assertEquals(listOf(ROOT to ROOT), files.calls)
+    }
+
     // Refresh, errors and retry
 
     @Test

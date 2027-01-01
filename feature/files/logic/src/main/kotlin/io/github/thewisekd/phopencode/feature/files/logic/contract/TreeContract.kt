@@ -2,6 +2,7 @@ package io.github.thewisekd.phopencode.feature.files.logic.contract
 
 import io.github.thewisekd.phopencode.core.model.FileEntry
 import io.github.thewisekd.phopencode.core.model.FileEntryType
+import io.github.thewisekd.phopencode.feature.files.logic.tree.TreePaths
 
 /**
  * The folder tree of one project folder, `FilesRoute.Tree` (P8.4 logic, P8.5 screen). Moving between
@@ -20,6 +21,7 @@ import io.github.thewisekd.phopencode.core.model.FileEntryType
  * @property refreshing A reload with the entries still shown.
  * @property entries Sorted by [sort], folders first; hidden names left out unless [showHidden].
  * @property error The folder could not be listed.
+ * @property browseRoot The current SFTP boundary. Browsing an ancestor is read-only, without git.
  */
 data class TreeState(
     val directory: String,
@@ -30,9 +32,16 @@ data class TreeState(
     val showHidden: Boolean = false,
     val sort: TreeSort = TreeSort.Name,
     val error: FilesFailure? = null,
+    val browseRoot: String = directory,
 ) {
     val isAtRoot: Boolean
-        get() = folder == directory
+        get() = folder == browseRoot
+
+    val outsideProject: Boolean
+        get() = browseRoot != directory
+
+    val canBrowseParent: Boolean
+        get() = isAtRoot && TreePaths.browseParent(browseRoot) != null
 
     /** Loaded, without entries to show and without an error. */
     val isEmpty: Boolean
@@ -90,7 +99,7 @@ sealed interface TreeIntent {
     }
 
     /**
-     * Shows [path] inside the project's folder: a path bar segment, or a folder found by search
+     * Shows [path] inside [TreeState.browseRoot]: a path bar segment, or a folder found by search
      * (the graph forwards it).
      */
     data class OpenFolder(val path: String) : TreeIntent {
@@ -99,6 +108,12 @@ sealed interface TreeIntent {
 
     /** The parent folder; nothing at [TreeState.isAtRoot]. */
     data object Up : TreeIntent
+
+    /** Explicitly widen the boundary by one level, only at [TreeState.isAtRoot]. */
+    data object BrowseParent : TreeIntent
+
+    /** Leave read-only browsing and show the project's folder again. */
+    data object ReturnToProject : TreeIntent
 
     /**
      * Lists [TreeState.folder] again, keeping the rows until the new ones arrive. The graph sends it
@@ -131,7 +146,8 @@ sealed interface TreeIntent {
 }
 
 sealed interface TreeEvent {
-    data class OpenFile(val path: String) : TreeEvent {
+    /** A non-null [browseRoot] selects a read-only viewer confined to that SFTP root. */
+    data class OpenFile(val path: String, val browseRoot: String? = null) : TreeEvent {
         override fun toString(): String = "OpenFile(***)"
     }
 
