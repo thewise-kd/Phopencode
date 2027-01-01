@@ -139,7 +139,7 @@ class DefaultTreePresenter(
 
     /** Neither a stale tap nor a malformed listing can supply a path for an action or probe. */
     private fun currentChild(row: TreeEntry): Boolean {
-        if (row !in ui.entries) return false
+        if (ui.entries.none { it.entry == row.entry }) return false
         val boundary = paths
         val folder = boundary.resolve(ui.folder) ?: return false
         val path = row.entry.path
@@ -222,7 +222,8 @@ class DefaultTreePresenter(
             synchronized(lock) {
                 if (probeToken != mine || generation != listed || !isActive) return@launch
                 probe = null
-                if (link !in rows) return@launch // A refresh may have removed it.
+                // A refresh may change only the Git badge, leaving the tapped entry intact.
+                if (rows.none { it.entry == link.entry }) return@launch
                 when (result) {
                     is Fetched.Listed -> {
                         ++generation

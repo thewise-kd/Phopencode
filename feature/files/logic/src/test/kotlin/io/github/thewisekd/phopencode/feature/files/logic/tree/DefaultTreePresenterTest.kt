@@ -460,6 +460,42 @@ class DefaultTreePresenterTest {
     }
 
     @Test
+    fun `a refresh changing only the git badge preserves a pending probe and taps on the old row`() = runTest {
+        val path = "$ROOT/note"
+        files.folders[ROOT] = listOf(link(path))
+        files.failures[path] = FilesException(FilesFailure.ServerFailed)
+        git.changes = listOf(VcsFile("note", VcsFileStatus.Untracked))
+        val presenter = presenter()
+        val events = events(presenter)
+        runCurrent()
+        val row = presenter.state.value.entries.single()
+        assertEquals(GitBadge.Untracked, row.badge)
+
+        val refresh = CompletableDeferred<Unit>()
+        val probe = CompletableDeferred<Unit>()
+        files.gates[ROOT] = refresh
+        files.gates[path] = probe
+        git.changes = emptyList()
+        presenter.onIntent(TreeIntent.Refresh)
+        runCurrent()
+        presenter.onIntent(TreeIntent.Open(row))
+        runCurrent()
+        assertEquals(ROOT to path, files.calls.last())
+
+        refresh.complete(Unit)
+        runCurrent()
+        assertEquals(row.copy(badge = null), presenter.state.value.entries.single())
+        assertTrue(events.isEmpty())
+        probe.complete(Unit)
+        runCurrent()
+        assertEquals(listOf<TreeEvent>(TreeEvent.OpenFile(path)), events)
+
+        presenter.onIntent(TreeIntent.ShowActions(row))
+        runCurrent()
+        assertEquals(TreeEvent.OpenActions(FileOpsRequest.Actions(row.entry, ROOT)), events.last())
+    }
+
+    @Test
     fun `a symlink probe overtaken by another move is dropped`() = runTest {
         files.folders[ROOT] = listOf(link("$ROOT/note"), folder("$ROOT/src"))
         files.folders["$ROOT/src"] = emptyList()
