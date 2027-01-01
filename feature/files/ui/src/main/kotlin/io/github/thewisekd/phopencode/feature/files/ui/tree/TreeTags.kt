@@ -2,7 +2,7 @@ package io.github.thewisekd.phopencode.feature.files.ui.tree
 
 /** Test tags on the tree screen. None of them carries a path or a file name. */
 internal object TreeTags {
-    /** The path bar: the Up button and one button per folder from the project's folder down. */
+    /** The path bar: the Up button and one button per folder from the browse root down. */
     const val PATH_BAR: String = "tree:path_bar"
 
     /** A folder of the path bar; the last one is the folder shown. */

@@ -2,8 +2,12 @@ package io.github.thewisekd.phopencode.feature.files.ui.tree
 
 import android.text.format.Formatter
 import androidx.activity.OnBackPressedDispatcher
-import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -91,10 +95,39 @@ class TreeScreenBehaviorTest {
     }
 
     @Test
-    fun `up is disabled at the project's folder`() {
-        show(listing)
+    fun `up at the project and parent roots explicitly browses the next parent`() {
+        val state = mutableStateOf(listing)
+        compose.setContent { TreeContent(state.value) { intents += it } }
+
+        compose.onNodeWithContentDescription(en.up).assertIsEnabled().performClick()
+        compose.runOnIdle { state.value = parentListing }
+        segment("work").assertIsNotEnabled()
+        segment(ROOT_NAME).assertDoesNotExist()
+        compose.onNodeWithContentDescription(en.up).assertIsEnabled().performClick()
+
+        assertEquals(listOf<TreeIntent>(TreeIntent.BrowseParent, TreeIntent.BrowseParent), intents)
+    }
+
+    @Test
+    fun `up is disabled at the filesystem root but the session folder is still reachable`() {
+        show(TreeState(directory = ROOT, browseRoot = "/", folder = "/"))
 
         compose.onNodeWithContentDescription(en.up).assertIsNotEnabled()
+        compose.onNodeWithText(en.returnToProject).performClick()
+
+        assertEquals(listOf<TreeIntent>(TreeIntent.ReturnToProject), intents)
+    }
+
+    @Test
+    fun `outside the project the path starts at the browse root and up stays within it`() {
+        show(parentListing.copy(folder = sibling.entry.path, entries = emptyList()))
+
+        segment("other").assertIsNotEnabled()
+        segment("work").performScrollTo().performClick()
+        compose.onNodeWithContentDescription(en.up).assertIsEnabled().performClick()
+        compose.onNodeWithText(en.returnToProject).performClick()
+
+        assertEquals(listOf(TreeIntent.OpenFolder(PARENT), TreeIntent.Up, TreeIntent.ReturnToProject), intents)
     }
 
     @Test
@@ -148,6 +181,60 @@ class TreeScreenBehaviorTest {
 
         compose.runOnIdle { assertEquals(false, dispatcher!!.hasEnabledCallbacks()) }
         assertEquals(emptyList(), intents)
+    }
+
+    @Test
+    fun `system back outside the project goes up then returns to the session at the browse root`() {
+        val state = mutableStateOf(parentListing.copy(folder = sibling.entry.path, entries = emptyList()))
+        var dispatcher: OnBackPressedDispatcher? = null
+        compose.setContent {
+            dispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            TreeContent(state.value) { intents += it }
+        }
+
+        compose.runOnIdle {
+            dispatcher!!.onBackPressed()
+            state.value = parentListing
+        }
+        compose.runOnIdle {
+            dispatcher!!.onBackPressed()
+            state.value = listing
+        }
+        compose.runOnIdle { assertEquals(false, dispatcher!!.hasEnabledCallbacks()) }
+
+        assertEquals(listOf<TreeIntent>(TreeIntent.Up, TreeIntent.ReturnToProject), intents)
+    }
+
+    @Test
+    fun `outside the project rows open without action buttons or long press and top back closes`() {
+        show(parentListing)
+
+        for (row in parentListing.entries) {
+            compose.scrollTreeTo(hasText(row.entry.name))
+            compose.onNodeWithContentDescription(en.actionsFor(row.entry.name)).assertDoesNotExist()
+            compose.onNodeWithText(row.entry.name)
+                .assert(SemanticsMatcher.keyNotDefined(SemanticsActions.OnLongClick))
+                .performClick()
+        }
+        compose.onNodeWithContentDescription("Go back").performClick()
+
+        assertEquals(listOf(TreeIntent.Open(sibling), TreeIntent.Open(parentFile), TreeIntent.Close), intents)
+    }
+
+    @Test
+    fun `outside the project options allow hidden files sort and refresh without new folder`() {
+        show(parentListing)
+
+        compose.onNodeWithContentDescription(en.more).performClick()
+        compose.onNodeWithTag(TreeTags.NEW_FOLDER).assertDoesNotExist()
+        compose.onNodeWithTag(TreeTags.SHOW_HIDDEN).performScrollTo().performClick()
+        compose.onNodeWithTag(TreeTags.SORT_SIZE).performScrollTo().performClick()
+        compose.onNodeWithTag(TreeTags.REFRESH).performScrollTo().performClick()
+
+        assertEquals(
+            listOf(TreeIntent.SetShowHidden(true), TreeIntent.SortBy(TreeSort.Size), TreeIntent.Refresh),
+            intents,
+        )
     }
 
     @Test

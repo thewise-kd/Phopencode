@@ -24,6 +24,8 @@ import kotlin.test.assertEquals
 internal data class ExpectedTreeStrings(
     val title: String,
     val up: String,
+    val readOnly: String,
+    val returnToProject: String,
     val search: String,
     val transfers: String,
     val more: String,
@@ -90,6 +92,19 @@ abstract class TreeScreenLanguageContract {
         compose.onNodeWithContentDescription(strings.up).assertIsDisplayed()
         compose.onNodeWithContentDescription(strings.search).assertIsDisplayed()
         compose.onNodeWithContentDescription(strings.transfers).assertIsDisplayed()
+        compose.onNodeWithContentDescription(strings.more).assertIsDisplayed()
+        compose.onNodeWithText(strings.readOnly).assertDoesNotExist()
+        compose.onNodeWithText(strings.returnToProject).assertDoesNotExist()
+    }
+
+    @Test
+    fun `outside the project the tree labels read-only browsing and the way back`() {
+        compose.setTreeScreen(parentListing)
+
+        compose.onNodeWithText(strings.readOnly).assertIsDisplayed()
+        compose.onNodeWithText(strings.returnToProject).assertIsDisplayed()
+        compose.onNodeWithContentDescription(strings.search).assertDoesNotExist()
+        compose.onNodeWithContentDescription(strings.transfers).assertDoesNotExist()
         compose.onNodeWithContentDescription(strings.more).assertIsDisplayed()
     }
 

@@ -15,6 +15,8 @@ class TurkishTreeScreenTest : TreeScreenLanguageContract() {
     override val strings = ExpectedTreeStrings(
         title = "Dosyalar",
         up = "Üst klasöre çık",
+        readOnly = "Salt okunur",
+        returnToProject = "Oturum klasörüne dön",
         search = "Dosyalarda ara",
         transfers = "Aktarımlar",
         more = "Klasör seçenekleri",
@@ -53,7 +55,7 @@ class TurkishTreeScreenTest : TreeScreenLanguageContract() {
             FilesFailure.Unauthorized to "Sunucu girişi reddetti. Geri dönüp yeniden bağlanın.",
             FilesFailure.NotFound to "Bu klasör artık yok.",
             FilesFailure.PermissionDenied to "İzin yok: bu klasör hesabınızla açılamıyor.",
-            FilesFailure.PathRejected to "Bu klasör proje klasörünün dışında.",
+            FilesFailure.PathRejected to "Bu klasör yoluna izin verilmiyor.",
             FilesFailure.ServerFailed to "Sunucu bu klasörü listeleyemedi.",
             FilesFailure.Unsupported to "Bu bağlantıda dosyalara göz atılamıyor.",
             FilesFailure.Unknown to TR_NOT_LISTED,

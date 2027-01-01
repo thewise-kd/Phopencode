@@ -6,13 +6,12 @@ internal data class PathSegment(val name: String, val path: String) {
 }
 
 /**
- * The path bar's folders, from the project's [directory] down to [folder], the one shown. The
- * project's folder is one segment named after its last part: the folders above it are not the
- * tree's to open. A [folder] not below [directory], which the tree logic never shows, is one
- * segment of its own after it.
+ * The path bar's folders from [browseRoot] down to [folder]. The root shows its last part;
+ * moving above it takes an explicit Up. A [folder] not below [browseRoot], which the tree
+ * logic never shows, is one segment of its own after it.
  */
-internal fun pathSegments(directory: String, folder: String): List<PathSegment> {
-    val root = directory.trimEnd('/').ifEmpty { "/" }
+internal fun pathSegments(browseRoot: String, folder: String): List<PathSegment> {
+    val root = browseRoot.trimEnd('/').ifEmpty { "/" }
     val shown = folder.trimEnd('/').ifEmpty { "/" }
     val first = PathSegment(name = if (root == "/") root else root.substringAfterLast('/'), path = root)
     if (shown == root) return listOf(first)
