@@ -50,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -134,7 +135,12 @@ fun TreeScreen(
         BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(padding)) {
             // Measure the whole header: both the notice and an error can wrap at large font sizes.
             val minListHeight = with(LocalDensity.current) { PhopencodeTheme.spacing.touchTarget.roundToPx() }
-            var headerHeight by remember(state.outsideProject) { mutableIntStateOf(2 * minListHeight) }
+            // A scrolled-off lazy header cannot report a new size. Retry pinning when its inputs change.
+            var headerHeight by remember(
+                constraints, LocalDensity.current, LocalConfiguration.current.locales,
+                state.outsideProject, state.browseRoot, state.folder,
+                state.loading, state.refreshing, state.error,
+            ) { mutableIntStateOf(2 * minListHeight) }
             val scrollHeader = state.outsideProject && constraints.maxHeight - headerHeight < minListHeight
             val header: @Composable () -> Unit = {
                 TreeHeader(state, onIntent, Modifier.onSizeChanged { headerHeight = it.height })
