@@ -63,6 +63,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Sw
 import io.github.thewisekd.phopencode.core.model.StructuredError
 import io.github.thewisekd.phopencode.feature.chat.ui.composer.COMPOSER_ACTION_TAG
 import io.github.thewisekd.phopencode.feature.chat.ui.composer.COMPOSER_FIELD_TAG
+import io.github.thewisekd.phopencode.feature.chat.ui.composer.Composer
 import io.github.thewisekd.phopencode.feature.chat.ui.composer.assertTouchSizeIsAtLeast
 import io.github.thewisekd.phopencode.feature.chat.ui.status.HUGE_ERROR_TEXT
 import io.github.thewisekd.phopencode.feature.chat.ui.status.STATUS_FAILED_TAG
@@ -219,7 +220,7 @@ class ChatShortWindowTest {
         )
         val field = compose.onNodeWithTag(COMPOSER_FIELD_TAG)
         field.performTouchInput { click() }
-        for (room in listOf(240.dp, 272.dp, 320.dp)) {
+        for (room in listOf(132.dp, 240.dp, 272.dp, 320.dp)) {
             compose.runOnIdle {
                 val keyboard = view.height - px(room).toInt()
                 view.dispatchApplyWindowInsets(
@@ -232,6 +233,22 @@ class ChatShortWindowTest {
             assertEditableLineFits()
             compose.onNodeWithTag(COMPOSER_ACTION_TAG).assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp)
         }
+    }
+
+    @Test
+    fun `the scaled line and caret get the space when only the unpadded composer fits`() {
+        // A 48dp line, 32dp of field decoration and 48dp actions fit, but adding 24dp does not.
+        compose.setContent {
+            ChatTheme(largeText = true) {
+                Composer(ComposerState(enabled = true, draft = "Draft\n".repeat(12)), {}, Modifier.height(132.dp))
+            }
+        }
+        val field = compose.onNodeWithTag(COMPOSER_FIELD_TAG)
+        field.performTouchInput { click() }
+        field.assertIsFocused().assertIsDisplayed()
+        assertEditableLineFits()
+        assertNear(px(132.dp - 48.dp), bounds(COMPOSER_FIELD_TAG).height, "draft above Send")
+        compose.onNodeWithTag(COMPOSER_ACTION_TAG).assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp)
     }
 
     @Test

@@ -84,6 +84,7 @@ import io.github.thewisekd.phopencode.feature.chat.ui.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.ceil
 
 /** The delivery chips' visible height; their touch target is the full 48dp. */
 private val CHIP_HEIGHT = 32.dp
@@ -93,6 +94,24 @@ private val CHECK_SIZE = 18.dp
 
 /** How faint a delivery chip is while it cannot be tapped. */
 private const val DISABLED_ALPHA = 0.38f
+
+/** Reserve one scaled draft line and the action row before either layer of card padding. */
+internal class ComposerHeights(val minimumPx: Int, private val paddedMinimumPx: Int) {
+    fun isCompact(maxHeightPx: Int): Boolean = maxHeightPx < paddedMinimumPx
+}
+
+@Composable
+internal fun composerHeights(): ComposerHeights {
+    val spacing = PhopencodeTheme.spacing
+    val lineHeight = MaterialTheme.typography.bodyLarge.lineHeight
+    val padding = TextFieldDefaults.contentPaddingWithoutLabel()
+    return with(LocalDensity.current) {
+        val field = ceil(lineHeight.toPx()).toInt() + padding.calculateTopPadding().roundToPx() +
+            padding.calculateBottomPadding().roundToPx()
+        val controls = spacing.touchTarget.roundToPx() + maxOf(TextFieldDefaults.MinHeight.roundToPx(), field)
+        ComposerHeights(controls, controls + 2 * (spacing.sm.roundToPx() + spacing.xs.roundToPx()))
+    }
+}
 
 /**
  * Writes and sends a prompt, and stops the running work (P6.6). Draws [state], sends [onIntent]; the
@@ -129,7 +148,7 @@ fun Composer(
     val spacing = PhopencodeTheme.spacing
     BoxWithConstraints(modifier) {
         val bounded = constraints.hasBoundedHeight
-        val compact = maxHeight < (spacing.touchTarget + spacing.sm + spacing.xs) * 2
+        val compact = composerHeights().isCompact(constraints.maxHeight)
         Column(
             modifier = Modifier.padding(horizontal = spacing.md, vertical = if (compact) 0.dp else spacing.sm),
             verticalArrangement = Arrangement.spacedBy(spacing.sm),
