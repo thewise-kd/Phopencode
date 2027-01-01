@@ -4,6 +4,10 @@ import android.text.format.Formatter
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -13,6 +17,7 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
@@ -31,8 +36,12 @@ import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
+import io.github.thewisekd.phopencode.core.model.FileEntry
+import io.github.thewisekd.phopencode.core.model.FileEntryType
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
+import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeEntry
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeSort
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeState
@@ -239,6 +248,38 @@ class TreeScreenBehaviorTest {
     }
 
     @Test
+    fun `resizing at the top keeps the wrapped external header visible`() {
+        val height = mutableStateOf(214.dp)
+        compose.setThemedAt(fontScale = 1f) {
+            ResizableParent(180.dp, height.value)
+        }
+
+        val scrollingNotice = hasText(en.returnToProject) and hasAnyAncestor(hasTestTag(TreeTags.LIST))
+        compose.onNode(scrollingNotice).assertIsDisplayed()
+        compose.runOnIdle { height.value += 2.dp }
+        compose.onNode(scrollingNotice).assertIsDisplayed()
+        compose.onNodeWithContentDescription(en.up).assertIsDisplayed()
+    }
+
+    @Test
+    fun `widening a deeply scrolled tree pins the shorter notice and keeps the same file visible`() {
+        val width = mutableStateOf(180.dp)
+        compose.setThemedAt(fontScale = 1f) {
+            ResizableParent(width.value, 214.dp)
+        }
+
+        val middle = longParent.entries[50].entry
+        compose.onNodeWithTag(TreeTags.LIST).performScrollToKey(middle.path)
+        compose.onNodeWithText(middle.name).assertIsDisplayed()
+        compose.onNodeWithText(en.returnToProject).assertIsNotDisplayed()
+
+        compose.runOnIdle { width.value = 360.dp }
+        compose.onNodeWithText(en.returnToProject).assertIsDisplayed()
+        compose.onNodeWithContentDescription(en.up).assertIsDisplayed()
+        compose.onNodeWithText(middle.name).assertIsDisplayed()
+    }
+
+    @Test
     fun `outside the project options allow hidden files sort and refresh without new folder`() {
         show(parentListing)
 
@@ -392,5 +433,17 @@ class TreeScreenBehaviorTest {
         }
 
         compose.onNodeWithText(size, useUnmergedTree = true).assertExists()
+    }
+}
+
+private val longParent = parentListing.copy(
+    entries = List(100) { TreeEntry(FileEntry(path = "$PARENT/file-$it", type = FileEntryType.File)) },
+)
+
+@Composable
+private fun ResizableParent(width: Dp, height: Dp) {
+    // Legacy Robolectric doesn't wrap like a phone. Give the narrow header taller button rows.
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides if (width < 240.dp) 64.dp else 48.dp) {
+        TreeScreen(route, longParent, {}, Modifier.requiredSize(width, height))
     }
 }

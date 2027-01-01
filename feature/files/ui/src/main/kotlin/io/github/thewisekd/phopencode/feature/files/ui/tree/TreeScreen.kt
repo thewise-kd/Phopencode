@@ -11,7 +11,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,7 +40,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -49,10 +47,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -132,30 +128,23 @@ fun TreeScreen(
             TopAction(TreeIcons.More, R.string.files_tree_more) { optionsOpen = true }
         },
     ) { padding ->
-        BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(padding)) {
-            // Measure the whole header: both the notice and an error can wrap at large font sizes.
-            val minListHeight = with(LocalDensity.current) { PhopencodeTheme.spacing.touchTarget.roundToPx() }
-            // A scrolled-off lazy header cannot report a new size. Retry pinning when its inputs change.
-            var headerHeight by remember(
-                constraints, LocalDensity.current, LocalConfiguration.current.locales,
-                state.outsideProject, state.browseRoot, state.folder,
-                state.loading, state.refreshing, state.error,
-            ) { mutableIntStateOf(2 * minListHeight) }
-            val scrollHeader = state.outsideProject && constraints.maxHeight - headerHeight < minListHeight
-            val header: @Composable () -> Unit = {
-                TreeHeader(state, onIntent, Modifier.onSizeChanged { headerHeight = it.height })
-            }
-            Column(modifier = Modifier.fillMaxSize()) {
-                if (!scrollHeader) header()
-                key(state.folder) {
-                    EntryList(
-                        state = state,
-                        onIntent = onIntent,
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                        header = if (scrollHeader) header else null,
-                    )
+        val minListHeight = PhopencodeTheme.spacing.touchTarget
+        SubcomposeLayout(Modifier.fillMaxSize().padding(padding)) { constraints ->
+            // Decide before measuring the list: even temporarily dropping a lazy header changes
+            // its scroll anchor. The size probe must never expose a second set of controls.
+            val scrollHeader = if (state.outsideProject) {
+                val probe = subcompose("probe") {
+                    Box(Modifier.clearAndSetSemantics {}) { TreeHeader(state, onIntent) }
+                }.single().measure(constraints.copy(minHeight = 0))
+                constraints.maxHeight - probe.height < minListHeight.roundToPx()
+            } else false
+            val body = subcompose("body") {
+                Column {
+                    if (!scrollHeader) TreeHeader(state, onIntent)
+                    key(state.folder) { EntryList(state, onIntent, scrollHeader) }
                 }
-            }
+            }.single().measure(constraints)
+            layout(body.width, body.height) { body.placeRelative(0, 0) }
         }
     }
     if (optionsOpen) {
@@ -164,8 +153,8 @@ fun TreeScreen(
 }
 
 @Composable
-private fun TreeHeader(state: TreeState, onIntent: (TreeIntent) -> Unit, modifier: Modifier) {
-    Column(modifier) {
+private fun TreeHeader(state: TreeState, onIntent: (TreeIntent) -> Unit) {
+    Column {
         if (state.outsideProject) {
             ReadOnlyNotice(onReturn = { onIntent(TreeIntent.ReturnToProject) })
         }
@@ -338,16 +327,11 @@ private fun StillProgress(@StringRes text: Int, tag: String) {
 
 /** The rows, or what an empty folder says. Keyed by path: thousands of rows scroll smoothly. */
 @Composable
-private fun EntryList(
-    state: TreeState,
-    onIntent: (TreeIntent) -> Unit,
-    modifier: Modifier,
-    header: (@Composable () -> Unit)?,
-) {
+private fun EntryList(state: TreeState, onIntent: (TreeIntent) -> Unit, scrollHeader: Boolean) {
     val listState = rememberLazyListState()
-    LazyColumn(state = listState, modifier = modifier.testTag(TreeTags.LIST)) {
-        if (header != null) {
-            item(key = "header", contentType = "header") { header() }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize().testTag(TreeTags.LIST)) {
+        if (scrollHeader) {
+            item(key = "header", contentType = "header") { TreeHeader(state, onIntent) }
         }
         if (state.isEmpty) {
             item(key = "empty", contentType = "empty") {
