@@ -14,6 +14,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerContent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerMode
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerState
+import io.github.thewisekd.phopencode.feature.files.ui.setThemedAt
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -69,6 +70,17 @@ class ViewerBehaviorTest {
         compose.onNodeWithTag(ViewerTags.EDIT).performClick()
 
         assertEquals(listOf<ViewerIntent>(ViewerIntent.Edit), harness.intents)
+    }
+
+    @Test
+    fun `read-only text cannot be sent even when the caller supplies a handoff callback`() {
+        val route = routeOf(CODE_PATH).copy(readOnly = true)
+        compose.setThemedAt {
+            ViewerScreen(route, CODE, onIntent = {}, onSendToChat = {})
+        }
+
+        compose.onNodeWithTag(ViewerTags.CODE).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Send to chat").assertDoesNotExist()
     }
 
     @Test

@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
@@ -23,6 +24,7 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorEvent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.EditorState
+import io.github.thewisekd.phopencode.feature.files.logic.contract.FileOpsDialog
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileOpsEvent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileOpsIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FileOpsPresenter
@@ -45,11 +47,11 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerEvent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerPresenter
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerState
+import io.github.thewisekd.phopencode.feature.files.ui.ops.FileOpsTags
 import java.util.Collections
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import org.junit.After
 import org.junit.Before
@@ -73,7 +75,7 @@ private class Recording<S, I, E>(initial: S) : Presenter<S, I, E> {
     val sent = Channel<E>(Channel.UNLIMITED)
     val intents: MutableList<I> = Collections.synchronizedList(mutableListOf())
 
-    override val state: StateFlow<S> = MutableStateFlow(initial)
+    override val state = MutableStateFlow(initial)
     override val events: Flow<E> = sent.receiveAsFlow()
 
     override fun onIntent(intent: I) {
@@ -198,6 +200,46 @@ class FilesGraphTest {
         back()
         send(tree, TreeEvent.OpenTransfer(SRC))
         assertEquals(listOf(ConnectRoute.ServerList, FilesRoute.Tree(ROOT), FilesRoute.Transfer(ROOT, SRC)), backStack())
+    }
+
+    @Test
+    fun `an external file uses the root from its event and cannot navigate to the editor`() {
+        tree.state.value = TreeState(directory = ROOT, folder = "/srv", browseRoot = "/srv")
+        setNavHost()
+        open(FilesRoute.Tree(ROOT))
+        val sibling = "/srv/diğer klasör"
+        val file = "$sibling/main.kt"
+
+        // The tree may have moved on before the graph collects the event.
+        send(tree, TreeEvent.OpenFile(file, browseRoot = sibling))
+        val stack = listOf(ConnectRoute.ServerList, FilesRoute.Tree(ROOT), FilesRoute.Viewer(sibling, file, readOnly = true))
+        assertEquals(stack, backStack())
+        send(viewer, ViewerEvent.OpenEditor)
+        assertEquals(stack, backStack())
+
+        send(viewer, ViewerEvent.Close)
+        assertEquals(listOf(ConnectRoute.ServerList, FilesRoute.Tree(ROOT)), backStack())
+    }
+
+    @Test
+    fun `leaving the project hides the operations layer and ignores queued project actions`() {
+        ops.state.value = FileOpsState(dialog = FileOpsDialog.NewFolder(ROOT))
+        setNavHost()
+        open(FilesRoute.Tree(ROOT))
+        compose.onNodeWithTag(FileOpsTags.NAME_DIALOG).assertExists()
+
+        tree.state.value = TreeState(directory = ROOT, folder = "/srv", browseRoot = "/srv")
+        compose.onNodeWithTag(FileOpsTags.NAME_DIALOG).assertDoesNotExist()
+        send(tree, TreeEvent.OpenActions(FileOpsRequest.NewFolder("/srv")))
+        send(tree, TreeEvent.OpenSearch)
+        send(tree, TreeEvent.OpenTransfer("/srv"))
+        send(ops, FileOpsEvent.OpenEditor(FILE))
+        send(ops, FileOpsEvent.Download(FILE, SRC))
+
+        assertTrue(intents(ops).isEmpty())
+        tree.state.value = TreeState(directory = ROOT)
+        compose.waitForIdle()
+        assertEquals(listOf(ConnectRoute.ServerList, FilesRoute.Tree(ROOT)), backStack())
     }
 
     @Test

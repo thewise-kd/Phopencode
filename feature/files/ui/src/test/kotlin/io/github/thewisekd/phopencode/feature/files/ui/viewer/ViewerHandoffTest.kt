@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
@@ -190,6 +191,17 @@ class ViewerHandoffTest {
         compose.onNodeWithContentDescription("Send to chat").assertDoesNotExist()
         open(chat, routeOf("$ROOT/../private"))
         compose.onNodeWithContentDescription("Send to chat").assertDoesNotExist()
+    }
+
+    @Test
+    fun `a file under an external root opens without edit or handoff even above an active chat`() {
+        host()
+        open(chat, FilesRoute.Viewer("/srv", "/srv/other/main.kt", readOnly = true))
+
+        compose.onNodeWithTag(ViewerTags.CODE).assertIsDisplayed()
+        compose.onNodeWithTag(ViewerTags.EDIT).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Send to chat").assertDoesNotExist()
+        assertNull(store.consume(chat.sessionId))
     }
 
     @Test

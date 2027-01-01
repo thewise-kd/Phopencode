@@ -8,9 +8,19 @@ sealed interface FilesRoute : Route {
     @Serializable
     data class Tree(val directory: String) : FilesRoute
 
-    /** @property line The 1-based line to show, as a search result gives it. */
+    /**
+     * @property line The 1-based line to show, as a search result gives it.
+     * @property readOnly [directory] is an external browse root, so editing and chat handoff are disabled.
+     */
     @Serializable
-    data class Viewer(val directory: String, val path: String, val line: Int? = null) : FilesRoute
+    data class Viewer(
+        val directory: String,
+        val path: String,
+        val line: Int? = null,
+        val readOnly: Boolean = false,
+    ) : FilesRoute {
+        override fun toString(): String = "Viewer(directory=***, path=***, line=$line, readOnly=$readOnly)"
+    }
 
     @Serializable
     data class Editor(val directory: String, val path: String) : FilesRoute

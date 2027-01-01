@@ -66,7 +66,7 @@ internal object ViewerTags {
  * One file, read-only. Draws [state] and sends [onIntent]; it decides nothing.
  *
  * - The top bar names the file; its back button sends [ViewerIntent.Close], and an Edit button,
- *   shown only when [ViewerState.canEdit], sends [ViewerIntent.Edit].
+ *   shown only for editable project text, sends [ViewerIntent.Edit]. External files have no actions.
  * - Text shows in the highlighted code view (P8.3), with the language from the path's extension.
  *   Markdown shows rendered (P6.2) or raw by [ViewerState.mode], with a switch that sends
  *   [ViewerIntent.SetMode]. Text with invalid UTF-8 shows a warning above it.
@@ -98,6 +98,7 @@ fun ViewerScreen(
         modifier = modifier.fillMaxSize().testTag("placeholder:$route"),
         onBack = { onIntent(ViewerIntent.Close) },
         actions = {
+            if (route.readOnly) return@PhopencodeScaffold
             val content = state.content
             if (onSendToChat != null && !state.loading && content != null && state.path == route.path) {
                 projectRelativePath(route.directory, route.path)?.let { path ->

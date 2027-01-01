@@ -72,7 +72,7 @@ private const val DOWNLOAD = "files.download"
  * - The tree opens a file in the viewer, the search, and the transfers of its folder. Its
  *   destination also runs the file operations: the tree's menu requests go to them, and a change
  *   they made refreshes the tree. Their download opens the transfers with the file waiting; their
- *   edit opens the editor.
+ *   edit opens the editor. Outside the project the tree only opens a read-only viewer.
  * - The viewer opens the editor; the search opens a file in the viewer at its line, or a folder in
  *   the tree it was opened from (or in a new tree when there is none of the same project below).
  * - The tree and the viewer refresh whenever they are shown again, as after the editor saved or
@@ -94,15 +94,26 @@ fun NavGraphBuilder.filesGraph(navController: NavController) {
             }
         }
         CollectEvents(tree) { event ->
+            val inProject = !tree.state.value.outsideProject
             when (event) {
-                is TreeEvent.OpenFile -> navController.navigate(FilesRoute.Viewer(route.directory, event.path))
-                TreeEvent.OpenSearch -> navController.navigate(FilesRoute.Search(route.directory))
-                is TreeEvent.OpenTransfer -> navController.navigate(FilesRoute.Transfer(route.directory, event.folder))
-                is TreeEvent.OpenActions -> ops.onIntent(FileOpsIntent.Open(event.request))
+                is TreeEvent.OpenFile -> navController.navigate(
+                    FilesRoute.Viewer(
+                        directory = event.browseRoot ?: route.directory,
+                        path = event.path,
+                        readOnly = event.browseRoot != null,
+                    ),
+                )
+                TreeEvent.OpenSearch -> if (inProject) navController.navigate(FilesRoute.Search(route.directory))
+                is TreeEvent.OpenTransfer -> if (inProject) {
+                    navController.navigate(FilesRoute.Transfer(route.directory, event.folder))
+                }
+                is TreeEvent.OpenActions -> if (inProject) ops.onIntent(FileOpsIntent.Open(event.request))
                 TreeEvent.Close -> navController.popBackStack()
             }
         }
         CollectEvents(ops) { event ->
+            // Drain queued events even outside the project so they cannot fire on return.
+            if (tree.state.value.outsideProject) return@CollectEvents
             when (event) {
                 is FileOpsEvent.Changed -> tree.onIntent(TreeIntent.Refresh)
                 is FileOpsEvent.Download ->
@@ -111,20 +122,24 @@ fun NavGraphBuilder.filesGraph(navController: NavController) {
             }
         }
         val treeState by tree.state.collectAsStateWithLifecycle()
-        val opsState by ops.state.collectAsStateWithLifecycle()
         Box(Modifier.fillMaxSize()) {
             TreeScreen(route, treeState, tree::onIntent)
-            FileOpsLayer(opsState, ops::onIntent)
+            if (!treeState.outsideProject) {
+                val opsState by ops.state.collectAsStateWithLifecycle()
+                FileOpsLayer(opsState, ops::onIntent)
+            }
         }
     }
     composable<FilesRoute.Viewer> { entry ->
         val route = entry.toRoute<FilesRoute.Viewer>()
-        val sendToChat = navController.viewerChatAction(entry)
+        val sendToChat = if (route.readOnly) null else navController.viewerChatAction(entry)
         val viewer = rememberPresenter<ViewerPresenter>(route)
         OnShown { again -> if (again) viewer.onIntent(ViewerIntent.Refresh) }
         CollectEvents(viewer) { event ->
             when (event) {
-                ViewerEvent.OpenEditor -> navController.navigate(FilesRoute.Editor(route.directory, route.path))
+                ViewerEvent.OpenEditor -> if (!route.readOnly) {
+                    navController.navigate(FilesRoute.Editor(route.directory, route.path))
+                }
                 ViewerEvent.Close -> navController.popBackStack()
             }
         }
