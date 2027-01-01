@@ -13,6 +13,8 @@ import org.robolectric.annotation.Config
 class EnglishComposerTest : ComposerLanguageContract() {
     override val strings = ExpectedComposerStrings(
         attach = "Attach image",
+        showImages = "Show attached images",
+        fourImages = "Attached images: 4",
         removeSecond = "Remove image 2",
         rejected = "Could not attach this image. Choose a smaller PNG, JPEG or WebP image.",
         full = "You can attach up to 4 images per message.",

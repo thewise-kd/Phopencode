@@ -14,7 +14,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasAnyChild
@@ -88,6 +91,50 @@ class ComposerLayoutTest {
         assertTrue(three > one + TOLERANCE, "three lines ($three) must be taller than one ($one)")
         assertTrue(most > three + TOLERANCE, "$COMPOSER_MAX_LINES lines ($most) must be taller than three ($three)")
         assertClose(most, many, "forty lines stay as tall as $COMPOSER_MAX_LINES")
+    }
+
+    @Test
+    fun `picking an image with a viewport filling draft keeps its count and removal within reach`() {
+        val image = PendingImage(byteArrayOf(1), "image/png", "photo.png")
+        val draft = running(lines(40))
+        val state = mutableStateOf(draft)
+        val intents = mutableListOf<ComposerIntent>()
+        compose.setContent {
+            PhopencodeTheme {
+                Composer(state.value, { intents += it }, Modifier.width(240.dp).height(96.dp))
+            }
+        }
+
+        val field = compose.onNodeWithTag(COMPOSER_FIELD_TAG)
+        field.performTouchInput { click() }
+        val attach = compose.onNodeWithTag(COMPOSER_ATTACH_TAG)
+        val before = attach.getBoundsInRoot()
+        attach.performTouchInput { click() }
+        state.value = draft.copy(readingImage = true)
+        attach.assertIsNotEnabled()
+        state.value = draft.copy(images = listOf(image))
+
+        val remove = compose.onNodeWithContentDescription("Remove image 1")
+        remove.assertIsNotDisplayed()
+        field.assertIsDisplayed()
+        val badge = compose.onNodeWithText("1", useUnmergedTree = true)
+        badge.assertIsDisplayed()
+        assertEquals(before, attach.getBoundsInRoot())
+        assertEquals("Attached images: 1", attach.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        compose.onNodeWithTag(COMPOSER_ACTION_TAG).assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp)
+
+        // Use only the fixed button, not a test scroll to the offscreen thumbnail.
+        compose.onNodeWithContentDescription("Show attached images").assertTouchSizeIsAtLeast(48.dp).performTouchInput { click() }
+        compose.onNodeWithContentDescription("Attach image").performTouchInput { click() }
+        remove.assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp).performTouchInput { click() }
+        compose.runOnIdle {
+            assertEquals(listOf(ComposerIntent.PickImage, ComposerIntent.PickImage, ComposerIntent.RemoveImage(image)), intents)
+        }
+        state.value = draft
+        badge.assertDoesNotExist()
+        remove.assertDoesNotExist()
+        field.assertIsDisplayed()
+        compose.onNodeWithContentDescription("Attach image").assertIsDisplayed()
     }
 
     @Test

@@ -1,5 +1,8 @@
 package io.github.thewisekd.phopencode.feature.chat.ui.composer
 
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -10,6 +13,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.navigation.PendingImage
+import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.AttachmentError
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ChatFailure
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerAction
@@ -27,6 +31,8 @@ import kotlin.test.assertEquals
  */
 internal data class ExpectedComposerStrings(
     val attach: String,
+    val showImages: String,
+    val fourImages: String,
     val removeSecond: String,
     val rejected: String,
     val full: String,
@@ -69,6 +75,22 @@ abstract class ComposerLanguageContract {
         harness.state.value = ready().copy(images = images.take(2), sending = true)
         named(strings.attach).assertIsNotEnabled()
         named(strings.removeSecond).assertIsNotEnabled()
+    }
+
+    @Test
+    fun `at the image limit TalkBack can reveal and remove attachments but not add another`() {
+        val images = List(4) { PendingImage(byteArrayOf(1), "image/png", "private.png") }
+        val state = ready("line\n".repeat(40)).copy(images = images)
+        val intents = mutableListOf<ComposerIntent>()
+        compose.setContent {
+            PhopencodeTheme { Composer(state, { intents += it }, Modifier.height(96.dp)) }
+        }
+        val reveal = compose.onNodeWithContentDescription(strings.showImages).assertIsDisplayed().assertIsEnabled()
+        assertEquals(strings.fourImages, reveal.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        reveal.performClick()
+        compose.onNodeWithContentDescription(strings.attach).assertIsNotEnabled()
+        compose.onNodeWithContentDescription(strings.removeSecond).assertIsDisplayed().performClick()
+        assertEquals(listOf<ComposerIntent>(ComposerIntent.RemoveImage(images[1])), intents)
     }
 
     @Test

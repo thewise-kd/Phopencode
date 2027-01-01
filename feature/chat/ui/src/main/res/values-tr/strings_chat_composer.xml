@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="chat_composer_attach_image">Görsel ekle</string>
+    <string name="chat_composer_show_images">Ekli görselleri göster</string>
+    <string name="chat_composer_image_count">Ekli görsel sayısı: %1$d</string>
     <string name="chat_composer_remove_image">%1$d. görseli kaldır</string>
     <string name="chat_composer_reading_image">Görsel hazırlanıyor…</string>
     <string name="chat_composer_images_removed">%1$s Yeniden denemeden önce görselleri tekrar ekleyin.</string>

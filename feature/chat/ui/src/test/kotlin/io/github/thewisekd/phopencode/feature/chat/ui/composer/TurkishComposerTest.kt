@@ -13,6 +13,8 @@ import org.robolectric.annotation.Config
 class TurkishComposerTest : ComposerLanguageContract() {
     override val strings = ExpectedComposerStrings(
         attach = "Görsel ekle",
+        showImages = "Ekli görselleri göster",
+        fourImages = "Ekli görsel sayısı: 4",
         removeSecond = "2. görseli kaldır",
         rejected = "Bu görsel eklenemedi. Daha küçük bir PNG, JPEG veya WebP görseli seçin.",
         full = "Her mesaja en fazla 4 görsel ekleyebilirsiniz.",

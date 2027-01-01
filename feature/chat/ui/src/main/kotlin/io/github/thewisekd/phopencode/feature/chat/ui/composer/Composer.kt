@@ -16,11 +16,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Badge
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,8 +38,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -45,6 +52,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -54,6 +64,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.api.Prompt
@@ -70,6 +82,7 @@ import io.github.thewisekd.phopencode.feature.chat.logic.contract.ComposerState
 import io.github.thewisekd.phopencode.feature.chat.logic.contract.SendFailure
 import io.github.thewisekd.phopencode.feature.chat.ui.R
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** The delivery chips' visible height; their touch target is the full 48dp. */
@@ -99,7 +112,8 @@ private const val DISABLED_ALPHA = 0.38f
  * when the composer has a height limit; otherwise it sits above the card.
  *
  * The field grows with the draft up to [COMPOSER_MAX_LINES] lines or its viewport, then scrolls
- * inside. On a short window scroll up for the delivery choice and images; new errors show first.
+ * inside. On a short window scroll up for the delivery choice or tap the image count to reveal
+ * the thumbnails. New errors show first.
  * The host handles the IME and `ChatScreen` applies the remaining `safeDrawingPadding`.
  * The composer only needs the space it is given.
  *
@@ -127,21 +141,29 @@ fun Composer(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
             ) {
                 Column(Modifier.padding(vertical = if (compact) 0.dp else spacing.xs)) {
+                    val imageStrip = remember { BringIntoViewRequester() }
+                    val scope = rememberCoroutineScope()
+                    var imagesVisible by remember(state.images.isNotEmpty()) { mutableStateOf(false) }
                     // Measure Send first. An unbounded parent already handles scrolling.
-                    DraftContent(state, onIntent, if (bounded) Modifier.weight(1f, fill = false) else Modifier)
+                    DraftContent(
+                        state = state,
+                        onIntent = onIntent,
+                        modifier = if (bounded) Modifier.weight(1f, fill = false) else Modifier,
+                        imageStrip = imageStrip,
+                        onImagesVisible = { imagesVisible = it },
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(start = spacing.sm, end = spacing.xs),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(spacing.sm),
                     ) {
                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) { controls() }
-                        IconButton(
-                            onClick = { onIntent(ComposerIntent.PickImage) },
-                            enabled = state.enabled && !state.sending && !state.readingImage && state.images.size < Prompt.MAX_IMAGES,
-                            modifier = Modifier.size(48.dp).testTag(COMPOSER_ATTACH_TAG),
-                        ) {
-                            Icon(PhopencodeIcons.Attach, stringResource(R.string.chat_composer_attach_image))
-                        }
+                        AttachImage(
+                            state = state,
+                            imagesVisible = imagesVisible,
+                            showImages = { scope.launch { imageStrip.bringIntoView() } },
+                            pickImage = { onIntent(ComposerIntent.PickImage) },
+                        )
                         SendOrStop(state, onIntent)
                     }
                 }
@@ -151,14 +173,22 @@ fun Composer(
 }
 
 @Composable
-private fun DraftContent(state: ComposerState, onIntent: (ComposerIntent) -> Unit, modifier: Modifier) {
+private fun DraftContent(
+    state: ComposerState,
+    onIntent: (ComposerIntent) -> Unit,
+    modifier: Modifier,
+    imageStrip: BringIntoViewRequester,
+    onImagesVisible: (Boolean) -> Unit,
+) {
     BoxWithConstraints(modifier) {
         val bounded = constraints.hasBoundedHeight
+        val viewport = constraints.maxHeight
         val fieldLimit = if (bounded) Modifier.heightIn(max = maxHeight) else Modifier
         val content = if (bounded) {
             // Anchor the field as the IME shrinks the viewport, without fighting a user's
             // scroll. A new inline error instead starts at the top so it can be dismissed.
-            val scroll = key(state.attachmentError, state.error) { rememberScrollState() }
+            // Return to the draft when the last thumbnail is removed, even with delivery chips.
+            val scroll = key(state.attachmentError, state.error, state.images.isEmpty()) { rememberScrollState() }
             Modifier.verticalScroll(scroll, reverseScrolling = state.attachmentError == null && state.error == null)
         } else Modifier
         Column(content) {
@@ -169,7 +199,15 @@ private fun DraftContent(state: ComposerState, onIntent: (ComposerIntent) -> Uni
                 state.stopping -> StillProgress(stringResource(R.string.chat_composer_stopping))
                 state.readingImage -> StillProgress(stringResource(R.string.chat_composer_reading_image))
             }
-            if (state.images.isNotEmpty()) ImageChips(state, onIntent)
+            if (state.images.isNotEmpty()) {
+                ImageChips(
+                    state = state,
+                    onIntent = onIntent,
+                    modifier = Modifier.bringIntoViewRequester(imageStrip).onGloballyPositioned {
+                        onImagesVisible(it.boundsInRoot().height >= minOf(viewport, it.size.height))
+                    },
+                )
+            }
             // Keep the caret in the field's own viewport even when its parent scrolls.
             // Never save internal editing state: drafts belong to the in-memory presenter.
             CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
@@ -218,9 +256,41 @@ private fun SendFailure.message(imagesRemoved: Boolean): String = when (this) {
     SendFailure.ImageUnavailable -> stringResource(R.string.chat_composer_image_unavailable)
 }
 
+/** Reveal clipped thumbnails before offering another pick, even at the attachment limit. */
 @Composable
-private fun ImageChips(state: ComposerState, onIntent: (ComposerIntent) -> Unit) {
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = PhopencodeTheme.spacing.sm)) {
+private fun AttachImage(state: ComposerState, imagesVisible: Boolean, showImages: () -> Unit, pickImage: () -> Unit) {
+    val count = state.images.size
+    val reveal = count > 0 && !imagesVisible
+    val action = stringResource(if (reveal) R.string.chat_composer_show_images else R.string.chat_composer_attach_image)
+    val description = if (count > 0) stringResource(R.string.chat_composer_image_count, count) else null
+    IconButton(
+        onClick = if (reveal) showImages else pickImage,
+        enabled = !state.sending && (reveal || (state.enabled && !state.readingImage && count < Prompt.MAX_IMAGES)),
+        modifier = Modifier.size(48.dp).testTag(COMPOSER_ATTACH_TAG).semantics {
+            if (description != null) {
+                stateDescription = description
+                liveRegion = LiveRegionMode.Polite
+            }
+        },
+    ) {
+        if (count == 0) {
+            Icon(PhopencodeIcons.Attach, action)
+        } else {
+            // Keep the single digit inside the round icon, even with large system fonts.
+            Box(Modifier.size(32.dp)) {
+                Icon(PhopencodeIcons.Attach, action, Modifier.align(Alignment.BottomStart))
+                Badge(Modifier.align(Alignment.TopEnd).size(18.dp).clearAndSetSemantics {}) {
+                    val digit = with(LocalDensity.current) { 12.dp.toSp() }
+                    Text(count.toString(), fontSize = digit, lineHeight = digit, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImageChips(state: ComposerState, onIntent: (ComposerIntent) -> Unit, modifier: Modifier) {
+    Row(modifier.horizontalScroll(rememberScrollState()).padding(horizontal = PhopencodeTheme.spacing.sm)) {
         state.images.forEachIndexed { index, image ->
             key(image) {
                 IconButton(
