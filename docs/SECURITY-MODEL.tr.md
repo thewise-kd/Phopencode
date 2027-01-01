@@ -8,7 +8,7 @@ telefonunu, sunucunu ya da ntfy konunu ele geçiren birinin neler yapabileceği.
 [INSTALL.tr.md](INSTALL.tr.md) dosyasında anlatılır; güvenlik açıkları
 [SECURITY.md](../SECURITY.md) dosyasında anlatıldığı gibi bildirilir.
 
-Yayımlanan en son APK **v0.2.0**'dır. **P16** ya da **P17** ile işaretlenen değişiklikler daha
+Yayımlanan en son APK **v0.2.0**'dır. **P16**, **P17** ya da **P18** ile işaretlenen değişiklikler daha
 sonra kaynak koda eklendi. Kaynak kod hâlâ aynı sürüm numarasını taşısa da bu değişiklikler o
 APK'da yoktur.
 
@@ -33,7 +33,7 @@ APK'da yoktur.
 
 - SSH kimlik bilgilerin: parolalar, özel anahtarlar ve onların parolaları.
 - `opencode serve` sunucularının parolaları.
-- Sunucunda kalan kodun, oturumların ve yapay zekâ konuşmaların.
+- Kodun, oturumların ve opencode ile paylaştığın ekler dahil yapay zekâ konuşmaların.
 - Bildirimlerine erişim sağlayan ntfy konusu.
 - Uygulamanın zarar vermemesi ve ele geçirmemesi gereken sunucunun kendisi.
 
@@ -42,7 +42,8 @@ APK'da yoktur.
 - **Sunucun ve onun SSH kullanıcısı.** Uygulama o kullanıcı olarak çalışır ve sunucunun
   gönderdiğini gösterir. Sunucuyu denetleyen, uygulamanın ne gördüğünü de denetler.
 - **Android ve telefonun kilit ekranı.** Uygulama Android'in uygulama yalıtımına, dosya tabanlı
-  şifrelemesine ve Android Keystore'a dayanır. Kendi kilidi yoktur.
+  şifrelemesine ve Android Keystore'a dayanır. İsteğe bağlı uygulama kilidi (P18) de kimliğini
+  doğrulamak için Android'e güvenir.
 - **Onayladığın SSH sunucu anahtarı.** Bir saldırganın anahtarını onaylarsan ortadaki adam
   saldırısına karşı koruma ortadan kalkar.
 - **ntfy sunucusu** (varsayılan olarak `ntfy.sh`): bildirimlerin gizliliği için değil, iletimi
@@ -68,6 +69,7 @@ Her şey uygulamanın, diğer uygulamaların okuyamadığı özel depolama alan�
 | Onaylanmış sunucu anahtarları: adres, port, SHA-256 parmak izi | DataStore dosyası |
 | SSH anahtar listesi: ad, tür, parmak izi, açık anahtar | DataStore dosyası; özel anahtarlara yalnızca başvuru tutar, onların kendisini asla |
 | Sunucu başına son klasörler ve ayarlar (dil, tema, dosya boyutu sınırı) | DataStore dosyaları |
+| Uygulama kilidi (P18): açık olup olmadığı, bekleme süresi ve değişiklik sayacı | Ayrı bir DataStore dosyası (`app_lock.json`); başlangıçta kapalı, süre: hemen |
 | Kullanım kılavuzu tamamlandı ya da atlandı (`guideSeen`), ilk önizleme notu kabul edildi (`previewNoticeAccepted`) | DataStore'da tutulan iki değer; başlangıçta ikisi de `false` |
 | Bildirim izni istendi (`keepalive_notifications_asked`), bağlantı bilerek kesildi (`restore_disconnected`) | Yedeklenmeyen klasörde işaret dosyaları |
 
@@ -85,18 +87,82 @@ anahtarların hiçbir yedeğe girmez.
 gösterirken onları sunucudan yükler. İndirdiğin bir dosya yalnızca sistem dosya seçicisinde
 seçtiğin yere gider. Sohbetten kopyaladığın metin Android panosuna gider.
 
-**Ekran yakalama (P16).** `MainActivity`, penceresinde `FLAG_SECURE` kullanır. Android bu
-pencerenin ekran görüntüsünün ve kaydının alınmasını engeller, içeriğini son uygulamalar
-ekranında gizler. Bu koruma kopyalanan metni, bildirimleri ya da başkasının elindeki kilidi
-açık telefonu kapsamaz.
+**Ekran yakalama (P18).** Phopencode, sohbet dahil tüm ekranlarda varsayılan olarak ekran
+görüntüsü ve ekran kaydı almana izin verir. Paylaşmadan önce gizli bilgilerin görünmediğini
+kontrol et. Android 13 ve üzerinde `MainActivity`, uygulama içeriğini son uygulamalar ekranında
+gizlemek için `setRecentsScreenshotEnabled(false)` çağrısını yapar. Daha eski sürümlerde son
+uygulamalar ekranında en son açtığın ekran görünebilir.
+
+### Uygulama kilidi (P18)
+
+**Ayarlar → Uygulama kilidi** varsayılan olarak kapalıdır. Açmak için Android'de kimlik
+doğrulamanın kullanılabilir olması gerekir. `BiometricPrompt` cihazın PIN'ini, desenini ya da
+parolasını (`DEVICE_CREDENTIAL`) veya biyometrik doğrulamayı kabul eder. API 30 ve üzerinde
+`BIOMETRIC_STRONG`, API 26–29'da daha zayıf algılayıcıları da kabul eden `BIOMETRIC_WEAK`
+kullanılır. Phopencode bu denetim için PIN, parola ya da biyometrik veri saklamaz.
+
+Kilitliyken `phopencode://pending` gibi bildirim bağlantılarıyla açılanlar dahil uygulama
+ekranları hem kullanıcıdan hem de TalkBack'ten gizlenir. Uygulama sıfırdan başladığında ve arka
+planda bekleme süresi (hemen, 1 dakika veya 5 dakika) dolduktan sonra döndüğünde doğrulama
+gerekir. Telefonu döndürmek tek başına uygulamayı kilitlemez. Doğrulamayı iptal edersen ya da
+cihazda doğrulama yapılamazsa kilitli ekranın içeriği gizli kalır. Android'in ekran kilidini
+yeniden ayarla ve tekrar denemek için **Kilidi aç**'a dokun. Kilidi devre dışı bırakmak için
+yeniden doğrulama gerekir. Kilit ayarlarını değiştirdiğinde ya da tüm verileri sildiğinde,
+devam eden doğrulamanın sonucu geçersiz olur. Doğrulama tamamlanmadan önce aynı ayarlara
+geri dönsen bile bu sonuç kullanılamaz.
+
+Diğer ayarların saklandığı dosya bozulup sıfırlansa da kilit ayarları korunur. Kilit dosyasının
+kendisi bozulursa uygulama bekleme süresi tanımadan kimlik doğrulaması ister.
+
+Kilit arayüzü korur. Ek şifreleme sağlamaz, kayıtlı anahtarın her kullanımında doğrulama
+istemez, SSH bağlantısını kesmez ve bildirimleri gizlemez.
+
+### Sohbet taslakları ve ekleri (P18)
+
+**Sohbete gönder** mesaj göndermeden etkin sohbete döner. `ChatHandoffStore` yalnızca bellekte,
+oturum başına bir, mevcut bağlantıda toplam en fazla dört bekleyen öğe tutar. Her öğe en fazla
+8 KiB UTF-8 metin, proje köküne göre bir dosya yolu ve bir görsel taşıyabilir. Sohbet öğeyi bir
+kez alır. Bağlantı kesildiğinde, sunucu değiştiğinde ya da tüm veriler silindiğinde bekleyen
+öğeler temizlenir.
+
+- **Eklenen metin.** Konsol, dosya veya fark alıntısı düzenlenebilir taslağın parçası olur.
+  Kaynak ekranı kapatmak veya bekleyen öğeyi temizlemek bu metni silmez. Phopencode taslağı
+  bellekte tutar; loglara, diske ya da Android'in kaydettiği duruma (`Bundle`) yazmaz.
+  Klavyen, yazdığın metin gibi bu metni de görebilir. Konsol köprünün gizli değerini kaldırır;
+  alıntı hazırlanırken tanınan web adreslerinden kimlik bilgileri, sorgular ve `#` ile başlayan
+  kısımlar çıkarılır. Başka gizli bilgiler ve güvenilmeyen talimatlar kalabilir. Göndermeden
+  önce taslağı incele.
+- **Dosya ekleri.** Dosya ve Git işlemleri dosya yolunu ayrıca ekler. Tek bir satır ya da
+  değişiklik bloğu seçsen bile opencode bu yoldan sunucudaki **dosyanın tamamını** okuyabilir.
+  İçerik ekranda gördüğün sürümden farklı olabilir. 8 KiB sınırı yalnızca alıntı için geçerlidir.
+  Sadece alıntıyı göndermek için dosya ekini kaldır. Eki kaldırmak metni, metni silmek de eki
+  kaldırmaz. Dosya yolu ile eklenen bir sunucu görseli telefondaki fotoğraf işlemlerinden geçmez.
+- **Fotoğraflar.** Android'in fotoğraf seçicisi (`PickVisualMedia`) geniş depolama izni
+  gerektirmeden seçilen görsele erişim verir. Seçilen JPEG, PNG ve WebP dosyalarının sınırları
+  4 MiB, toplam 64 milyon piksel ve kenar başına 32768 pikseldir. Uygulama pikselleri yeniden
+  işleyip genel bir dosya adıyla kodlar ve EXIF/GPS üst verilerini kaldırır. Asıl dosya değişmez.
+- **Önizleme ekran görüntüleri.** İstediğinde uygulama WebView'de görünen kısmı EXIF/GPS verisi
+  içermeyen yeni bir JPEG'e çizer. Korumalı pencerenin ekran görüntüsünü almaz; uygulama
+  düğmeleri ve sayfanın geri kalanı görüntüye girmez. Fotoğraflarda da ekran görüntülerinde de
+  görünen gizli bilgiler maskelenmez.
+- **Görsellerin saklanma süresi.** Mesaj başına en fazla dört görsel eklenebilir. Her birinin
+  uzun kenarı en fazla 2048 piksel, Base64 öncesi boyutu en fazla 4 MiB'tır. Ekler ve küçük
+  resimler yalnızca bellekte tutulur; disk önbelleğine, loglara ya da kayıtlı duruma yazılmaz.
+  Görseli kaldırdığında, sohbeti kapattığında veya mesaj göndermeyi denediğinde, deneme başarısız
+  olsa bile, uygulama görsel verilerini temizler. Başarısız gönderimde metin ve dosya yolları kalır.
+
+Mesajı gönderdiğinde metin, dosya yolları ve gömülü görseller SSH üzerinden opencode'a ulaşır.
+Sunucu bunları oturumda saklayabilir ve içeriği yapılandırılmış model sağlayıcısıyla paylaşabilir.
+Yerel verileri silmek bu kopyaları kaldırmaz.
 
 ### Yerel verileri silme
 
 **Ayarlar → Tüm verileri sil** işlemini onayladığında önce SSH bağlantısı kesilir. Ardından
 `deleteAllData()` gizli bilgileri (ntfy ayarları dahil), profilleri, onaylı sunucu anahtarlarını,
 SSH anahtar listesini, son klasörleri ve tercihleri siler. Kılavuz ve önizleme tercihleri de
-sıfırlanır. Uygulama tamamlanan indirmeleri, sistem panosunu, ntfy'daki abonelikleri ya da
-sunucularındaki verileri silmez. Önce sunucudaki bildirim servisini kaldır; bkz.
+sıfırlanır. P18'de uygulama kilidi ve bekleme süresi varsayılan değerlerine döner, sohbete
+aktarılmayı bekleyen öğeler temizlenir. Uygulama tamamlanan indirmeleri, sistem panosunu,
+ntfy'daki abonelikleri ya da sunucularındaki verileri silmez. Önce sunucudaki bildirim servisini kaldır; bkz.
 [INSTALL.tr.md](INSTALL.tr.md#her-şeyi-kaldırma).
 
 **P16** ile v0.2.0'daki temizliğin kapsamı genişledi:
@@ -213,6 +279,16 @@ komut sabit bir kabuk metnidir ve her değişken parçası kabuk için
 tırnaklanır. Git komutları asla zorla push yapmaz, `git reset --hard` ya da `git clean`
 çalıştırmaz ve pull yalnızca fast-forward yapar. Listenin tamamı
 [INSTALL.tr.md](INSTALL.tr.md#uygulamanın-sunucunda-yaptıkları) dosyasındadır.
+
+### Proje dışında gezinme (P18)
+
+**Dosyalar** ekranı oturumun proje klasöründe açılır. Gezinebildiğin en üst klasörde
+**Üst klasöre çık** düğmesine her dokunduğunda bu sınır bir klasör yukarı taşınır. SSH
+izinlerin elverirse `/` dizinine kadar çıkabilirsin. Oturumun kök klasörü değişmez.
+
+Proje dışında yalnızca klasörleri gezebilir ve dosyaları görüntüleyebilirsin. Dosyaları
+düzenleyemez veya başka değişiklik yapamazsın. Aktarım, arama, Git rozetleri ve **Sohbete
+gönder** seçeneği projeye dönünce yeniden kullanılabilir.
 
 ## Canlı önizleme
 
@@ -436,9 +512,9 @@ gizler ama servisleri durdurmaz.
 
 ### Telefonunla
 
-- **Kilidi açıksa ya da kilit ekranı kodunu biliyorsa:** uygulamada senin yapabildiğin her şeyi;
-  yani sunucularında SSH kullanıcın olarak iş yapmak, kodunu okumak ve değiştirmek. Uygulamanın
-  kendi kilidi yoktur; onu koruyan telefonun kilit ekranıdır.
+- **Telefonun kilidi açıksa:** uygulama kilidi yoksa (v0.2.0), devre dışıysa, zaten açılmışsa
+  ya da bekleme süresi dolmadıysa saldırgan SSH kullanıcın olarak işlem yapabilir, kodunu okuyup
+  değiştirebilir. Cihazın ekran kilidi kodunu bilen biri uygulamanın kilidini de açabilir.
 - **Kilitliyse:** uygulamanın dosyaları Android tarafından şifrelenir; gizli bilgiler de dışa
   aktarılamayan bir Keystore anahtarıyla ayrıca şifrelenir. Onlara ulaşmak, telefonun kendi
   güvenliğini aşmayı gerektirir.

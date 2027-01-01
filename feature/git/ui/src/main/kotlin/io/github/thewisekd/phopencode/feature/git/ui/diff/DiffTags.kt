@@ -5,6 +5,7 @@ internal object DiffTags {
     const val LOADING = "git:diff:loading"
     const val ERROR = "git:diff:error"
     const val REFRESH = "git:diff:refresh"
+    const val SEND_FILE = "git:diff:send-file"
 
     /** The box that scrolls every line sideways together. */
     const val LINES = "git:diff:lines"
@@ -29,6 +30,8 @@ internal object DiffTags {
     const val TEXT = "git:diff:line:text"
 
     fun hunk(hunk: Int): String = "git:diff:hunk:$hunk"
+
+    fun sendHunk(hunk: Int): String = "git:diff:send-hunk:$hunk"
 
     fun line(hunk: Int, line: Int): String = "git:diff:line:$hunk:$line"
 }

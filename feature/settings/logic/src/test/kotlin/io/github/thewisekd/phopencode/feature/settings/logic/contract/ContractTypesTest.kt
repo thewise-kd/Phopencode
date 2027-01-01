@@ -17,6 +17,9 @@ class ContractTypesTest {
         assertTrue(state.loading)
         assertEquals(AppLanguage.SYSTEM, state.language)
         assertEquals(ThemePreference.SYSTEM, state.theme)
+        assertFalse(state.appLockEnabled)
+        assertEquals(AppSettings.DEFAULT_APP_LOCK_GRACE_SECONDS, state.appLockGraceSeconds)
+        assertFalse(state.appLockBusy)
         assertEquals(AppSettings.DEFAULT_FILE_SIZE_LIMIT_BYTES, state.fileSizeLimitBytes)
         assertNull(state.fileSizeProblem)
         assertEquals(DataDeletion.Idle, state.deletion)
@@ -46,7 +49,11 @@ class ContractTypesTest {
             listOf(FileSizeProblem.Blank, FileSizeProblem.NotANumber, FileSizeProblem.TooSmall, FileSizeProblem.TooLarge),
             FileSizeProblem.entries,
         )
-        assertEquals(listOf(PreferencesError.SaveFailed, PreferencesError.DeleteFailed), PreferencesError.entries)
+        assertEquals(
+            listOf(PreferencesError.SaveFailed, PreferencesError.DeleteFailed,
+                PreferencesError.AuthenticationUnavailable, PreferencesError.AuthenticationFailed),
+            PreferencesError.entries,
+        )
     }
 
     @Test

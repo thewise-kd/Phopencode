@@ -1,6 +1,11 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
 import android.content.ActivityNotFoundException
+import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -22,6 +27,7 @@ import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
 import io.github.thewisekd.phopencode.core.navigation.ChatRoute
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
@@ -57,12 +63,16 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Sl
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentEvent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentPresenter
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherPresenter
+import io.github.thewisekd.phopencode.feature.chat.ui.composer.ImageAttachmentReader
 import io.github.thewisekd.phopencode.feature.chat.ui.revert.TurnDiffScreen
 import io.github.thewisekd.phopencode.feature.chat.ui.subagent.SubagentListScreen
 import io.github.thewisekd.phopencode.feature.chat.ui.usage.UsageDetailScreen
 import kotlin.reflect.KClass
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import org.koin.core.parameter.parametersOf
 import org.koin.mp.KoinPlatform
 
@@ -97,6 +107,9 @@ fun NavGraphBuilder.chatGraph(navController: NavController) {
         val reasoning = rememberPresenter<ReasoningPresenter>(route)
         val tool = rememberPresenter<ToolPresenter>(route)
         val composer = rememberPresenter<ComposerPresenter>(route, entry.savedStateHandle)
+        val destination = chatDestination(route)
+        destination.handoffs?.let { ReceiveHandoff(it, route.sessionId, composer) }
+        val picker = rememberLauncherForActivityResult(PickVisualMedia()) { destination.picked(it, composer) }
         val forms = rememberPresenter<FormPresenter>(route)
         val permissions = rememberPresenter<PermissionPresenter>(route)
         val subagents = rememberPresenter<SubagentPresenter>(route)
@@ -129,18 +142,16 @@ fun NavGraphBuilder.chatGraph(navController: NavController) {
                     composer.onIntent(ComposerIntent.Attach(event.attachment))
                 }
                 is PaletteEvent.CommandSent -> {
-                    // Only the draft the command was sent from empties; newer text stays.
-                    if (composer.state.value.draft == event.from) composer.onIntent(ComposerIntent.DraftChanged(""))
+                    if (composer.state.value.draft == event.from) {
+                        composer.onIntent(ComposerIntent.DraftChanged("", expectedRevision = event.revision))
+                    }
                     timeline.onIntent(TimelineIntent.JumpToLatest)
                 }
                 is PaletteEvent.RunBuiltIn -> navController.runBuiltIn(event, entry, composer, palette, actions, switcher)
-                // The composer sends it only if it still holds the draft the skill came from.
+                // Check the original revision in the composer, atomically with claiming the send.
                 is PaletteEvent.SendSkill ->
-                    composer.onIntent(ComposerIntent.SendSkill(from = event.from, text = event.text, skill = event.skill))
-                // Sent only if the composer still holds what was handed over.
-                is PaletteEvent.SendPrompt -> if (composer.state.value.draft == event.draft) {
-                    composer.onIntent(ComposerIntent.Send)
-                }
+                    composer.onIntent(ComposerIntent.SendSkill(event.from, event.text, event.skill, event.revision))
+                is PaletteEvent.SendPrompt -> composer.onIntent(ComposerIntent.SendPrompt(event.draft, event.revision))
             }
         }
         CollectEvents(actions) { event ->
@@ -182,7 +193,13 @@ fun NavGraphBuilder.chatGraph(navController: NavController) {
             tool = toolState,
             onToolIntent = tool::onIntent,
             composer = composerState,
-            onComposerIntent = { intent -> sendThroughPalette(intent, composer, palette) },
+            onComposerIntent = { intent ->
+                if (intent == ComposerIntent.PickImage) {
+                    destination.pick(composer) { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }
+                } else {
+                    sendThroughPalette(intent, composer, palette)
+                }
+            },
             forms = formsState,
             onFormIntent = forms::onIntent,
             permissions = permissionsState,
@@ -276,6 +293,19 @@ fun NavGraphBuilder.chatGraph(navController: NavController) {
     }
 }
 
+/** Resume includes popping back to an existing entry. Never take an offer while its draft is locked. */
+@Composable
+internal fun ReceiveHandoff(store: ChatHandoffStore, sessionId: String, composer: ComposerPresenter) {
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner, store, sessionId, composer) {
+        owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val bound = store.scope() ?: return@repeatOnLifecycle
+            composer.state.first { it.enabled && !it.sending }
+            store.consume(sessionId, bound)?.let { composer.onIntent(ComposerIntent.Handoff(it)) }
+        }
+    }
+}
+
 /**
  * A subagent event of the destination showing [current]:
  * - the list and a subagent's timeline open on top;
@@ -346,9 +376,9 @@ private fun CollectFormEvents(forms: FormPresenter) {
  * built-in, a skill and a prompt apart.
  */
 private fun sendThroughPalette(intent: ComposerIntent, composer: ComposerPresenter, palette: PalettePresenter) {
-    val draft = composer.state.value.draft
-    if (intent == ComposerIntent.Send && SlashWord.of(draft) != null) {
-        palette.onIntent(PaletteIntent.Submit(draft))
+    val state = composer.state.value
+    if (intent == ComposerIntent.Send && SlashWord.of(state.draft) != null) {
+        if (state.canSend) palette.onIntent(PaletteIntent.Submit(state.draft, state.revision))
     } else {
         composer.onIntent(intent)
     }
@@ -374,7 +404,9 @@ private fun NavController.runBuiltIn(
         palette.onIntent(PaletteIntent.ShowNotice(run.notice))
         return
     }
-    if (composer.state.value.draft == event.from) composer.onIntent(ComposerIntent.DraftChanged(event.draft))
+    if (composer.state.value.draft == event.from) {
+        composer.onIntent(ComposerIntent.DraftChanged(event.draft, expectedRevision = event.revision))
+    }
     when (run) {
         is BuiltInRun.Actions -> actions.onIntent(run.intent)
         is BuiltInRun.Switcher -> switcher.onIntent(run.intent)
@@ -400,9 +432,9 @@ private fun NavController.hasSessionList(): Boolean = try {
 private fun ForwardDraft(composer: ComposerPresenter, palette: PalettePresenter) {
     LaunchedEffect(composer, palette) {
         composer.state
-            .map { it.draft }
+            .map { PaletteIntent.QueryChanged(it.draft, it.revision) }
             .distinctUntilChanged()
-            .collect { palette.onIntent(PaletteIntent.QueryChanged(it)) }
+            .collect { palette.onIntent(it) }
     }
 }
 
@@ -420,6 +452,42 @@ private class ChatDestination(private val route: ChatRoute) : ViewModel() {
 
     private val presenters = HashMap<KClass<*>, Any>()
 
+    val handoffs = koin.getOrNull<ChatHandoffStore>()
+    private var pickerScope: ChatHandoffStore.Scope? = null
+
+    fun pick(composer: ComposerPresenter, launch: () -> Unit) {
+        if (pickerScope != null || composer.state.value.readingImage) return
+        pickerScope = handoffs?.scope() ?: return
+        try {
+            launch()
+        } catch (_: RuntimeException) {
+            pickerScope = null
+            composer.onIntent(ComposerIntent.ImageResult(null))
+        }
+    }
+
+    /** Keep a read across rotation, but reject late results after a wipe, switch or process death. */
+    fun picked(uri: Uri?, composer: ComposerPresenter) {
+        val bound = pickerScope ?: return
+        pickerScope = null
+        if (uri == null || bound !== handoffs?.scope()) return
+        composer.onIntent(ComposerIntent.ReadingImage)
+        viewModelScope.launch {
+            val image = try {
+                ImageAttachmentReader(koin.get<Context>().contentResolver).read(uri)
+            } catch (_: Exception) {
+                ensureActive()
+                null
+            }
+            if (bound !== handoffs.scope()) {
+                image?.close()
+                composer.onIntent(ComposerIntent.ImageResult(null))
+            } else {
+                composer.onIntent(ComposerIntent.ImageResult(image))
+            }
+        }
+    }
+
     fun <P : Any> presenter(type: KClass<P>, saved: SavedStateHandle?): P = synchronized(presenters) {
         @Suppress("UNCHECKED_CAST")
         presenters.getOrPut(type) {
@@ -431,6 +499,10 @@ private class ChatDestination(private val route: ChatRoute) : ViewModel() {
     }
 }
 
+@Composable
+private fun chatDestination(route: ChatRoute): ChatDestination =
+    viewModel(key = ChatDestination::class.java.name) { ChatDestination(route) }
+
 /**
  * The presenter of type [P] of the destination showing [route], from Koin with the parameters
  * `chatModule` expects: the route, the scope of the destination's view model, and the
@@ -439,7 +511,7 @@ private class ChatDestination(private val route: ChatRoute) : ViewModel() {
  */
 @Composable
 private inline fun <reified P : Any> rememberPresenter(route: ChatRoute, saved: SavedStateHandle? = null): P {
-    val destination = viewModel<ChatDestination>(key = ChatDestination::class.java.name) { ChatDestination(route) }
+    val destination = chatDestination(route)
     return remember(destination) { destination.presenter(P::class, saved) }
 }
 

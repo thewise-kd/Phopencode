@@ -33,7 +33,10 @@ val settingsModule: Module = module {
     }
 
     factory<PreferencesPresenter> { (_: SettingsRoute.Preferences, scope: CoroutineScope) ->
-        DefaultPreferencesPresenter(settings = get(), locales = get(), disconnector = get(), scope = scope)
+        DefaultPreferencesPresenter(
+            settings = get(), locales = get(), disconnector = get(), scope = scope,
+            authentication = getOrNull(), // The app owns the prompt host. No host means no lock change.
+        )
     }
     factory<GuidePresenter> { (_: SettingsRoute.Guide, scope: CoroutineScope) ->
         DefaultGuidePresenter(settings = get(), scope = scope)

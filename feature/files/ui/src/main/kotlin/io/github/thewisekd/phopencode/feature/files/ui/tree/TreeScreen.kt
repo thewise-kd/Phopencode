@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -85,20 +86,21 @@ private const val DETAIL_SEPARATOR = " · "
 private const val PATH_SEPARATOR = "/"
 
 /**
- * The folder tree of one project folder (P8.5). Draws [state] and sends [onIntent]; it decides
- * nothing itself. The file operations draw over it on the same destination.
+ * The folder tree for a session. The file operations draw over it on the same destination.
  *
- * - **Top bar:** back closes the tree; search, transfers and the folder options.
- * - **Path bar:** an Up button, enabled below the project's folder, and one button per folder from
- *   the project's folder down to the one shown, which is not a button. It scrolls sideways and
- *   starts at its end, the folder shown.
- * - **Status:** a still line while a folder loads or reloads, and the error banner, above the list
- *   so they stay in view however far the list is scrolled.
+ * - **Top bar:** back closes the tree. Folder options are always available; search and transfers
+ *   are project-only, as are new folders and entry actions.
+ * - **Path bar:** Up can explicitly move the browse root to its parent. The path scrolls sideways
+ *   from that root down to the folder shown. Outside the project a read-only notice offers a return
+ *   to the session folder.
+ * - **Status:** a still line while a folder loads or reloads, and the error banner. Outside the
+ *   project the header scrolls with the list if pinning it would leave too little room to tap a row.
  * - **List:** a [LazyColumn] keyed by path, so only the rows on screen are composed, and a reload
  *   keeps the rows in view where they are. A row shows the kind of entry, its name, size and date,
  *   its git badge and its `.gitignore` marker; a tap opens it, a long press or its action button
  *   shows its actions. A new folder starts at the top of its list.
- * - **System back** goes up a folder until the project's folder; there the app's navigation has it.
+ * - **System back** goes up to the browse root, then returns to the session folder. At the session
+ *   root the app's navigation has it.
  *
  * Nothing on it runs an endless animation: Robolectric's `idle()` in the app's tests would never
  * return. The root keeps the `placeholder:<route>` tag the app's navigation test looks for.
@@ -111,36 +113,38 @@ fun TreeScreen(
     modifier: Modifier = Modifier,
 ) {
     var optionsOpen by rememberSaveable { mutableStateOf(false) }
-    BackHandler(enabled = !state.isAtRoot) { onIntent(TreeIntent.Up) }
+    BackHandler(enabled = !state.isAtRoot || state.outsideProject) {
+        onIntent(if (state.isAtRoot) TreeIntent.ReturnToProject else TreeIntent.Up)
+    }
     PhopencodeScaffold(
         title = stringResource(R.string.files_tree_title),
         modifier = modifier.fillMaxSize().testTag("placeholder:$route"),
         onBack = { onIntent(TreeIntent.Close) },
         actions = {
-            TopAction(TreeIcons.Search, R.string.files_tree_search) { onIntent(TreeIntent.OpenSearch) }
-            TopAction(TreeIcons.Transfers, R.string.files_tree_transfers) { onIntent(TreeIntent.OpenTransfer) }
+            if (!state.outsideProject) {
+                TopAction(TreeIcons.Search, R.string.files_tree_search) { onIntent(TreeIntent.OpenSearch) }
+                TopAction(TreeIcons.Transfers, R.string.files_tree_transfers) { onIntent(TreeIntent.OpenTransfer) }
+            }
             TopAction(TreeIcons.More, R.string.files_tree_more) { optionsOpen = true }
         },
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            PathBar(directory = state.directory, folder = state.folder, canGoUp = !state.isAtRoot, onIntent = onIntent)
-            HorizontalDivider()
-            when {
-                state.loading -> StillProgress(R.string.files_tree_loading, TreeTags.LOADING)
-                state.refreshing -> StillProgress(R.string.files_tree_refreshing, TreeTags.REFRESHING)
-            }
-            state.error?.let { failure ->
-                ErrorBanner(
-                    modifier = Modifier
-                        .padding(horizontal = PhopencodeTheme.spacing.lg, vertical = PhopencodeTheme.spacing.sm)
-                        .testTag(TreeTags.ERROR),
-                    message = stringResource(failure.messageRes),
-                    onRetry = if (failure.canRetry) ({ onIntent(TreeIntent.Retry) }) else null,
-                )
-            }
-            key(state.folder) {
-                EntryList(state = state, onIntent = onIntent, modifier = Modifier.fillMaxWidth().weight(1f))
-            }
+        val minListHeight = PhopencodeTheme.spacing.touchTarget
+        SubcomposeLayout(Modifier.fillMaxSize().padding(padding)) { constraints ->
+            // Decide before measuring the list: even temporarily dropping a lazy header changes
+            // its scroll anchor. The size probe must never expose a second set of controls.
+            val scrollHeader = if (state.outsideProject) {
+                val probe = subcompose("probe") {
+                    Box(Modifier.clearAndSetSemantics {}) { TreeHeader(state, onIntent) }
+                }.single().measure(constraints.copy(minHeight = 0))
+                constraints.maxHeight - probe.height < minListHeight.roundToPx()
+            } else false
+            val body = subcompose("body") {
+                Column {
+                    if (!scrollHeader) TreeHeader(state, onIntent)
+                    key(state.folder) { EntryList(state, onIntent, scrollHeader) }
+                }
+            }.single().measure(constraints)
+            layout(body.width, body.height) { body.placeRelative(0, 0) }
         }
     }
     if (optionsOpen) {
@@ -149,9 +153,59 @@ fun TreeScreen(
 }
 
 @Composable
+private fun TreeHeader(state: TreeState, onIntent: (TreeIntent) -> Unit) {
+    Column {
+        if (state.outsideProject) {
+            ReadOnlyNotice(onReturn = { onIntent(TreeIntent.ReturnToProject) })
+        }
+        PathBar(state = state, onIntent = onIntent)
+        HorizontalDivider()
+        when {
+            state.loading -> StillProgress(R.string.files_tree_loading, TreeTags.LOADING)
+            state.refreshing -> StillProgress(R.string.files_tree_refreshing, TreeTags.REFRESHING)
+        }
+        state.error?.let { failure ->
+            ErrorBanner(
+                modifier = Modifier
+                    .padding(horizontal = PhopencodeTheme.spacing.lg, vertical = PhopencodeTheme.spacing.sm)
+                    .testTag(TreeTags.ERROR),
+                message = stringResource(failure.messageRes),
+                onRetry = if (failure.canRetry) ({ onIntent(TreeIntent.Retry) }) else null,
+            )
+        }
+    }
+}
+
+@Composable
 private fun TopAction(icon: ImageVector, @StringRes label: Int, onClick: () -> Unit) {
     IconButton(onClick = onClick) {
         Icon(imageVector = icon, contentDescription = stringResource(label))
+    }
+}
+
+@Composable
+private fun ReadOnlyNotice(onReturn: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .padding(horizontal = PhopencodeTheme.spacing.lg),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.files_tree_read_only),
+            modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            style = MaterialTheme.typography.labelLarge,
+        )
+        TextButton(
+            onClick = onReturn,
+            modifier = Modifier.weight(2f, fill = false),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSecondaryContainer),
+        ) {
+            Text(stringResource(R.string.files_tree_return_to_project))
+        }
     }
 }
 
@@ -193,8 +247,8 @@ private val FilesFailure.messageRes: Int
  * starts at its end, so a deep folder shows its last folders, the ones that tell paths apart.
  */
 @Composable
-private fun PathBar(directory: String, folder: String, canGoUp: Boolean, onIntent: (TreeIntent) -> Unit) {
-    val segments = remember(directory, folder) { pathSegments(directory, folder) }
+private fun PathBar(state: TreeState, onIntent: (TreeIntent) -> Unit) {
+    val segments = remember(state.browseRoot, state.folder) { pathSegments(state.browseRoot, state.folder) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -202,7 +256,10 @@ private fun PathBar(directory: String, folder: String, canGoUp: Boolean, onInten
             .padding(horizontal = PhopencodeTheme.spacing.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = { onIntent(TreeIntent.Up) }, enabled = canGoUp) {
+        IconButton(
+            onClick = { onIntent(if (state.isAtRoot) TreeIntent.BrowseParent else TreeIntent.Up) },
+            enabled = !state.isAtRoot || state.canBrowseParent,
+        ) {
             Icon(imageVector = TreeIcons.Up, contentDescription = stringResource(R.string.files_tree_up))
         }
         Row(
@@ -212,7 +269,7 @@ private fun PathBar(directory: String, folder: String, canGoUp: Boolean, onInten
             verticalAlignment = Alignment.CenterVertically,
         ) {
             segments.forEachIndexed { index, segment ->
-                if (index > 0) {
+                if (index > 0 && segments[index - 1].path != PATH_SEPARATOR) {
                     Text(
                         text = PATH_SEPARATOR,
                         modifier = Modifier.clearAndSetSemantics {},
@@ -270,9 +327,12 @@ private fun StillProgress(@StringRes text: Int, tag: String) {
 
 /** The rows, or what an empty folder says. Keyed by path: thousands of rows scroll smoothly. */
 @Composable
-private fun EntryList(state: TreeState, onIntent: (TreeIntent) -> Unit, modifier: Modifier) {
+private fun EntryList(state: TreeState, onIntent: (TreeIntent) -> Unit, scrollHeader: Boolean) {
     val listState = rememberLazyListState()
-    LazyColumn(state = listState, modifier = modifier.testTag(TreeTags.LIST)) {
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize().testTag(TreeTags.LIST)) {
+        if (scrollHeader) {
+            item(key = "header", contentType = "header") { TreeHeader(state, onIntent) }
+        }
         if (state.isEmpty) {
             item(key = "empty", contentType = "empty") {
                 val hint = !state.showHidden
@@ -292,14 +352,14 @@ private fun EntryList(state: TreeState, onIntent: (TreeIntent) -> Unit, modifier
             }
         }
         items(state.entries, key = { it.entry.path }, contentType = { "entry" }) { row ->
-            EntryRow(row = row, onIntent = onIntent)
+            EntryRow(row = row, readOnly = state.outsideProject, onIntent = onIntent)
         }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun EntryRow(row: TreeEntry, onIntent: (TreeIntent) -> Unit) {
+private fun EntryRow(row: TreeEntry, readOnly: Boolean, onIntent: (TreeIntent) -> Unit) {
     val entry = row.entry
     val context = LocalContext.current
     val details = remember(entry, context) { details(context, entry) }
@@ -309,8 +369,8 @@ private fun EntryRow(row: TreeEntry, onIntent: (TreeIntent) -> Unit) {
             .combinedClickable(
                 onClickLabel = stringResource(R.string.files_tree_open),
                 role = Role.Button,
-                onLongClickLabel = stringResource(R.string.files_tree_show_actions),
-                onLongClick = { onIntent(TreeIntent.ShowActions(row)) },
+                onLongClickLabel = if (readOnly) null else stringResource(R.string.files_tree_show_actions),
+                onLongClick = if (readOnly) null else ({ onIntent(TreeIntent.ShowActions(row)) }),
                 onClick = { onIntent(TreeIntent.Open(row)) },
             ),
         leadingContent = {
@@ -332,11 +392,13 @@ private fun EntryRow(row: TreeEntry, onIntent: (TreeIntent) -> Unit) {
             ) {
                 if (entry.ignored) IgnoredMarker()
                 row.badge?.let { Badge(it) }
-                IconButton(onClick = { onIntent(TreeIntent.ShowActions(row)) }) {
-                    Icon(
-                        imageVector = TreeIcons.More,
-                        contentDescription = stringResource(R.string.files_tree_actions_for, entry.name),
-                    )
+                if (!readOnly) {
+                    IconButton(onClick = { onIntent(TreeIntent.ShowActions(row)) }) {
+                        Icon(
+                            imageVector = TreeIcons.More,
+                            contentDescription = stringResource(R.string.files_tree_actions_for, entry.name),
+                        )
+                    }
                 }
             }
         },
@@ -457,9 +519,11 @@ private fun OptionsDialog(state: TreeState, onIntent: (TreeIntent) -> Unit, onDi
                         .semantics { heading() },
                     style = MaterialTheme.typography.titleLarge,
                 )
-                OptionAction(R.string.files_tree_new_folder, TreeTags.NEW_FOLDER) {
-                    onDismiss()
-                    onIntent(TreeIntent.NewFolder)
+                if (!state.outsideProject) {
+                    OptionAction(R.string.files_tree_new_folder, TreeTags.NEW_FOLDER) {
+                        onDismiss()
+                        onIntent(TreeIntent.NewFolder)
+                    }
                 }
                 OptionAction(
                     R.string.files_tree_refresh,

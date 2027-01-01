@@ -13,10 +13,13 @@ import io.github.thewisekd.phopencode.core.storage_api.KnownHostsStore
 import io.github.thewisekd.phopencode.core.storage_api.SecretStore
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
+import io.github.thewisekd.phopencode.feature.settings.logic.contract.AppLockAuthentication
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.Disconnector
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.GuidePresenter
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.GuideState
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.LocaleApplier
+import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesError
+import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesIntent
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesPresenter
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.PreferencesState
 import io.github.thewisekd.phopencode.feature.settings.ui.prefs.AppCompatLocaleApplier
@@ -26,7 +29,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -65,27 +72,35 @@ private class MemorySettings : SettingsRepository {
     override fun observe(): Flow<AppSettings> = settings
 
     override suspend fun setLanguage(language: AppLanguage) {
-        settings.value = settings.value.copy(language = language)
+        settings.update { it.copy(language = language) }
     }
 
     override suspend fun setTheme(theme: ThemePreference) {
-        settings.value = settings.value.copy(theme = theme)
+        settings.update { it.copy(theme = theme) }
+    }
+
+    override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
+        settings.update {
+            if (!it.sameAppLockAs(expected)) return false
+            it.withNewAppLock(enabled, graceSeconds)
+        }
+        return true
     }
 
     override suspend fun setFileSizeLimit(bytes: Long) {
-        settings.value = settings.value.copy(fileSizeLimitBytes = bytes)
+        settings.update { it.copy(fileSizeLimitBytes = bytes) }
     }
 
     override suspend fun markGuideSeen() {
-        settings.value = settings.value.copy(guideSeen = true)
+        settings.update { it.copy(guideSeen = true) }
     }
 
     override suspend fun acceptPreviewNotice() {
-        settings.value = settings.value.copy(previewNoticeAccepted = true)
+        settings.update { it.copy(previewNoticeAccepted = true) }
     }
 
     override suspend fun deleteAllData() {
-        settings.value = AppSettings()
+        settings.update { it.cleared() }
     }
 }
 
@@ -101,11 +116,12 @@ class SettingsModuleTest {
     private val screenScope = CoroutineScope(Job())
     private val connection = idleConnection(appScope)
 
-    private fun koin(): Koin = startKoin {
+    private fun koin(authentication: AppLockAuthentication? = null): Koin = startKoin {
         modules(
             settingsModule,
             module {
                 single<SettingsRepository> { MemorySettings() }
+                if (authentication != null) single<AppLockAuthentication> { authentication }
                 single { connection }
             },
         )
@@ -119,12 +135,31 @@ class SettingsModuleTest {
     }
 
     @Test
-    fun `the preferences start loading, one presenter per destination`() {
+    fun `the preferences start loading, one presenter per destination`() = runTest {
         val koin = koin()
-        val first = koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, screenScope) }
+        // Keep the first read queued until the initial state has been checked.
+        val first = koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, backgroundScope) }
 
         assertEquals(PreferencesState(), first.state.value)
-        assertNotSame(first, koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, screenScope) })
+        assertNotSame(first, koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, backgroundScope) })
+    }
+
+    @Test
+    fun `the app supplies device authentication and a cancelled prompt leaves the lock on`() = runBlocking {
+        val koin = koin(object : AppLockAuthentication {
+            override fun canAuthenticate() = true
+            override suspend fun authenticateToDisable(expected: AppSettings, write: suspend () -> Boolean) = false
+        })
+        val presenter = koin.get<PreferencesPresenter> { parametersOf(SettingsRoute.Preferences, screenScope) }
+        withTimeout(5_000) {
+            presenter.state.first { !it.loading }
+            presenter.onIntent(PreferencesIntent.SetAppLock(true))
+            presenter.state.first { it.appLockEnabled && !it.appLockBusy }
+            presenter.onIntent(PreferencesIntent.SetAppLock(false))
+            val result = presenter.state.first { !it.appLockBusy }
+            assertEquals(true, result.appLockEnabled)
+            assertEquals(PreferencesError.AuthenticationFailed, result.error)
+        }
     }
 
     @Test

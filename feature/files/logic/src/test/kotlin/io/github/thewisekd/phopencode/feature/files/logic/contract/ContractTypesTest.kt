@@ -273,6 +273,8 @@ class ContractTypesTest {
         assertMasked(TreeIntent.OpenFolder(secretPath), secretPath, "token")
         assertMasked(TreeIntent.ShowActions(TreeEntry(entry)), secretPath, "token")
         assertMasked(TreeEvent.OpenFile(secretPath), secretPath, "token")
+        assertMasked(TreeState(directory = root, browseRoot = secretPath), secretPath, "token")
+        assertMasked(TreeEvent.OpenFile(root, browseRoot = secretPath), secretPath, "token")
         assertMasked(TreeEvent.OpenTransfer(secretPath), secretPath, "token")
         assertMasked(TreeEvent.OpenActions(FileOpsRequest.Actions(entry, secretPath)), secretPath, "token")
         assertMasked(FileOpsRequest.NewFolder(secretPath), secretPath, "token")

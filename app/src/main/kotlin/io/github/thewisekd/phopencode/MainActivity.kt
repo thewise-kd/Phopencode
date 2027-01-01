@@ -2,8 +2,9 @@ package io.github.thewisekd.phopencode
 
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
-import android.view.WindowManager
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -12,29 +13,50 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.DEFAULT_ARGS_KEY
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.MutableCreationExtras
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.createGraph
 import io.github.thewisekd.phopencode.connection.LeaveFailedRestore
 import io.github.thewisekd.phopencode.connection.RestoreConnection
 import io.github.thewisekd.phopencode.core.model.ServerProfileId
+import io.github.thewisekd.phopencode.core.navigation.ConnectRoute
 import io.github.thewisekd.phopencode.core.navigation.DeepLinks
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
+import io.github.thewisekd.phopencode.feature.catalog.ui.catalogGraph
+import io.github.thewisekd.phopencode.feature.chat.ui.chatGraph
+import io.github.thewisekd.phopencode.feature.connect.ui.connectGraph
+import io.github.thewisekd.phopencode.feature.files.ui.filesGraph
+import io.github.thewisekd.phopencode.feature.git.ui.gitGraph
+import io.github.thewisekd.phopencode.feature.notify.ui.notifyGraph
+import io.github.thewisekd.phopencode.feature.preview.ui.previewGraph
+import io.github.thewisekd.phopencode.feature.sessions.ui.sessionsGraph
 import io.github.thewisekd.phopencode.feature.settings.ui.prefs.ProvideAppLanguage
+import io.github.thewisekd.phopencode.feature.settings.ui.settingsGraph
 import io.github.thewisekd.phopencode.keepalive.AskForKeepAliveNotifications
 import io.github.thewisekd.phopencode.keepalive.KeepAliveConnection
 import io.github.thewisekd.phopencode.keepalive.NotificationAsks
+import io.github.thewisekd.phopencode.lock.AppLockController
+import io.github.thewisekd.phopencode.lock.BiometricAuthenticator
+import io.github.thewisekd.phopencode.lock.LockOverlay
+import io.github.thewisekd.phopencode.lock.PromptFactory
+import io.github.thewisekd.phopencode.lock.PromptHost
 import io.github.thewisekd.phopencode.navigation.AppNavHost
 import io.github.thewisekd.phopencode.navigation.DeferredNotification
 import io.github.thewisekd.phopencode.navigation.DeliverDeferredNotification
@@ -43,17 +65,21 @@ import io.github.thewisekd.phopencode.navigation.OpenGuideOnFirstLaunch
 import io.github.thewisekd.phopencode.navigation.matchingDeepLink
 import io.github.thewisekd.phopencode.navigation.openDeepLink
 import io.github.thewisekd.phopencode.navigation.wipeInProgress
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 
 /**
  * The only activity. [ProvideAppLanguage] applies the stored preference below API 33; on newer
- * phones Android owns the app locale. The whole window is protected from screen capture.
+ * phones Android owns the app locale.
  *
  * The theme follows the stored [ThemePreference] (see [rememberDarkTheme]); a change recomposes
  * the content in place, without recreating the activity. The system bar icons follow the same
@@ -76,6 +102,10 @@ import org.koin.android.ext.android.inject
  */
 class MainActivity : ComponentActivity() {
     private val settings: SettingsRepository by inject()
+    private val lock by viewModels<AppLockController>()
+    private val authentication: BiometricAuthenticator by inject()
+    private val promptFactory: PromptFactory by inject()
+    private lateinit var host: PromptHost
     private val guideReset: GuideReset by inject()
     // Restore the tap from this task's saved state only, never from external intent extras.
     private val notification by viewModels<DeferredNotification>(extrasProducer = {
@@ -93,9 +123,17 @@ class MainActivity : ComponentActivity() {
         private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
+        host = PromptHost(lock, promptFactory.create(this, lock::complete), settings, this)
+        lifecycleScope.launch {
+            flow { emitAll(settings.observeForAppLock()) }.retryWhen { error, _ ->
+                if (error !is Exception || error is kotlinx.coroutines.CancellationException) return@retryWhen false
+                delay(1_000)
+                true
+            }.collect(lock::update)
+        }
         if (savedInstanceState == null) intent?.let(::startsOwnTask)
         keptProfile = savedInstanceState?.getString(RestoreConnection.SAVED_PROFILE_KEY)?.let(::ServerProfileId)
         restore.activityCreated(keptProfile)
@@ -115,20 +153,92 @@ class MainActivity : ComponentActivity() {
                 )
                 onDispose {}
             }
-            AskForKeepAliveNotifications(keepAliveConnection, notificationAsks)
             ProvideAppLanguage(settings) {
                 this.navController = navController
                 PhopencodeTheme(darkTheme = darkTheme) {
-                    AppNavHost(
-                        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
-                        navController = navController,
-                    )
+                    val context = LocalContext.current
+                    SideEffect { host.context = context }
+                    // Keep saved navigation and destination ViewModels, but remove the actual
+                    // windows (including Dialog/Popup) and their accessibility and back handlers.
+                    val state = rememberSaveableStateHolder()
+                    remember(navController) {
+                        if (lock.covered) prepareRoutes(navController)
+                        Unit
+                    }
+                    if (lock.covered) {
+                        LockOverlay(lock.needsAuthentication, host::unlock)
+                        SideEffect { content.visibility = View.VISIBLE }
+                        LaunchedEffect(lock.needsAuthentication, lock.resumed, lock.awaitingDisable) {
+                            if (lock.resumed && lock.needsAuthentication) {
+                                if (!lock.skipNextPrompt && !lock.awaitingDisable) host.unlock()
+                                lock.skipNextPrompt = false
+                            }
+                        }
+                    } else {
+                        state.SaveableStateProvider("screens") {
+                            AskForKeepAliveNotifications(keepAliveConnection, notificationAsks)
+                            // Edge-to-edge leaves resizing to Compose. Protect screens that relied
+                            // on window panning too; descendants' inset modifiers (including chat's
+                            // safeDrawingPadding) see only the remainder. The lock covers the window.
+                            AppNavHost(
+                                modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).imePadding(),
+                                navController = navController,
+                            )
+                        }
+                    }
                     DeliverDeferredNotification(navController, guideReset, notification)
                     OpenGuideOnFirstLaunch(navController, settings, guideReset)
                     LeaveFailedRestore(restore, navController)
                 }
             }
         }
+    }
+
+    private val content: View get() = findViewById(android.R.id.content)
+
+    /** Restore the graph even on a stalled first read, without composing a single destination. */
+    private fun prepareRoutes(nav: NavHostController) {
+        nav.setViewModelStore(viewModelStore)
+        nav.setLifecycleOwner(this)
+        nav.graph = nav.createGraph(startDestination = ConnectRoute.ServerList) {
+            connectGraph(nav)
+            sessionsGraph(nav)
+            chatGraph(nav)
+            catalogGraph(nav)
+            filesGraph(nav)
+            gitGraph(nav)
+            notifyGraph(nav)
+            previewGraph(nav)
+            settingsGraph(nav)
+        }
+    }
+
+    override fun onStart() {
+        // Be ready before AndroidX can dispatch a pending credential result.
+        lock.start()
+        super.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        authentication.resume(host)
+        lock.resume()
+        if (!lock.covered) content.visibility = View.VISIBLE
+    }
+
+    override fun onPause() {
+        authentication.pause(host)
+        val showingScreens = !lock.covered
+        lock.pause()
+        // Android can stop Compose's frame clock before the overlay has been committed.
+        // Hide the old frame synchronously until the cover is in place or grace is checked.
+        if (showingScreens && lock.covered) content.visibility = View.INVISIBLE
+        super.onPause()
+    }
+
+    override fun onStop() {
+        lock.stop(isChangingConfigurations)
+        super.onStop()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

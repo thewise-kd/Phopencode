@@ -1,5 +1,6 @@
 package io.github.thewisekd.phopencode.feature.preview.logic.console
 
+import io.github.thewisekd.phopencode.core.navigation.ChatSnippets
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleEntry
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleKind
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ConsoleLevel
@@ -104,11 +105,5 @@ object ConsoleEntries {
         return SECRET_ANYWHERE.replace(rest, "")
     }
 
-    /** [text] cut at [ConsoleState.MAX_TEXT_LENGTH] characters, never between a surrogate pair. */
-    private fun cut(text: String): String {
-        val max = ConsoleState.MAX_TEXT_LENGTH
-        if (text.length <= max) return text
-        val end = if (text[max - 1].isHighSurrogate() && text[max].isLowSurrogate()) max - 1 else max
-        return text.substring(0, end)
-    }
+    private fun cut(text: String): String = ChatSnippets.boundedConsoleText(text, ConsoleState.MAX_TEXT_LENGTH)
 }

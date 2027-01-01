@@ -18,6 +18,8 @@ private const val EN_NOT_LISTED = "The folder could not be listed."
 internal val ENGLISH_TREE_STRINGS = ExpectedTreeStrings(
     title = "Files",
     up = "Up to the parent folder",
+    readOnly = "Read-only",
+    returnToProject = "Return to session folder",
     search = "Search files",
     transfers = "Transfers",
     more = "Folder options",
@@ -56,7 +58,7 @@ internal val ENGLISH_TREE_STRINGS = ExpectedTreeStrings(
         FilesFailure.Unauthorized to "The server refused the login. Go back and connect again.",
         FilesFailure.NotFound to "This folder no longer exists.",
         FilesFailure.PermissionDenied to "Permission denied: this folder cannot be opened with your account.",
-        FilesFailure.PathRejected to "This folder is outside the project folder.",
+        FilesFailure.PathRejected to "This folder path is not allowed.",
         FilesFailure.ServerFailed to "The server failed to list this folder.",
         FilesFailure.Unsupported to "Browsing files is not available on this connection.",
         FilesFailure.Unknown to EN_NOT_LISTED,

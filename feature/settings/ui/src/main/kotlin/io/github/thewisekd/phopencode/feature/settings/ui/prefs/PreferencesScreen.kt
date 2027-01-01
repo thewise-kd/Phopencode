@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -23,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -44,6 +46,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.navigation.SettingsRoute
 import io.github.thewisekd.phopencode.core.storage_api.AppLanguage
+import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 import io.github.thewisekd.phopencode.core.ui.component.ConfirmDialog
 import io.github.thewisekd.phopencode.core.ui.component.ErrorBanner
@@ -123,7 +126,9 @@ private fun PreferencesList(state: PreferencesState, onIntent: (PreferencesInten
             .padding(horizontal = spacing.lg, vertical = spacing.sm),
         verticalArrangement = Arrangement.spacedBy(spacing.md),
     ) {
-        state.error?.let { error -> PreferencesErrorBanner(error, onIntent) }
+        val lockError = state.error == PreferencesError.AuthenticationUnavailable ||
+            state.error == PreferencesError.AuthenticationFailed
+        if (!lockError) state.error?.let { PreferencesErrorBanner(it, onIntent) }
 
         SectionHeading(stringResource(R.string.settings_prefs_language_heading))
         OptionGroup(
@@ -146,6 +151,28 @@ private fun PreferencesList(state: PreferencesState, onIntent: (PreferencesInten
             label = { stringResource(it.labelRes) },
             onSelect = { onIntent(PreferencesIntent.SetTheme(it)) },
         )
+
+        SectionHeading(stringResource(R.string.settings_prefs_security_heading))
+        AppLockSwitch(state, onIntent)
+        if (lockError) state.error?.let { PreferencesErrorBanner(it, onIntent) }
+        if (state.appLockEnabled) {
+            SectionHeading(stringResource(R.string.settings_prefs_lock_grace))
+            OptionGroup(
+                options = AppSettings.APP_LOCK_GRACE_OPTIONS,
+                selected = state.appLockGraceSeconds,
+                enabled = enabled,
+                groupTag = GRACE_GROUP_TAG,
+                optionTag = ::graceOptionTag,
+                label = {
+                    stringResource(when (it) {
+                        60 -> R.string.settings_prefs_lock_minute
+                        300 -> R.string.settings_prefs_lock_five_minutes
+                        else -> R.string.settings_prefs_lock_immediate
+                    })
+                },
+                onSelect = { onIntent(PreferencesIntent.SetAppLockGrace(it)) },
+            )
+        }
 
         SectionHeading(stringResource(R.string.settings_prefs_file_size_heading))
         Card { FileSizeField(state, enabled, onIntent) }
@@ -174,9 +201,39 @@ private fun PreferencesList(state: PreferencesState, onIntent: (PreferencesInten
 }
 
 @Composable
+private fun AppLockSwitch(state: PreferencesState, onIntent: (PreferencesIntent) -> Unit) {
+    val spacing = PhopencodeTheme.spacing
+    Card {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = spacing.touchTarget)
+                .toggleable(state.appLockEnabled, enabled = state.canEdit, role = Role.Switch) {
+                    onIntent(PreferencesIntent.SetAppLock(it))
+                }
+                .testTag(APP_LOCK_TAG)
+                .padding(horizontal = spacing.lg, vertical = spacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(spacing.md),
+        ) {
+            Text(stringResource(R.string.settings_prefs_app_lock), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Switch(checked = state.appLockEnabled, onCheckedChange = null, enabled = state.canEdit)
+        }
+    }
+}
+
+@Composable
 private fun PreferencesErrorBanner(error: PreferencesError, onIntent: (PreferencesIntent) -> Unit) {
     val dismiss = { onIntent(PreferencesIntent.DismissError) }
     when (error) {
+        PreferencesError.AuthenticationUnavailable -> ErrorBanner(
+            message = stringResource(R.string.settings_prefs_auth_unavailable),
+            onDismiss = dismiss,
+        )
+        PreferencesError.AuthenticationFailed -> ErrorBanner(
+            message = stringResource(R.string.settings_prefs_auth_failed),
+            onDismiss = dismiss,
+        )
         PreferencesError.SaveFailed -> ErrorBanner(
             message = stringResource(R.string.settings_prefs_error_save),
             onDismiss = dismiss,

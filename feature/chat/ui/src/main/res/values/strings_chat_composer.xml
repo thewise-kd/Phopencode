@@ -1,5 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="chat_composer_attach_image">Attach image</string>
+    <string name="chat_composer_show_images">Show attached images</string>
+    <string name="chat_composer_image_count">Attached images: %1$d</string>
+    <string name="chat_composer_remove_image">Remove image %1$d</string>
+    <string name="chat_composer_reading_image">Preparing image…</string>
+    <string name="chat_composer_images_removed">%1$s Reattach the images before retrying.</string>
+    <string name="chat_composer_http_error">Server returned HTTP %1$d.</string>
+    <string name="chat_composer_message_too_large">Message too large (HTTP %1$d).</string>
+    <string name="chat_composer_images_too_large">Message too large (HTTP %1$d). Use smaller images.</string>
+    <string name="chat_composer_network_error">Network error. Check chat history to avoid sending twice.</string>
+    <string name="chat_composer_timeout">The request timed out. Check chat history to avoid sending twice.</string>
+    <string name="chat_composer_unreadable_reply">Unreadable server reply. Check chat history to avoid sending twice.</string>
+    <string name="chat_composer_server_too_old">The server version is too old.</string>
+    <string name="chat_composer_image_unavailable">The attached image is no longer available.</string>
+    <string name="chat_composer_image_rejected">Could not attach this image. Choose a smaller PNG, JPEG or WebP image.</string>
+    <string name="chat_composer_image_limit">You can attach up to %1$d images per message.</string>
+    <string name="chat_composer_file_rejected">Could not attach this file. Choose a file from the project.</string>
     <!-- Placeholder of the empty message field: what to type, and the "/" and "@" shortcuts. -->
     <string name="chat_composer_field_hint">Message… / for commands, @ for files</string>
     <string name="chat_composer_send">Send</string>

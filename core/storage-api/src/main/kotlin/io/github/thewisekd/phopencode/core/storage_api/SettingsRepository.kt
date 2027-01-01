@@ -3,8 +3,9 @@ package io.github.thewisekd.phopencode.core.storage_api
 import kotlinx.coroutines.flow.Flow
 import java.io.IOException
 
-/** A wipe failed elsewhere but the preferences were durably reset. The whole wipe still needs retrying. */
-class SettingsClearedException(cause: IOException) : IOException("Preferences cleared, data deletion incomplete", cause)
+/** Ordinary preferences were reset. [appLockCleared] says whether the separate lock policy reset also committed. */
+class SettingsClearedException(cause: IOException, val appLockCleared: Boolean = true) :
+    IOException("Preferences cleared, data deletion incomplete", cause)
 
 enum class AppLanguage { SYSTEM, TURKISH, ENGLISH }
 
@@ -19,6 +20,8 @@ enum class ThemePreference { SYSTEM, LIGHT, DARK }
  *   itself. Set by [SettingsRepository.markGuideSeen].
  * @property previewNoticeAccepted The user confirmed the live preview notice, so it is not shown
  *   again. Set by [SettingsRepository.acceptPreviewNotice].
+ * @property appLockGeneration Incremented atomically on every policy write, including a wipe.
+ *   Even if observation skips intervening changes, old prompts cannot match the new policy.
  */
 data class AppSettings(
     val language: AppLanguage = AppLanguage.SYSTEM,
@@ -26,15 +29,47 @@ data class AppSettings(
     val fileSizeLimitBytes: Long = DEFAULT_FILE_SIZE_LIMIT_BYTES,
     val guideSeen: Boolean = false,
     val previewNoticeAccepted: Boolean = false,
+    val appLockEnabled: Boolean = false,
+    val appLockGraceSeconds: Int = DEFAULT_APP_LOCK_GRACE_SECONDS,
+    val appLockGeneration: Long = 0,
 ) {
+    fun sameAppLockAs(other: AppSettings): Boolean =
+        appLockGeneration == other.appLockGeneration && appLockEnabled == other.appLockEnabled &&
+            appLockGraceSeconds == other.appLockGraceSeconds
+
+    fun withNewAppLock(enabled: Boolean, graceSeconds: Int): AppSettings {
+        require(graceSeconds in APP_LOCK_GRACE_OPTIONS)
+        return copy(appLockEnabled = enabled, appLockGraceSeconds = graceSeconds, appLockGeneration = appLockGeneration + 1)
+    }
+
+    fun cleared(): AppSettings = AppSettings(appLockGeneration = appLockGeneration + 1)
+
     companion object {
         const val DEFAULT_FILE_SIZE_LIMIT_BYTES: Long = 1024L * 1024L
+        const val DEFAULT_APP_LOCK_GRACE_SECONDS: Int = 0
+        val APP_LOCK_GRACE_OPTIONS = listOf(0, 60, 300)
     }
 }
 
 interface SettingsRepository {
     /** Emits the current settings on collection, then again after every change. */
     fun observe(): Flow<AppSettings>
+
+    /** Like [observe], but never substitute unlocked defaults for an I/O failure. Wait for a real read. */
+    fun observeForAppLock(): Flow<AppSettings> = observe()
+
+    /** Stores both fields together. Unsupported stores must not silently accept a security change. */
+    suspend fun setAppLock(enabled: Boolean, graceSeconds: Int) {
+        throw IOException("App lock settings unavailable")
+    }
+
+    /**
+     * Like [setAppLock], only if the policy and generation still match [expected] at write time. A delayed
+     * authentication result or grace edit must not overwrite a concurrent change or a wipe.
+     */
+    suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
+        throw IOException("Conditional app lock settings unavailable")
+    }
 
     suspend fun setLanguage(language: AppLanguage)
 

@@ -17,6 +17,7 @@ import io.github.thewisekd.phopencode.core.git.parse.UntrackedEntry
 import io.github.thewisekd.phopencode.core.ssh.api.RemoteExec
 import io.github.thewisekd.phopencode.core.ssh.api.SshException
 import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffContent
+import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffState
 import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffTarget
 import io.github.thewisekd.phopencode.feature.git.logic.contract.GitChangeKind
 import io.github.thewisekd.phopencode.feature.git.logic.contract.GitException
@@ -69,15 +70,16 @@ internal class DiffLoader(
 ) {
     private val path: String = target.path
 
-    suspend fun load(exec: RemoteExec): GitFileDiff {
+    suspend fun load(exec: RemoteExec): DiffState {
         checkInput()
         val runner = GitRunner(exec)
         val root = toplevel(runner)
-        return when (target) {
+        val diff = when (target) {
             is DiffTarget.Working -> worktree(runner, root, staged = false)
             is DiffTarget.Staged -> worktree(runner, root, staged = true)
             is DiffTarget.InCommit -> commit(runner, root, target.commit)
         }
+        return DiffState(target, loading = false, diff = diff, workTreeRoot = root)
     }
 
     /** Refuses what no command would accept before anything runs. */

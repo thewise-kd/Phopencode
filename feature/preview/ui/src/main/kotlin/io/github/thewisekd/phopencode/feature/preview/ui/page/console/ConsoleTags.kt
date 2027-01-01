@@ -17,4 +17,6 @@ internal object ConsoleTags {
 
     /** The entry at [index] of what the panel lists under its filter. */
     fun entry(index: Int): String = "preview_console_entry_$index"
+
+    fun send(index: Int): String = "preview_console_send_$index"
 }

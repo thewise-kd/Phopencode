@@ -26,7 +26,7 @@ import io.github.thewisekd.phopencode.core.ui.icon.PhopencodeIcons
  *
  * A [subtitle], such as a folder or a short status, sits under the title in a smaller,
  * muted style on one line. It is plain text, not a heading: the title alone names the
- * screen. The bar shares the background's color, so cards on the screen stand out.
+ * screen. A subtle surface separates the bar from the content below it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -81,10 +81,11 @@ fun PhopencodeScaffold(
                 },
                 actions = actions,
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = colors.background,
+                    containerColor = colors.surfaceContainerLow,
                     scrolledContainerColor = colors.surfaceContainer,
                     navigationIconContentColor = colors.onSurface,
                     titleContentColor = colors.onSurface,
+                    // IconToggleButton inherits this tint when off and uses primary when on.
                     actionIconContentColor = colors.onSurfaceVariant,
                 ),
             )

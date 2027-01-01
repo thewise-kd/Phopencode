@@ -1,10 +1,12 @@
 package io.github.thewisekd.phopencode.core.api_http.message
 
 import io.github.thewisekd.phopencode.core.api.ApiError
+import io.github.thewisekd.phopencode.core.api.ApiException
 import io.github.thewisekd.phopencode.core.api.InboxContent
 import io.github.thewisekd.phopencode.core.api.InboxItem
 import io.github.thewisekd.phopencode.core.api.Prompt
 import io.github.thewisekd.phopencode.core.api.PromptDelivery
+import io.github.thewisekd.phopencode.core.api.PromptImage
 import io.github.thewisekd.phopencode.core.api_http.base.ApiRequest
 import io.github.thewisekd.phopencode.core.api_http.base.HttpMethod
 import io.github.thewisekd.phopencode.core.api_http.base.TestServer
@@ -21,19 +23,112 @@ import io.github.thewisekd.phopencode.core.model.ToolContent
 import io.github.thewisekd.phopencode.core.model.ToolStatus
 import io.github.thewisekd.phopencode.core.model.VcsFile
 import io.github.thewisekd.phopencode.core.model.VcsFileStatus
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.SocketEffect
 
 class MessageApiBehaviorTest {
     private val session = SessionId("ses_1")
+
+    @Test
+    fun `images are bounded by MIME size and count before encoding`() {
+        val limit = 4 * 1024 * 1024
+        val image = PromptImage(ByteArray(limit), "image/png", "test.png")
+        val four = Prompt("", images = List(4) { image })
+        assertEquals(4, four.images.size)
+        assertFailsWith<IllegalArgumentException> { four.copy(images = four.images + image) }
+        assertFailsWith<IllegalArgumentException> { PromptImage(ByteArray(limit + 1), "image/png", "x") }
+        assertFailsWith<IllegalArgumentException> { PromptImage(byteArrayOf(), "image/png", "x") }
+        for (mime in listOf("text/plain", "image/gif", "image/svg+xml", "image/png;base64", "image/jpg")) {
+            assertFailsWith<IllegalArgumentException> { PromptImage(byteArrayOf(1), mime, "x") }
+        }
+        assertFailsWith<IllegalArgumentException> { Prompt("", files = listOf("DATA:image/gif;base64,AA==")) }
+    }
+
+    @Test
+    fun `a mutable list cannot smuggle a fifth image onto the wire`() = runTest {
+        val image = PromptImage(byteArrayOf(1), "image/png", "test.png")
+        val images = MutableList(4) { image }
+        val prompt = Prompt("", images = images)
+        images += image
+        TestServer().use { t ->
+            t.enqueue(body = Recordings.prompts.first().responseBody)
+            assertFailsWith<IllegalArgumentException> { HttpMessageApi(t.transport).prompt(session, prompt) }
+            assertEquals(0, t.server.requestCount)
+        }
+    }
+
+    @Test
+    fun `images follow paths as named data URLs with standard padded base64`() = runTest {
+        val prompt = Prompt(
+            "hi", listOf("src/a.kt"), listOf("plan"), listOf("report"), PromptDelivery.Queue, resume = false,
+            images = listOf(
+                PromptImage(byteArrayOf(-5, -1), "image/jpeg", "a.jpg"),
+                PromptImage(byteArrayOf(1), "image/webp", "b.webp"),
+            ),
+        )
+        TestServer().use { t ->
+            t.enqueue(body = Recordings.prompts.first().responseBody)
+            HttpMessageApi(t.transport).prompt(session, prompt)
+            val request = t.server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/api/session/ses_1/prompt", request.target)
+            assertEquals(
+                """{"text":"hi","files":[{"uri":"src/a.kt"},{"uri":"data:image/jpeg;base64,+/8=","name":"a.jpg"},""" +
+                    """{"uri":"data:image/webp;base64,AQ==","name":"b.webp"}],"agents":[{"name":"plan"}],""" +
+                    """"skills":[{"id":"report"}],"delivery":"queue","resume":false}""",
+                request.body!!.utf8(),
+            )
+        }
+    }
+
+    @Test
+    fun `image-only prompt keeps the name but no image data in the inbox or logs`() = runTest {
+        val bytes = "private".encodeToByteArray()
+        val image = PromptImage(bytes, "image/png", "private.png")
+        val prompt = Prompt("", images = listOf(image))
+        val uri = "data:image/png;base64,cHJpdmF0ZQ=="
+        TestServer().use { t ->
+            t.enqueue(
+                body = """{"data":{"id":"msg_1","type":"user","payload":{"text":"","files":[
+                    {"data":"cHJpdmF0ZQ==","mime":"image/png","source":{"type":"inline"},"name":"private.png"}]}}}""",
+            )
+            val item = HttpMessageApi(t.transport).prompt(session, prompt)
+            assertEquals("""{"text":"","files":[{"uri":"$uri","name":"private.png"}]}""", t.server.takeRequest().body!!.utf8())
+            assertEquals(InboxContent.User("", listOf("private.png")), item.content)
+            assertEquals(1, t.logger.lines.size)
+            val printed = "$image $prompt ${t.logger.lines}"
+            for (secret in listOf("private", "base64", "cHJpdmF0ZQ==", bytes.contentToString())) {
+                assertFalse(printed.contains(secret))
+            }
+        }
+        image.clear()
+        assertTrue(bytes.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun `an echoed data URL never becomes an attachment path`() = runTest {
+        val uri = "data:image/png;base64,cHJpdmF0ZQ=="
+        val item = listOne(
+            """{"id":"m","type":"user","text":"","files":[{"source":{"type":"uri","uri":"$uri"},"name":"pic.png"},
+                {"uri":"$uri"}]}""",
+        )
+        assertEquals(listOf("pic.png"), assertIs<Message.User>(item).files)
+    }
 
     private suspend fun listOne(json: String): Message = TestServer().use { t ->
         t.enqueue(body = """{"data":[$json],"cursor":{}}""")
@@ -262,10 +357,66 @@ class MessageApiBehaviorTest {
         }
     }
 
-    /**
-     * A first call leaves a pooled connection; the next request on it is read whole and the server
-     * then closes it unanswered. OkHttp resends such a request unless it is marked not repeatable.
-     */
+    @Test
+    fun `text and image prompts each use a fresh connection while inbox GETs reuse theirs`() = runTest {
+        TestServer().use { t ->
+            val inbox = """{"data":[]}"""
+            t.enqueue(body = inbox)
+            repeat(2) { t.enqueue(body = Recordings.prompts.first().responseBody) }
+            t.enqueue(body = inbox)
+
+            val api = HttpMessageApi(t.transport)
+            api.inbox(session)
+            api.prompt(session, Prompt("hello"))
+            val image = PromptImage(byteArrayOf(1), "image/png", "test.png")
+            api.prompt(session, Prompt("", images = listOf(image)))
+            api.inbox(session)
+
+            val getConnection = t.server.takeRequest().connectionIndex
+            val textConnection = t.server.takeRequest().connectionIndex
+            val imageConnection = t.server.takeRequest().connectionIndex
+            assertNotEquals(getConnection, textConnection)
+            assertNotEquals(getConnection, imageConnection)
+            assertNotEquals(textConnection, imageConnection)
+            assertEquals(getConnection, t.server.takeRequest().connectionIndex)
+        }
+    }
+
+    @Test
+    fun `a prompt on a closed transport was never enqueued`() = runTest {
+        TestServer().use { t ->
+            val api = HttpMessageApi(t.transport)
+            t.transport.close()
+            val failure = assertFailsWith<ApiException> { api.prompt(session, Prompt("hello")) }
+            assertEquals(ApiError.Closed, failure.error)
+            assertFalse(failure.requestEnqueued)
+            assertNull(failure.cause)
+            assertEquals(0, t.server.requestCount)
+        }
+    }
+
+    @Test
+    fun `closing after the server reads a prompt reports that it was enqueued`() = runTest {
+        TestServer().use { t ->
+            t.server.enqueue(MockResponse.Builder().headersDelay(30, TimeUnit.SECONDS).build())
+            val failure = withContext(Dispatchers.IO) {
+                val call = async {
+                    assertFailsWith<ApiException> { HttpMessageApi(t.transport).prompt(session, Prompt("hello")) }
+                }
+                val request = t.server.takeRequest(5, TimeUnit.SECONDS)
+                assertEquals("/api/session/ses_1/prompt", request?.target)
+                assertEquals("""{"text":"hello"}""", request?.body?.utf8())
+                t.transport.close()
+                withTimeout(5_000) { call.await() }
+            }
+            assertEquals(ApiError.Closed, failure.error)
+            assertTrue(failure.requestEnqueued)
+            assertNull(failure.cause)
+            assertEquals(1, t.server.requestCount)
+        }
+    }
+
+    /** Prime the pool, then read the next request in full and close its socket without answering. */
     private suspend fun TestServer.dropAfterReading() {
         enqueue(body = "{}")
         server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
@@ -277,6 +428,7 @@ class MessageApiBehaviorTest {
     fun `calls that start work or change history are sent at most once`() = runTest {
         val once: Map<String, suspend HttpMessageApi.() -> Unit> = mapOf(
             "prompt" to { prompt(session, Prompt("hello")) },
+            "image" to { prompt(session, Prompt("", images = listOf(PromptImage(byteArrayOf(1), "image/png", "x.png")))) },
             "command" to { command(session, "review") },
             "stageRevert" to { stageRevert(session, MessageId("msg_1")) },
             "commitRevert" to { commitRevert(session) },

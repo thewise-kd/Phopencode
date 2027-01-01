@@ -14,6 +14,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonColors
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -53,6 +55,13 @@ private const val DISABLED_ALPHA = 0.38f
 /** The menu's "Live preview" action (P13.16). Kept here, as this task owns only this file of the menu. */
 internal const val ACTIONS_PREVIEW_TAG: String = "actions:preview"
 
+/** Keep disabled actions visible against the chat bar's surface. */
+@Composable
+internal fun topBarActionColors(): IconButtonColors = IconButtonDefaults.iconButtonColors(
+    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    disabledContentColor = MaterialTheme.colorScheme.outline,
+)
+
 /**
  * The session's action menu (P7.15), at the end of the chat's top bar. Draws [state] and sends
  * every tap to [onIntent]; what shows next comes only from the state.
@@ -60,9 +69,8 @@ internal const val ACTIONS_PREVIEW_TAG: String = "actions:preview"
  * - **The button:** a "more" icon button, named for a screen reader, sized by [buttonModifier], that sends
  *   [ActionsIntent.OpenMenu]; it cannot be tapped until [ActionsState.enabled], but always keeps
  *   its place in the chat.
- * - **The status:** while a compaction is on its way or on the server, or a fork or a new session
- *   (the `/new` built-in) is on its way, a short still text before the button says so, on the same
- *   line, so the row grows no taller.
+ * - **The status:** [showStatus] puts [SessionActionStatus] before the button unless the top bar
+ *   places it separately to give it more room.
  * - **The menu:** while [ActionsState.menuOpen], a dialog with compact and fork, the whole session,
  *   each with a line on what it does; each sends [ActionsIntent.Request], and both are disabled
  *   while an action runs, with a note saying so. Below them, "Live preview" sends
@@ -85,12 +93,19 @@ fun SessionActionsMenu(
     onIntent: (ActionsIntent) -> Unit,
     modifier: Modifier = Modifier,
     buttonModifier: Modifier = Modifier,
+    showStatus: Boolean = true,
 ) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        state.statusRes()?.let { Status(it) }
+        if (showStatus) {
+            SessionActionStatus(
+                state,
+                Modifier.weight(1f, fill = false).padding(start = PhopencodeTheme.spacing.sm).widthIn(max = STATUS_MAX_WIDTH),
+            )
+        }
         IconButton(
             onClick = { onIntent(ActionsIntent.OpenMenu) },
             enabled = state.enabled,
+            colors = topBarActionColors(),
             modifier = buttonModifier.testTag(ActionsTags.MENU_BUTTON),
         ) {
             Icon(imageVector = PhopencodeIcons.MoreVert, contentDescription = stringResource(R.string.chat_actions_menu_open))
@@ -116,16 +131,15 @@ private fun ActionsState.statusRes(): Int? = when {
 }
 
 @Composable
-private fun Status(@StringRes text: Int) {
+internal fun SessionActionStatus(state: ActionsState, modifier: Modifier = Modifier) {
+    val text = state.statusRes() ?: return
     Text(
         text = stringResource(text),
         style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
-            .padding(start = PhopencodeTheme.spacing.sm)
-            .widthIn(max = STATUS_MAX_WIDTH)
+        modifier = modifier
             .testTag(ActionsTags.STATUS)
             .semantics { liveRegion = LiveRegionMode.Polite },
     )

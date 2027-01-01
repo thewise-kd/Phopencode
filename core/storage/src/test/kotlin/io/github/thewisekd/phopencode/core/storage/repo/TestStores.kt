@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.core.storage.repo
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import io.github.thewisekd.phopencode.core.model.ServerProfile
+import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SshKeyEntry
 import java.io.File
 import java.io.IOException
@@ -41,6 +42,9 @@ internal class TestStores(private val dir: File) {
         open(file) { recentFoldersDataStore(it) { file } }
 
     fun settings(file: File = newFile(SETTINGS)): Opened<Preferences> = open(file) { settingsDataStore(it) { file } }
+
+    fun policy(opened: Opened<Preferences>): DataStore<AppSettings> =
+        appLockDataStore(opened.scope, opened.store) { File(dir, "${opened.file.name}-lock.json") }
 
     private fun <T> open(file: File, create: (CoroutineScope) -> DataStore<T>): Opened<T> {
         val scope = scope()

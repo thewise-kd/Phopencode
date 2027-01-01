@@ -291,7 +291,7 @@ class ReleasedTest(unittest.TestCase):
             text = read(doc)
             for term in (f"**{PUBLISHED_TAG}**", "P16", "KeepAliveService", "TransferService", "guideSeen",
                          "previewNoticeAccepted", "ServiceWorkerController", "Reporting-Endpoints",
-                         "report-uri", "FLAG_SECURE", "deleteAllData()", "io.heckel.ntfy",
+                         "report-uri", "setRecentsScreenshotEnabled(false)", "deleteAllData()", "io.heckel.ntfy",
                          "SecretStore", "VPN"):
                 with self.subTest(doc=doc, term=term):
                     self.assertTrue(term in text, "%s omits %s" % (doc, term))
@@ -302,6 +302,53 @@ class ReleasedTest(unittest.TestCase):
                 self.assertIn(self.RELEASES, links(read(readme)))
                 targets = {resolve(readme, t)[0] for t in relative_links(readme)}
                 self.assertIn((REPO_ROOT / "CHANGELOG.md").resolve(), targets)
+
+
+class DevelopmentFeaturesTest(unittest.TestCase):
+    ACTIONS = (
+        ("App lock", "Send to chat", "Attach image"),
+        ("Uygulama kilidi", "Sohbete gönder", "Görsel ekle"),
+    )
+
+    def test_readme_and_setup_distinguish_new_actions_from_published_apk(self):
+        for pair in PAIRS[:2]:
+            for doc, actions, qualifier in zip(pair, self.ACTIONS, ("Development builds", "Geliştirme derlemeleri")):
+                sections = re.split(r"^#{1,3} ", HTML_COMMENT.sub("", read(doc)), flags=re.MULTILINE)
+                with self.subTest(doc=doc):
+                    self.assertTrue(any(section.startswith(qualifier) and PUBLISHED_TAG in section and
+                                        all(action in section for action in actions) for section in sections),
+                                    doc + " needs the three actions together with their development version note")
+
+    def test_setup_and_security_explain_attachment_scope_and_limits(self):
+        for pair in PAIRS[1:]:
+            for doc, localized in zip(pair, (("draft", "whole file", "in memory"),
+                                             ("taslak", "dosyanın tamamı", "bellekte"))):
+                text = " ".join(HTML_COMMENT.sub("", read(doc)).lower().split())
+                for term in (*localized, "8 kib", "2048", "4 mib", "exif", "gps", "webp"):
+                    with self.subTest(doc=doc, term=term):
+                        self.assertTrue(term in text, "%s omits %s" % (doc, term))
+                for stale in ("never sends them anywhere", "hiçbir yere göndermez",
+                              "has no lock of its own", "kendi kilidi yoktur"):
+                    with self.subTest(doc=doc, stale=stale):
+                        self.assertFalse(stale in text, "%s still says %r" % (doc, stale))
+
+    def test_security_models_cover_android_auth_and_handoff_privacy(self):
+        for doc in PAIRS[2]:
+            text = HTML_COMMENT.sub("", read(doc))
+            for term in ("P18", "BiometricPrompt", "DEVICE_CREDENTIAL", "BIOMETRIC_STRONG", "BIOMETRIC_WEAK",
+                         "ChatHandoffStore", "Bundle", "PickVisualMedia"):
+                with self.subTest(doc=doc, term=term):
+                    self.assertTrue(term in text, "%s omits %s" % (doc, term))
+
+    def test_unreleased_additions_and_theme_change_in_both_languages(self):
+        section = read("CHANGELOG.md").split("## [Unreleased]\n", 1)[1].split("\n## ", 1)[0]
+        added = section.split("### Added\n", 1)[1].split("\n### ", 1)[0]
+        for actions in self.ACTIONS:
+            for action in actions:
+                self.assertIn(action, added)
+        changed = section.split("### Changed\n", 1)[1].split("\n### ", 1)[0]
+        for term in ("light", "dark", "contrast", "açık", "koyu", "kontrast"):
+            self.assertIn(term, changed.lower())
 
 
 class EarlyStageTest(unittest.TestCase):

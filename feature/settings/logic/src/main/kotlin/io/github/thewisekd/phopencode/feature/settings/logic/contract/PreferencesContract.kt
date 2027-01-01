@@ -6,6 +6,23 @@ import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
 
 /**
+ * The app supplies Android device authentication. Use BIOMETRIC_STRONG or DEVICE_CREDENTIAL
+ * (BIOMETRIC_WEAK or DEVICE_CREDENTIAL on API 26–29) for both the availability check and prompt.
+ * Only a successful, fresh prompt for this request returns true. Cancellation, unavailability and
+ * missing enrollment never authorize a change. Cancel the prompt when the caller is cancelled.
+ */
+interface AppLockAuthentication {
+    fun canAuthenticate(): Boolean
+
+    /**
+     * Authenticate for [expected] and call [write] once on success. The return value reports
+     * authentication; [write] reports whether this request won the conditional save. Only that
+     * commit can preserve the authenticated task's session, even if another write looks identical.
+     */
+    suspend fun authenticateToDisable(expected: AppSettings, write: suspend () -> Boolean): Boolean
+}
+
+/**
  * The preferences, `SettingsRoute.Preferences` (P10.8 logic, P10.9 screen): the language (system,
  * Turkish, English), the theme, the file size limit, deleting all data, and links to the usage guide
  * (P14.1) and the licenses.
@@ -39,10 +56,13 @@ data class PreferencesState(
     val fileSizeProblem: FileSizeProblem? = null,
     val deletion: DataDeletion = DataDeletion.Idle,
     val error: PreferencesError? = null,
+    val appLockEnabled: Boolean = false,
+    val appLockGraceSeconds: Int = AppSettings.DEFAULT_APP_LOCK_GRACE_SECONDS,
+    val appLockBusy: Boolean = false,
 ) {
-    /** Whether the screen takes changes: not before the settings are read, nor while deleting. */
+    /** Don't queue conflicting edits while the system prompt or a lock write is outstanding. */
     val canEdit: Boolean
-        get() = !loading && deletion != DataDeletion.Deleting
+        get() = !loading && deletion != DataDeletion.Deleting && !appLockBusy
 
     companion object {
         const val BYTES_PER_MIB: Long = 1024L * 1024L
@@ -76,17 +96,25 @@ enum class DataDeletion {
 }
 
 enum class PreferencesError {
-    /** A language, theme or limit could not be stored. */
+    /** A preference could not be stored. */
     SaveFailed,
 
     /** Deleting all data failed part way; asking again finishes it. */
     DeleteFailed,
+
+    AuthenticationUnavailable,
+
+    AuthenticationFailed,
 }
 
 sealed interface PreferencesIntent {
     data class SetLanguage(val language: AppLanguage) : PreferencesIntent
 
     data class SetTheme(val theme: ThemePreference) : PreferencesIntent
+
+    data class SetAppLock(val enabled: Boolean) : PreferencesIntent
+
+    data class SetAppLockGrace(val seconds: Int) : PreferencesIntent
 
     /** The limit field edited, in mebibytes; stored when valid. */
     data class EditFileSizeLimit(val text: String) : PreferencesIntent

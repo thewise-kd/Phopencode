@@ -44,8 +44,10 @@ internal class FileAttachmentWire(
     @Serializable
     class FileSourceWire(val type: String? = null, val uri: String? = null)
 
-    /** The path or URI the user attached, else the file's name; null when neither was given. */
-    fun path(): String? = source?.uri ?: uri ?: name
+    /** Keep a path or display name, never an echoed inline payload. */
+    fun path(): String? = (source?.uri ?: uri)?.withoutDataUrl() ?: name?.withoutDataUrl()
+
+    private fun String.withoutDataUrl(): String? = takeUnless { it.trimStart().startsWith("data:", ignoreCase = true) }
 }
 
 @Serializable

@@ -1,28 +1,33 @@
 package io.github.thewisekd.phopencode.feature.chat.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -62,8 +67,11 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Su
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherIntent
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherState
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.MessageActions
+import io.github.thewisekd.phopencode.feature.chat.ui.actions.SessionActionStatus
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.SessionActionsMenu
+import io.github.thewisekd.phopencode.feature.chat.ui.actions.topBarActionColors
 import io.github.thewisekd.phopencode.feature.chat.ui.composer.Composer
+import io.github.thewisekd.phopencode.feature.chat.ui.composer.composerHeights
 import io.github.thewisekd.phopencode.feature.chat.ui.form.FormCard
 import io.github.thewisekd.phopencode.feature.chat.ui.form.FormListError
 import io.github.thewisekd.phopencode.feature.chat.ui.palette.AttachmentChips
@@ -127,9 +135,8 @@ object ChatSlotTags {
  * - the command palette and the attachment chips;
  * - the composer, with the agent and model switcher's chips in its card.
  *
- * On a short window, as in landscape or with the keyboard open, the pending cards give way first,
- * so the timeline keeps [timelineMinHeight] and the composer stays whole: see
- * [ChatColumn].
+ * On a short window, as in landscape or with the keyboard open, the pending cards and composer
+ * content can scroll separately to leave room for the timeline: see [ChatColumn].
  *
  * When [StatusState.blocksChat] holds, as for a session the active server does not have, the
  * status takes the place of the others.
@@ -174,19 +181,23 @@ fun ChatScreen(
         if (status.blocksChat) {
             StatusBanner(status, onStatusIntent, Modifier.fillMaxSize().testTag(ChatSlotTags.STATUS))
         } else {
+            val showInteractions = hasInteractions(forms, permissions)
             ChatColumn(
                 top = {
-                    TopBar(
-                        onBack = onBack,
-                        title = subagents.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_usage_title_fallback),
-                        usage = usage,
-                        onUsageIntent = onUsageIntent,
-                        subagents = subagents,
-                        onSubagentIntent = onSubagentIntent,
-                        actions = actions,
-                        onActionsIntent = onActionsIntent,
-                    )
-                    StatusBanner(status, onStatusIntent, Modifier.fillMaxWidth().testTag(ChatSlotTags.STATUS))
+                    ChatHeader(status, onStatusIntent) {
+                        TopBar(
+                            onBack = onBack,
+                            title = subagents.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_usage_title_fallback),
+                            usage = usage,
+                            onUsageIntent = onUsageIntent,
+                            subagents = subagents,
+                            onSubagentIntent = onSubagentIntent,
+                            actions = actions,
+                            onActionsIntent = onActionsIntent,
+                            showInteractions = showInteractions,
+                            emptyTimeline = timeline.isEmpty,
+                        )
+                    }
                 },
                 timeline = {
                     ChatTimeline(
@@ -208,7 +219,9 @@ fun ChatScreen(
                         },
                     )
                 },
-                interactions = { Interactions(forms, onFormIntent, permissions, onPermissionIntent) },
+                interactions = {
+                    if (showInteractions) Interactions(forms, onFormIntent, permissions, onPermissionIntent)
+                },
                 bottom = {
                     CommandPalette(palette, onPaletteIntent, Modifier.fillMaxWidth().testTag(ChatSlotTags.PALETTE))
                     AttachmentChips(
@@ -230,18 +243,31 @@ fun ChatScreen(
     }
 }
 
-/** The top bar's least height, room for the title over its usage line. */
+/** The preferred height for the title over its usage line. */
 private val TOP_BAR_HEIGHT: Dp = 56.dp
 
-/** How wide each top bar button is in the layout; its tap target is still 48 dp. */
-private val TOP_BAR_BUTTON_WIDTH: Dp = 36.dp
+private val TOP_BAR_BUTTON_WIDTH: Dp = 48.dp
+private val PREFERRED_TITLE_WIDTH: Dp = 192.dp
+
+@Composable
+private fun ChatHeader(status: StatusState, onStatusIntent: (StatusIntent) -> Unit, bar: @Composable () -> Unit) {
+    Layout(content = {
+        bar()
+        StatusBanner(status, onStatusIntent, Modifier.fillMaxWidth().testTag(ChatSlotTags.STATUS))
+    }) { (top, strip), constraints ->
+        val bannerRoom = (constraints.maxHeight - top.minIntrinsicHeight(constraints.maxWidth)).coerceAtLeast(0)
+        val banner = strip.measure(constraints.copy(maxHeight = bannerRoom))
+        val toolbar = top.measure(constraints.copy(maxHeight = constraints.maxHeight - banner.height))
+        layout(constraints.maxWidth, toolbar.height + banner.height) {
+            toolbar.placeRelative(0, 0)
+            banner.placeRelative(0, toolbar.height)
+        }
+    }
+}
 
 /**
- * The chat's top bar, at least [TOP_BAR_HEIGHT] and as tall as its tallest part: the back arrow when [onBack] is given, then
- * [title], the session's, as the screen's heading over the usage line, the two one button that
- * opens the usage page; then the compact subagent badge, the files and git buttons and the action
- * menu. The title takes all the width they leave: the buttons are narrow in the layout, and every
- * one keeps a full 48 dp touch target.
+ * Files, Git and the session menu can move together to a second line if the timeline
+ * and a scrollable row of pending cards still fit above the composer.
  */
 @Composable
 private fun TopBar(
@@ -253,38 +279,116 @@ private fun TopBar(
     onSubagentIntent: (SubagentIntent) -> Unit,
     actions: ActionsState,
     onActionsIntent: (ActionsIntent) -> Unit,
+    showInteractions: Boolean,
+    emptyTimeline: Boolean,
 ) {
     val spacing = PhopencodeTheme.spacing
-    // The buttons are only as wide as [TOP_BAR_BUTTON_WIDTH] in the layout, so the title gets most
-    // of the bar; Compose still extends each tap to the full 48 dp target.
-    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = TOP_BAR_HEIGHT)
-                .height(IntrinsicSize.Min)
-                .padding(start = if (onBack == null) spacing.xs else 0.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    val colors = MaterialTheme.colorScheme
+    Layout(
+        modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerLow).horizontalScroll(rememberScrollState()),
+        content = {
             if (onBack != null) {
-                IconButton(onClick = onBack, modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.BACK)) {
-                    Icon(imageVector = PhopencodeIcons.Back, contentDescription = stringResource(UiR.string.ui_common_navigate_back))
+                IconButton(onClick = onBack, modifier = Modifier.size(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.BACK)) {
+                    Icon(
+                        imageVector = PhopencodeIcons.Back,
+                        contentDescription = stringResource(UiR.string.ui_common_navigate_back),
+                        tint = colors.onSurface,
+                    )
                 }
+            } else {
+                Box(Modifier.width(spacing.xs))
             }
             UsageBar(
                 state = usage,
                 onIntent = onUsageIntent,
-                modifier = Modifier.weight(1f).fillMaxHeight().testTag(ChatSlotTags.USAGE),
+                modifier = Modifier.testTag(ChatSlotTags.USAGE),
                 title = title,
             )
-            SubagentBadge(subagents, onSubagentIntent, Modifier.testTag(ChatSlotTags.SUBAGENTS), compact = true)
-            FolderButtons(actions, onActionsIntent)
-            SessionActionsMenu(
-                actions,
-                onActionsIntent,
-                Modifier.testTag(ChatSlotTags.ACTIONS),
-                buttonModifier = Modifier.width(TOP_BAR_BUTTON_WIDTH),
+            SubagentBadge(
+                subagents,
+                onSubagentIntent,
+                Modifier.widthIn(min = if (subagents.totalCount > 0) TOP_BAR_BUTTON_WIDTH else 0.dp)
+                    .testTag(ChatSlotTags.SUBAGENTS),
+                compact = true,
             )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FolderButtons(actions, onActionsIntent)
+                SessionActionsMenu(
+                    actions,
+                    onActionsIntent,
+                    Modifier.testTag(ChatSlotTags.ACTIONS),
+                    buttonModifier = Modifier.size(TOP_BAR_BUTTON_WIDTH),
+                    showStatus = false,
+                )
+            }
+            Box { SessionActionStatus(actions, Modifier.padding(horizontal = spacing.sm)) }
+        },
+        measurePolicy = TopBarMeasurePolicy(spacing.touchTarget, showInteractions, emptyTimeline),
+    )
+}
+
+private class TopBarMeasurePolicy(
+    private val touchTarget: Dp,
+    private val showInteractions: Boolean,
+    private val emptyTimeline: Boolean,
+) : MeasurePolicy {
+    // The banner can scroll, but the title and usage line must both fit at the current font scale.
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int {
+        val (_, heading) = measurables
+        return maxOf(TOP_BAR_HEIGHT.roundToPx(), heading.maxIntrinsicHeight(width))
+    }
+
+    override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+        val (navigation, heading, count, buttons, progress) = measurables
+        // fillMaxWidth fixes the viewport; horizontalScroll relaxes only its maximum.
+        val viewport = constraints.minWidth
+        val loose = constraints.copy(minWidth = 0)
+        val back = navigation.measure(loose)
+        val trailing = buttons.measure(loose)
+        val target = TOP_BAR_BUTTON_WIDTH.roundToPx()
+        val badge = count.measure(loose.copy(maxWidth = maxOf(target, (viewport - back.width) / 2)))
+        val leading = back.width + badge.width
+        val minHeading = maxOf(heading.maxIntrinsicHeight(maxOf(target, viewport - leading)), back.height, badge.height)
+        val preferredHeight = TOP_BAR_HEIGHT.roundToPx()
+        val headingHeight = maxOf(preferredHeight, minHeading)
+        val timelineBudget = constraints.maxHeight - TIMELINE_MIN_HEIGHT.roundToPx()
+        val wrapBudget = timelineBudget - touchTarget.roundToPx()
+        val status = progress.measure(loose.copy(maxWidth = viewport))
+        val inlineSpace = viewport - leading - trailing.width - status.width
+        val wrap = inlineSpace < minOf(viewport / 2, PREFERRED_TITLE_WIDTH.roundToPx()) &&
+            headingHeight + maxOf(trailing.height, status.height) <= wrapBudget
+        // Only the empty welcome can give up its last space to a status row. Otherwise scroll the bar sideways.
+        val statusBudget = when {
+            wrap || showInteractions -> wrapBudget
+            emptyTimeline -> constraints.maxHeight
+            else -> timelineBudget
+        }
+        val controlsHeight = if (wrap) headingHeight + trailing.height else maxOf(minHeading, trailing.height)
+        val statusSpace = viewport - trailing.width - (if (wrap) 0 else leading + target)
+        val separateStatus = status.width > 0 && status.width > statusSpace && controlsHeight + status.height <= statusBudget
+        val statusHeight = if (separateStatus) status.height else 0
+        val actionsWidth = trailing.width + if (separateStatus) 0 else status.width
+        val fixedWidth = leading + if (wrap) 0 else actionsWidth
+        val width = maxOf(viewport, fixedWidth + target, actionsWidth)
+        val titleWidth = width - fixedWidth
+        val titleRoom = if (separateStatus) statusBudget - statusHeight else constraints.maxHeight
+        val label = heading.measure(
+            Constraints.fixedWidth(titleWidth).copy(minHeight = minOf(preferredHeight, titleRoom), maxHeight = titleRoom),
+        )
+        val actionsHeight = if (separateStatus) trailing.height else maxOf(trailing.height, status.height)
+        val firstHeight = maxOf(back.height, label.height, badge.height, if (wrap) 0 else actionsHeight)
+        val height = firstHeight + (if (wrap) actionsHeight else 0) + statusHeight
+        return layout(width, height) {
+            back.placeRelative(0, (firstHeight - back.height) / 2)
+            label.placeRelative(back.width, (firstHeight - label.height) / 2)
+            badge.placeRelative(back.width + label.width, (firstHeight - badge.height) / 2)
+            val centerY = if (wrap) firstHeight + actionsHeight / 2 else firstHeight / 2
+            trailing.placeRelative(width - trailing.width, centerY - trailing.height / 2)
+            if (separateStatus) {
+                status.placeRelative(0, height - status.height)
+            } else {
+                status.placeRelative(width - actionsWidth, centerY - status.height / 2)
+            }
         }
     }
 }
@@ -298,17 +402,20 @@ private fun TopBar(
 @Composable
 private fun FolderButtons(actions: ActionsState, onActionsIntent: (ActionsIntent) -> Unit) {
     val known = actions.directory != null
+    val colors = topBarActionColors()
     IconButton(
         onClick = { onActionsIntent(ActionsIntent.OpenFiles) },
         enabled = known,
-        modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_FILES),
+        colors = colors,
+        modifier = Modifier.size(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_FILES),
     ) {
         Icon(imageVector = PhopencodeIcons.Folder, contentDescription = stringResource(R.string.chat_actions_open_files))
     }
     IconButton(
         onClick = { onActionsIntent(ActionsIntent.OpenGit) },
         enabled = known,
-        modifier = Modifier.width(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_GIT),
+        colors = colors,
+        modifier = Modifier.size(TOP_BAR_BUTTON_WIDTH).testTag(ChatSlotTags.OPEN_GIT),
     ) {
         Icon(imageVector = PhopencodeIcons.Git, contentDescription = stringResource(R.string.chat_actions_open_git))
     }
@@ -368,7 +475,9 @@ fun ChildSessionScreen(
                         userActions = NoUserActions,
                     )
                 },
-                interactions = { Interactions(forms, onFormIntent, permissions, onPermissionIntent) },
+                interactions = {
+                    if (hasInteractions(forms, permissions)) Interactions(forms, onFormIntent, permissions, onPermissionIntent)
+                },
                 bottom = {},
             )
         }
@@ -387,10 +496,10 @@ private val TIMELINE_MIN_HEIGHT: Dp = 120.dp
  * The chat's column: [top], [timeline], [interactions] and [bottom], stacked in that order, each
  * child of [top] and [bottom] at its own height and the timeline filling what is left.
  *
- * Height goes first to [bottom], from its last child up, so the composer stays whole; then to
- * [top]. The interactions get at most half the window, and never so much that the
- * timeline falls under [timelineMinHeight]; beyond that they scroll in their own area. On a tall
- * window that floor never binds, so this is a plain column with the interactions capped at half.
+ * Measure the composer first, keeping one scaled draft line above the actions even when the
+ * timeline has to shrink. Leave space for the bar, [timelineMinHeight] and, with pending
+ * cards, a row to scroll them. If a banner or additional controls eat into that space, share
+ * what remains between the timeline and cards. On a tall window the cards get up to half.
  */
 @Composable
 private fun ChatColumn(
@@ -399,21 +508,33 @@ private fun ChatColumn(
     interactions: @Composable () -> Unit,
     bottom: @Composable () -> Unit,
 ) {
+    val spacing = PhopencodeTheme.spacing
+    val composer = composerHeights()
     Layout(
         contents = listOf(top, timeline, interactions, bottom),
         modifier = Modifier.fillMaxSize(),
     ) { (tops, timelines, cards, bottoms), constraints ->
         val width = constraints.maxWidth
         val height = constraints.maxHeight
+        val target = spacing.touchTarget.roundToPx()
+        val timelineFloor = timelineMinHeight(height.toDp()).roundToPx()
         fun upTo(max: Int) = Constraints(maxWidth = width, maxHeight = max.coerceAtLeast(0))
         var left = height
         val bottomPlaced = arrayOfNulls<Placeable>(bottoms.size)
         for (i in bottoms.indices.reversed()) {
-            bottomPlaced[i] = bottoms[i].measure(upTo(left)).also { left -= it.height }
+            val budget = if (i == bottoms.lastIndex) {
+                val pending = if (cards.isEmpty()) 0 else target
+                val preferred = height - TOP_BAR_HEIGHT.roundToPx() - timelineFloor - pending
+                // Reserve the controls only. Composer adds padding if the final constraints allow it.
+                maxOf(preferred, composer.minimumPx)
+            } else left
+            bottomPlaced[i] = bottoms[i].measure(upTo(minOf(left, budget))).also { left -= it.height }
         }
         val topPlaced = tops.map { child -> child.measure(upTo(left)).also { left -= it.height } }
         left = left.coerceAtLeast(0)
-        val floor = timelineMinHeight(height.toDp()).roundToPx().coerceAtMost(left)
+        // If the header grew, allow a partially visible row rather than losing the timeline.
+        val cardRow = if (cards.isEmpty()) 0 else minOf(target / 2, left / 3)
+        val floor = timelineFloor.coerceAtMost(left - cardRow)
         var cap = minOf(height / 2, left - floor)
         val cardPlaced = cards.map { child ->
             child.measure(upTo(cap)).also {
@@ -462,6 +583,9 @@ private fun ChatTimeline(
     )
 }
 
+private fun hasInteractions(forms: FormsState, permissions: PermissionsState): Boolean =
+    forms.cards.isNotEmpty() || permissions.cards.isNotEmpty() || forms.error != null || permissions.error != null
+
 /**
  * The pending permission requests, then the pending forms, oldest first, each in its card's slot
  * and keyed by its ID, so a card keeps what it remembers as others come and go, with each list's
@@ -477,8 +601,6 @@ private fun Interactions(
 ) {
     val formsError = forms.error
     val permissionsError = permissions.error
-    val empty = forms.cards.isEmpty() && permissions.cards.isEmpty() && formsError == null && permissionsError == null
-    if (empty) return
     Column(
         Modifier
             .fillMaxWidth()

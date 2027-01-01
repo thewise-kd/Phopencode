@@ -6,10 +6,13 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -23,13 +26,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.codeview.CodeLanguage
 import io.github.thewisekd.phopencode.core.codeview.CodeView
 import io.github.thewisekd.phopencode.core.markdown.MarkdownView
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
+import io.github.thewisekd.phopencode.core.navigation.projectRelativePath
 import io.github.thewisekd.phopencode.core.ui.component.EmptyState
 import io.github.thewisekd.phopencode.core.ui.component.ErrorBanner
 import io.github.thewisekd.phopencode.core.ui.component.PhopencodeScaffold
+import io.github.thewisekd.phopencode.core.ui.icon.PhopencodeIcons
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerContent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.ViewerIntent
@@ -59,7 +66,7 @@ internal object ViewerTags {
  * One file, read-only. Draws [state] and sends [onIntent]; it decides nothing.
  *
  * - The top bar names the file; its back button sends [ViewerIntent.Close], and an Edit button,
- *   shown only when [ViewerState.canEdit], sends [ViewerIntent.Edit].
+ *   shown only for editable project text, sends [ViewerIntent.Edit]. External files have no actions.
  * - Text shows in the highlighted code view (P8.3), with the language from the path's extension.
  *   Markdown shows rendered (P6.2) or raw by [ViewerState.mode], with a switch that sends
  *   [ViewerIntent.SetMode]. Text with invalid UTF-8 shows a warning above it.
@@ -84,12 +91,25 @@ fun ViewerScreen(
     state: ViewerState,
     onIntent: (ViewerIntent) -> Unit,
     modifier: Modifier = Modifier,
+    onSendToChat: ((ChatHandoffPayload) -> Unit)? = null,
 ) {
     PhopencodeScaffold(
         title = fileName(state.path),
         modifier = modifier.fillMaxSize().testTag("placeholder:$route"),
         onBack = { onIntent(ViewerIntent.Close) },
         actions = {
+            if (route.readOnly) return@PhopencodeScaffold
+            val content = state.content
+            if (onSendToChat != null && !state.loading && content != null && state.path == route.path) {
+                projectRelativePath(route.directory, route.path)?.let { path ->
+                    IconButton(
+                        onClick = { onSendToChat(content.chatPayload(path, state.line)) },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(PhopencodeIcons.Chat, contentDescription = stringResource(R.string.files_viewer_send_to_chat))
+                    }
+                }
+            }
             if (state.canEdit) {
                 TextButton(onClick = { onIntent(ViewerIntent.Edit) }, modifier = Modifier.testTag(ViewerTags.EDIT)) {
                     Text(stringResource(R.string.files_viewer_edit))

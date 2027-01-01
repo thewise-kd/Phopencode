@@ -25,6 +25,7 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewTunn
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewTunnelEnd
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewTunnelSource
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ViewportMode
+import io.github.thewisekd.phopencode.feature.preview.logic.contract.chatHandoff
 import javax.net.SocketFactory
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -1102,6 +1103,44 @@ class DefaultPagePresenterTest {
         val recorded = presenter.state.value.console.entries.single()
         assertFalse(SECRET in recorded.text)
         assertFalse(SECRET in recorded.source.orEmpty())
+    }
+
+    @Test
+    fun `a console handoff strips even a bare bridge secret and URL credentials before sharing`() = runTest {
+        val presenter = loaded()
+        val source = "${bridges.opened.single().origin.url}/$SECRET/app.js?token=private#fragment"
+        val text = "failed $SECRET ${bridges.opened.single().entry.url} https://user:pass@example.invalid/path?q=value"
+        presenter.onIntent(PageIntent.Report(ConsoleEntry(ConsoleKind.Console, ConsoleLevel.Warning, text, source, 42)))
+        presenter.onIntent(PageIntent.Reload)
+
+        val entry = presenter.state.value.console.entries.single()
+        assertFalse(SECRET in entry.text || SECRET in entry.source.orEmpty())
+        val payload = entry.chatHandoff()
+        val snippet = requireNotNull(payload.text)
+        listOf("Warning", "Console", "app.js:42", "failed", "example.invalid/path").forEach { assertTrue(it in snippet) }
+        listOf(SECRET, "phopencode_secret", "private", "fragment", "user:pass", "value").forEach { assertFalse(it in snippet) }
+        assertFalse("failed" in payload.toString())
+    }
+
+    @Test
+    fun `console handoff never shares credentials cut just before the at sign`() = runTest {
+        val presenter = loaded()
+        val partial = "https://user:pwd"
+        val prefix = "x".repeat(ConsoleState.MAX_TEXT_LENGTH - partial.length - 1) + " "
+        presenter.onIntent(report(ConsoleLevel.Log, "$prefix$partial@example.invalid/"))
+
+        val recorded = presenter.state.value.console.entries.single()
+        val snippet = requireNotNull(recorded.chatHandoff().text)
+        assertTrue(prefix in snippet)
+        assertFalse("user" in snippet || "pwd" in snippet)
+    }
+
+    @Test
+    fun `a refused request shares its kind and sanitized address without a source`() {
+        val entry = ConsoleEntry(ConsoleKind.RefusedRequest, ConsoleLevel.Error, "https://example.invalid/?token=private", null, null)
+        val snippet = requireNotNull(entry.chatHandoff().text)
+        assertTrue("Error / RefusedRequest" in snippet && "https://example.invalid/" in snippet)
+        assertFalse("private" in snippet)
     }
 
     @Test

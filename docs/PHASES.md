@@ -965,9 +965,15 @@ P17 adds optional `knockd` support in development builds, after v0.2.0. Each ser
 
 `CP17`: push, `ci.yml` and `emulator.yml` green, `PHONE`: connect and automatically reconnect after sleep/network switch to a real server protected by `knockd` (mixed TCP/UDP sequence), and verify profile deletion removes the stored knock secret.
 
-### P18: Biometric app lock, one-tap send to chat and image attachments
+### P18: Native Compose visual refresh, biometric app lock, one-tap send to chat and image attachments
 
-Three high-impact mobile upgrades built on top of P16 and P17: (1) an optional biometric / device-credential app lock protecting unlocked phones, (2) one-tap "Send to chat" from the live preview console, file viewer and Git diff screens, and (3) in-memory image and live-preview screenshot attachments in chat prompts with EXIF/GPS metadata stripped. No new module; one new AndroidX dependency (`androidx.biometric:biometric`) added in its own group (`G1`).
+P18 refreshes the shared Compose theme and top bars in development builds after v0.2.0 and adds an optional biometric / device-credential app lock. "Send to chat" adds preview console entries, file excerpts and Git diffs to the active draft without submitting it. File and diff actions also attach the project-relative path separately. Chat prompts can include up to four images from the Android picker or live preview viewport, prepared in memory without EXIF/GPS metadata. No new module; one new AndroidX dependency (`androidx.biometric:biometric`) added in its own group (`G1`).
+
+**G0 (independent after P17.5): Native Compose visual refresh — can ship ahead of G1–G4**
+
+| Task | Goal | Depends on | Owned paths | Acceptance tests | Test |
+|---|---|---|---|---|---|
+| P18.10 | Refresh light and dark themes and improve top-bar contrast | P17.5 | `core/ui/…/theme/`, `core/ui/…/component/PhopencodeScaffold.kt`, `feature/chat/ui/…/ChatScreen.kt` (top bar only), `feature/chat/ui/…/actions/` (top-bar actions only), corresponding UI tests in `core/ui/src/test/` and `feature/chat/ui/src/test/` | Tests first: Chat and Sessions use shared light/dark foreground colors on subtly tinted top bars. Robolectric tests verify live theme changes, contrast against the bar (at least 4.5:1 for text and 3:1 for enabled Files, Git and overflow icons), visibly distinct disabled states, 48 dp targets and TR/EN TalkBack labels and states. | `CI` |
 
 **G1 (new dependency — runs alone)**
 
@@ -996,9 +1002,9 @@ Three high-impact mobile upgrades built on top of P16 and P17: (1) an optional b
 
 | Task | Goal | Depends on | Owned paths | Acceptance tests | Test |
 |---|---|---|---|---|---|
-| P18.9 | Update docs, security model, changelog and release audit for P18 | P18.5, P18.6, P18.7, P18.8 | `docs/SECURITY-MODEL.md`, `docs/SECURITY-MODEL.tr.md`, `docs/INSTALL.md`, `docs/INSTALL.tr.md`, `README.md`, `README.tr.md`, `CHANGELOG.md` (the `## [Unreleased]` section only), `scripts/audit_release.py` (only if new biometric/picker checks are needed), `scripts/tests/test_user_docs.py`, `docs/PHASES.md` (this row and the P18 summary) | `SECURITY-MODEL.md` and `SECURITY-MODEL.tr.md` document the optional biometric / device-credential app lock (replacing "has no lock of its own"), EXIF/GPS stripping and in-memory-only handling of chat image and preview screenshot attachments, and bounded in-memory chat handoff; `README*.md`, `INSTALL*.md` and `CHANGELOG.md` (`## [Unreleased]` -> `Added`) describe all three P18 features in both languages with matching heading structure; `python3 scripts/check_boundaries.py`, `python3 scripts/check_strings.py`, `python3 scripts/audit_release.py` and `python3 -m unittest discover -s scripts/tests` all exit 0 | `PY` |
+| P18.9 | Update docs, security model, changelog and release audit for P18 | P18.5, P18.6, P18.7, P18.8, P18.10 | `docs/SECURITY-MODEL.md`, `docs/SECURITY-MODEL.tr.md`, `docs/INSTALL.md`, `docs/INSTALL.tr.md`, `README.md`, `README.tr.md`, `CHANGELOG.md` (the `## [Unreleased]` section only), `scripts/audit_release.py` (only if new biometric/picker checks are needed), `scripts/tests/test_user_docs.py`, `docs/PHASES.md` (this row and the P18 summary) | `SECURITY-MODEL.md` and `SECURITY-MODEL.tr.md` document the optional biometric / device-credential app lock (replacing "has no lock of its own"), EXIF/GPS stripping and in-memory-only handling of chat image and preview screenshot attachments, and bounded in-memory chat handoff; `README*.md`, `INSTALL*.md` and `CHANGELOG.md` (`## [Unreleased]` -> `Added`) describe the three new features in both languages with matching heading structure; the changelog also notes the visual refresh under `Changed`; `python3 scripts/check_boundaries.py`, `python3 scripts/check_strings.py`, `python3 scripts/audit_release.py` and `python3 -m unittest discover -s scripts/tests` all exit 0 | `PY` |
 
-`CP18`: push, `ci.yml` and `emulator.yml` green, `PHONE`: enable biometric app lock and verify lock after grace period and on deep link; send a preview console error, a preview screenshot, a file excerpt and a Git diff hunk to an active chat; attach a phone photo and confirm EXIF/GPS metadata is stripped before sending.
+`CP18`: push, `ci.yml` and `emulator.yml` green, `PHONE`: switch between light and dark themes in Chat and Sessions and check Files, Git and overflow for contrast, enabled/disabled states and TalkBack feedback; enable biometric app lock and verify lock after grace period and on deep link; send a preview console error, a preview screenshot, a file excerpt and a Git diff hunk to an active chat; attach a phone photo and confirm EXIF/GPS metadata is stripped before sending.
 
 ## Parallelism summary
 
@@ -1022,8 +1028,8 @@ Three high-impact mobile upgrades built on top of P16 and P17: (1) an optional b
 | P15 | 17 | 1, 5, 4, 2, 1, 1, 2, 1 | 5 | 14 | 3 |
 | P16 | 15 | 2, 4, 4, 2, 3 | 4 | 7 | 8 |
 | P17 | 5 | 1, 3, 1 | 3 | 3 | 2 |
-| P18 | 9 | 1, 3, 4, 1 | 4 | 3 | 6 |
-| Total | 226 | 79 groups | 6 | 140 | 86 |
+| P18 | 10 | 1, 1, 3, 4, 1 | 4 | 3 | 7 |
+| Total | 227 | 80 groups | 6 | 140 | 87 |
 
 `logic` and `ui` tasks run at the same time after the contract. The group limit is for the Pi; on a stronger machine, consecutive groups of the same phase can be merged, since the dependency column is sufficient.
 
@@ -1040,7 +1046,7 @@ Phases run in numerical order. For a phase to finish, its checkpoint must also b
 | 5 | Viewing folders, highlighting, Markdown | P8.1, P8.3-P8.7, P8.14, P8.15, P6.2 |
 | 6 | SSH connection | P3.1-P3.10, P4.1, P4.2, P4.4-P4.11 |
 | 7 | Opening sessions, seeing subagents in detail | P5.4, P5.5, P7.6, P7.7 |
-| 8 | Nice UI | P1.6, P1.9, P4.5, P6.4, P12.1, P12.2 |
+| 8 | Nice UI | P1.6, P1.9, P4.5, P6.4, P12.1, P12.2, P18.10 |
 | 9 | Answering multiple-choice questions | P2.6, P7.2, P7.3 |
 | 10 | Creating and deleting sessions | P2.4, P5.2-P5.7 |
 | 11 | File transfer | P3.4, P8.8-P8.13 |

@@ -586,12 +586,12 @@ class ChatGraphTest {
         setNavHost()
         val chat = ChatRoute.Chat(SESSION)
         open(chat)
-        composerState.value = ComposerState(draft = "/review now")
+        composerState.value = ComposerState(draft = "/review now", revision = 7)
 
-        palettes.getValue(chat).eventChannel.trySend(PaletteEvent.CommandSent(from = "/review now"))
+        palettes.getValue(chat).eventChannel.trySend(PaletteEvent.CommandSent(from = "/review now", revision = 7))
         compose.waitForIdle()
 
-        assertEquals(listOf<ComposerIntent>(ComposerIntent.DraftChanged("")), composerIntents.toList())
+        assertEquals(listOf<ComposerIntent>(ComposerIntent.DraftChanged("", expectedRevision = 7)), composerIntents.toList())
         assertEquals(listOf<TimelineIntent>(TimelineIntent.JumpToLatest), timelineIntents.toList())
     }
 
@@ -650,17 +650,17 @@ class ChatGraphTest {
     }
 
     @Test
-    fun `a slash word that is no command is sent as a prompt, only while the composer holds it`() {
+    fun `a slash word that is no command goes back with the revision at Send`() {
         val chat = openReadyChat("/hello")
-
-        palettes.getValue(chat).eventChannel.trySend(PaletteEvent.SendPrompt("/hello"))
+        composerState.value = composerState.value.copy(revision = 3)
+        compose.onNodeWithTag(COMPOSER_ACTION_TAG).performClick()
         compose.waitForIdle()
-        assertEquals(listOf<ComposerIntent>(ComposerIntent.Send), composerIntents.toList())
+        assertTrue(PaletteIntent.Submit("/hello", 3) in palettes.getValue(chat).intents)
 
-        composerState.value = ComposerState(draft = "/hello again", enabled = true)
-        palettes.getValue(chat).eventChannel.trySend(PaletteEvent.SendPrompt("/hello"))
+        composerState.value = composerState.value.copy(revision = 4)
+        palettes.getValue(chat).eventChannel.trySend(PaletteEvent.SendPrompt("/hello", 3))
         compose.waitForIdle()
-        assertEquals(listOf<ComposerIntent>(ComposerIntent.Send), composerIntents.toList())
+        assertEquals(listOf<ComposerIntent>(ComposerIntent.SendPrompt("/hello", 3)), composerIntents.toList())
     }
 
     @Test
@@ -676,7 +676,7 @@ class ChatGraphTest {
         compose.waitForIdle()
 
         assertEquals(
-            listOf<ComposerIntent>(ComposerIntent.SendSkill(from = "/granny-workflow do X", text = "do X", skill = skill)),
+            listOf<ComposerIntent>(ComposerIntent.SendSkill(from = "/granny-workflow do X", text = "do X", skill = skill, revision = 0)),
             composerIntents.toList(),
         )
     }
@@ -712,7 +712,7 @@ class ChatGraphTest {
             fake.intents.toList(),
         )
         assertEquals(
-            listOf<ComposerIntent>(ComposerIntent.DraftChanged(""), ComposerIntent.DraftChanged("")),
+            listOf<ComposerIntent>(ComposerIntent.DraftChanged("", expectedRevision = 0), ComposerIntent.DraftChanged("", expectedRevision = 0)),
             composerIntents.toList(),
         )
     }
@@ -768,7 +768,7 @@ class ChatGraphTest {
             fake.intents.toList(),
         )
         // Only the first draft was still in the composer.
-        assertEquals(listOf<ComposerIntent>(ComposerIntent.DraftChanged("")), composerIntents.toList())
+        assertEquals(listOf<ComposerIntent>(ComposerIntent.DraftChanged("", expectedRevision = 0)), composerIntents.toList())
     }
 
     @Test

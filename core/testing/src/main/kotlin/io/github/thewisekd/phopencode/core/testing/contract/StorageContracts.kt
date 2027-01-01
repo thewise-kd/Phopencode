@@ -516,12 +516,70 @@ private suspend fun SettingsHarness.expectEmpty() {
     expectEqual(null, knownHosts.approved(ENDPOINT), "known host")
     expectEqual(emptyList(), keyIndex.list(), "keys")
     expectEqual(emptyList(), recentFolders.list(PROFILE_A), "recent folders")
-    expectEqual(AppSettings(), settings.observe().first(), "settings")
+    expectEqual(AppSettings(), settings.observe().first().copy(appLockGeneration = 0), "settings")
 }
 
 fun settingsRepositoryContract(newHarness: suspend () -> SettingsHarness): List<ContractCase> = contractCases {
     case("observe starts with the defaults") {
         expectEqual(AppSettings(), newHarness().settings.observe().first(), "settings")
+    }
+    case("app lock starts off, changes atomically and resets on deletion") {
+        val settings = newHarness().settings
+        settings.setTheme(ThemePreference.DARK) // No app lock keys in older settings.
+        val seen = collect(settings.observeForAppLock())
+        val initial = seen.next("before app lock")
+        expectEqual(false, initial.appLockEnabled, "lock")
+        expectEqual(AppSettings.DEFAULT_APP_LOCK_GRACE_SECONDS, initial.appLockGraceSeconds, "grace")
+        var expected = initial
+        for (seconds in listOf(0, 60, 300)) {
+            settings.setAppLock(true, seconds)
+            expected = expected.withNewAppLock(true, seconds)
+            expectEqual(expected, seen.next("lock after $seconds seconds"), "settings")
+            expectEqual(expected, settings.observe().first(), "new observer")
+        }
+        settings.setAppLock(false, 60)
+        expectEqual(expected.withNewAppLock(false, 60), seen.next("disabled"), "settings")
+        settings.setAppLock(true, 300)
+        val locked = seen.next("enabled")
+        expectEqual(ThemePreference.DARK, locked.theme, "lock edits preserve ordinary preferences")
+        expectEqual(true, locked.appLockEnabled, "enabled before wipe")
+        settings.deleteAllData()
+        expectEqual(locked.cleared(), seen.next("reset"), "settings")
+        expectEqual(false, settings.compareAndSetAppLock(locked, true, 60), "stale edit after wipe")
+        expectEqual(locked.cleared(), settings.observe().first(), "still reset")
+    }
+    case("a wipe invalidates an outstanding write even on defaults") {
+        val settings = newHarness().settings
+        val before = settings.observeForAppLock().first()
+        settings.deleteAllData()
+        expectEqual(false, settings.compareAndSetAppLock(before, true, 60), "stale enable")
+    }
+    case("a conditional write cannot outlive a wipe and identical re-enable") {
+        val settings = newHarness().settings
+        settings.setAppLock(true, 60)
+        val before = settings.observeForAppLock().first()
+        settings.deleteAllData()
+        settings.setAppLock(true, 60)
+        expectEqual(false, settings.compareAndSetAppLock(before, false, 60), "stale disable")
+        expectEqual(true, settings.observeForAppLock().first().appLockEnabled, "lock after stale disable")
+    }
+    case("a conditional write cannot outlive a grace change and restoration") {
+        val settings = newHarness().settings
+        settings.setAppLock(true, 60)
+        val before = settings.observeForAppLock().first()
+        expectEqual(true, settings.compareAndSetAppLock(before, true, 300), "change grace")
+        settings.setAppLock(true, 60)
+        expectEqual(false, settings.compareAndSetAppLock(before, false, 60), "stale disable")
+    }
+    case("conditional lock writes reject stale prompts and unsupported grace periods") {
+        val settings = newHarness().settings
+        settings.setAppLock(true, 60)
+        val prior = settings.observe().first()
+        settings.setTheme(ThemePreference.DARK)
+        expectEqual(true, settings.compareAndSetAppLock(prior, true, 300), "unrelated change")
+        expectEqual(false, settings.compareAndSetAppLock(prior, false, 60), "stale prompt")
+        expectThrows<IllegalArgumentException>("unsupported grace") { settings.setAppLock(true, 301) }
+        expectEqual(prior.withNewAppLock(true, 300).copy(theme = ThemePreference.DARK), settings.observe().first(), "lock")
     }
     case("observe emits the current settings on collection, then after every change") {
         val settings = newHarness().settings
@@ -613,7 +671,7 @@ fun settingsRepositoryContract(newHarness: suspend () -> SettingsHarness): List<
         val seen = collect(harness.settings.observe())
         seen.next("current")
         harness.settings.deleteAllData()
-        expectEqual(AppSettings(), seen.next("after deleteAllData"), "settings")
+        expectEqual(AppSettings(appLockGeneration = 1), seen.next("after deleteAllData"), "settings")
     }
     case("deleteAllData does nothing wrong with nothing stored, and can run twice") {
         val harness = newHarness()

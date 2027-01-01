@@ -96,8 +96,10 @@ class KnownHostsFileTest {
     @Test
     fun `deleteAllData makes an unreadable file usable again`() = runTest {
         val store = DataStoreKnownHostsStore(stores.knownHosts(written("not json at all {")).store)
+        val preferences = stores.settings()
         val settings = DataStoreSettingsRepository(
-            stores.settings().store,
+            preferences.store,
+            stores.policy(preferences),
             FakeSecretStore(),
             DataStoreProfileRepository(stores.profiles().store),
             store,

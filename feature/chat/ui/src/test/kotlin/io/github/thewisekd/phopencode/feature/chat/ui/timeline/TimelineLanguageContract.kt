@@ -179,12 +179,13 @@ abstract class TimelineLanguageContract {
         val whole = "# Plan\n\nFirst **step**  \n\n```kotlin\nval x = 1\n```\n"
         val harness = compose.setTimeline(loaded(listOf(answer(1, text = "Last block.", whole = whole))))
 
+        // The Copy button can appear before the reply's Markdown finishes parsing.
+        spokenFirst(strings.assistant, "Last block.")
         val copy = compose.onNodeWithContentDescription(strings.copyAnswer).performScrollTo()
         copy.assertIsDisplayed().assertHasClickAction().assertTouchSizeIsAtLeast(48.dp)
         // A node of its own: the reply's merged "Assistant" text does not hold it.
         val reply = compose.onAllNodes(hasText("Last block.", substring = true)).fetchSemanticsNodes().first()
         assertFalse(strings.copyAnswer in reply.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty())
-        assertEquals(strings.assistant, compose.spokenTexts("Last block.").first())
 
         copy.performClick()
         compose.waitForIdle()

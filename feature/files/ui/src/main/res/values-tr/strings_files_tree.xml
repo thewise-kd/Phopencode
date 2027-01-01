@@ -2,6 +2,8 @@
 <resources>
     <string name="files_tree_title">Dosyalar</string>
     <string name="files_tree_up">Üst klasöre çık</string>
+    <string name="files_tree_read_only">Salt okunur</string>
+    <string name="files_tree_return_to_project">Oturum klasörüne dön</string>
     <string name="files_tree_open">Aç</string>
     <string name="files_tree_search">Dosyalarda ara</string>
     <string name="files_tree_transfers">Aktarımlar</string>
@@ -43,7 +45,7 @@
     <string name="files_tree_error_unauthorized">Sunucu girişi reddetti. Geri dönüp yeniden bağlanın.</string>
     <string name="files_tree_error_not_found">Bu klasör artık yok.</string>
     <string name="files_tree_error_permission_denied">İzin yok: bu klasör hesabınızla açılamıyor.</string>
-    <string name="files_tree_error_path_rejected">Bu klasör proje klasörünün dışında.</string>
+    <string name="files_tree_error_path_rejected">Bu klasör yoluna izin verilmiyor.</string>
     <string name="files_tree_error_server_failed">Sunucu bu klasörü listeleyemedi.</string>
     <string name="files_tree_error_unsupported">Bu bağlantıda dosyalara göz atılamıyor.</string>
     <string name="files_tree_error_unknown">Klasör listelenemedi.</string>

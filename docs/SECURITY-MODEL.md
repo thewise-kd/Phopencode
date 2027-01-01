@@ -8,7 +8,7 @@ who gets hold of your phone, your server or your ntfy topic can do. Setup is des
 [INSTALL.md](INSTALL.md); vulnerabilities are reported as described in
 [SECURITY.md](../SECURITY.md).
 
-The latest published APK is **v0.2.0**. Items marked **P16** or **P17** describe later changes
+The latest published APK is **v0.2.0**. Items marked **P16**, **P17** or **P18** describe later changes
 in the source tree. They are not in that APK, even though the source still reports the same version.
 
 ## In short
@@ -32,7 +32,7 @@ in the source tree. They are not in that APK, even though the source still repor
 
 - Your SSH credentials: passwords, private keys and their passphrases.
 - The passwords of your `opencode serve` servers.
-- Your code, sessions and AI conversations, which stay on your server.
+- Your code, sessions and AI conversations, including attachments you share with opencode.
 - The ntfy topic, which gives access to your notifications.
 - Your server itself, which the app must not damage or take over.
 
@@ -41,7 +41,8 @@ in the source tree. They are not in that APK, even though the source still repor
 - **Your server and its SSH user.** The app acts as that user and shows what the server sends.
   Whoever controls the server controls what the app sees.
 - **Android and the phone's lock screen.** The app relies on Android's app sandbox, its
-  file-based encryption and the Android Keystore. It has no lock of its own.
+  file-based encryption and the Android Keystore. The optional app lock (P18) also trusts Android
+  to authenticate you.
 - **The SSH host key you approve.** If you approve an attacker's key, the protection against a
   man in the middle is gone.
 - **The ntfy server** (`ntfy.sh` by default) for the delivery of notifications, not for their
@@ -67,6 +68,7 @@ Everything lives in the app's private storage, which other apps cannot read.
 | Approved host keys: host, port, SHA-256 fingerprint | DataStore file |
 | SSH key list: name, type, fingerprint, public key | DataStore file; it holds references to the private keys, never the keys |
 | Recent folders per server, and settings (language, theme, file size limit) | DataStore files |
+| App lock (P18): enabled, grace period and generation | Separate DataStore file (`app_lock.json`); initially off, immediate |
 | Usage guide finished or skipped (`guideSeen`), first preview notice accepted (`previewNoticeAccepted`) | Two DataStore flags, both initially false |
 | Notification permission already requested (`keepalive_notifications_asked`), deliberate disconnect (`restore_disconnected`) | Markers in the no-backup folder |
 
@@ -84,17 +86,74 @@ keys never reach a backup.
 it loads them from the server when it shows them. A file you download goes only where you choose
 in the system file picker. Text you copy from chat goes to the Android clipboard.
 
-**Screen capture (P16).** `MainActivity` sets `FLAG_SECURE` on its window. Android blocks
-screenshots and recording of that window and hides its contents in Recents. This does not
-protect copied text, notifications or an unlocked phone in someone else's hands.
+**Screen capture (P18).** Phopencode allows system screenshots and screen recording by default,
+including in chat. Check for visible secrets before sharing a capture. On Android 13 and later,
+`MainActivity` calls `setRecentsScreenshotEnabled(false)` to hide the app's contents in Recents.
+On older versions, Recents may show the last visible screen.
+
+### App lock (P18)
+
+**Settings → App lock** is off by default. Enabling it requires Android authentication to be
+available. `BiometricPrompt` accepts a device PIN, pattern or password (`DEVICE_CREDENTIAL`) or
+biometrics (`BIOMETRIC_STRONG` on API 30+, `BIOMETRIC_WEAK` on API 26–29, which also accepts
+weaker sensors). Phopencode stores no PIN, password or biometric data for this check.
+
+While locked, the app hides its screens from view and TalkBack, even when opened through a
+notification link such as `phopencode://pending`. Authentication is required on cold start and
+when returning after the background grace period (immediate, 1 minute or 5 minutes). Rotation
+alone does not relock the app. Cancelling or losing access to device authentication leaves a
+locked screen covered. Restore Android's screen lock and tap **Unlock** to retry. Switching the
+lock off requires a new authentication. Each lock change or data wipe invalidates outstanding
+prompts, even if the same policy is restored before the prompt returns.
+
+Resetting corrupt ordinary preferences leaves the lock policy intact. If the lock file itself
+is corrupt, the app requires authentication with no grace period.
+
+This protects the interface. It does not add encryption, require a prompt for each use of a
+stored key, disconnect SSH or hide notifications.
+
+### Chat drafts and attachments (P18)
+
+**Send to chat** returns to an active chat without submitting a prompt. `ChatHandoffStore` holds
+one pending item per session, up to four across the current connection, in memory only. Each can
+carry up to 8 KiB of UTF-8 text, a project-relative path and one image. The chat takes it once.
+Disconnecting, switching servers or deleting all data clears pending items.
+
+- **Appended text.** A console, file or diff snippet becomes part of the editable draft. Closing
+  the source screen or clearing the pending item does not erase that text. Phopencode keeps the
+  draft in memory, out of logs, disk storage and Android saved state (`Bundle`). Like typed text,
+  it can be visible to your keyboard. The console strips the bridge secret and the formatter
+  removes credentials, queries and fragments from recognized web addresses. Other secrets and
+  untrusted instructions can remain. Review the draft before sending.
+- **File attachments.** File and Git actions also attach the path separately. Even for a single
+  line or hunk, opencode may resolve that path to the **whole file** on the server, which may
+  differ from the version shown. The 8 KiB limit applies only to the snippet. Remove the file
+  chip to send just the snippet; removing the chip does not delete the text or vice versa.
+  A server image attached by path does not go through the phone's photo processing.
+- **Photos.** Android's photo picker (`PickVisualMedia`) grants access to the selected image
+  without broad storage permission. JPEG, PNG and WebP inputs are limited to 4 MiB, 64 million
+  pixels and 32768 pixels per side. The app renders and re-encodes the pixels with a generic
+  filename, stripping EXIF/GPS metadata. The original is unchanged.
+- **Preview screenshots.** On request, the app draws the current WebView viewport into a new
+  JPEG without EXIF/GPS data. This is separate from capturing the protected window: it excludes
+  app controls and the rest of the page. Neither photos nor screenshots redact visible secrets.
+- **Image lifetime.** Up to four images per prompt, each at most 2048 pixels on the long edge
+  and 4 MiB before Base64. Attachments and thumbnails stay in memory only, never in the disk
+  cache, logs or saved state. The composer clears image bytes on removal, closing the chat or
+  any prompt send attempt, even on failure. A failed send keeps the text and file references.
+
+When you send a prompt, the text, file references and inline images travel over SSH to opencode.
+The server can retain them in the session and share content with its configured model provider.
+Deleting local data does not remove those copies.
 
 ### Deleting local data
 
 Confirming **Settings → Delete all data** disconnects SSH before `deleteAllData()` clears
 secrets (including ntfy settings), profiles, approved host keys, the SSH key list, recent
-folders and preferences. Both guide and preview flags reset. The app does not erase completed
-downloads, the system clipboard, subscriptions in ntfy or anything on your servers. Remove the
-server helper first; see [INSTALL.md](INSTALL.md#removing-everything).
+folders and preferences. Both guide and preview flags reset. In P18, app lock and its grace
+period reset to their defaults and pending chat handoffs are cleared. The app does not erase
+completed downloads, the system clipboard, subscriptions in ntfy or anything on your servers.
+Remove the server helper first; see [INSTALL.md](INSTALL.md#removing-everything).
 
 **P16** extends this cleanup beyond v0.2.0:
 
@@ -209,6 +268,16 @@ ports. Every command is fixed shell text with
 each variable part shell-quoted. Git commands never force-push, never run `git reset --hard` or
 `git clean`, and pull fast-forward only. The full list is in
 [INSTALL.md](INSTALL.md#what-the-app-does-on-your-server).
+
+### Browsing outside the project (P18)
+
+**Files** starts at the session's project folder. At the current browsing limit, each tap on
+**Up** extends that limit by one parent folder, up to `/` if your SSH permissions allow. The
+session stays rooted in the project.
+
+Outside the project you can only browse folders and view files. You cannot edit files or make
+other changes. Transfers, search, Git badges and **Send to chat** are unavailable until you
+return to the project.
 
 ## Live preview
 
@@ -426,9 +495,9 @@ but does not stop the services.
 
 ### With your phone
 
-- **Unlocked, or with your lock screen code:** everything you can do in the app, which means
-  acting on your servers as your SSH user and reading and changing your code. The app has no lock
-  of its own, so the phone's lock screen is what protects it.
+- **Unlocked phone:** someone can act as your SSH user and read or change your code if app lock
+  is absent (v0.2.0), disabled, already unlocked or still within its grace period. Anyone with
+  your device credential can also unlock the app.
 - **Locked:** the app's files are encrypted by Android, and the secrets are encrypted again under
   a Keystore key that cannot be exported. Getting at them needs a break of the phone's own
   security.

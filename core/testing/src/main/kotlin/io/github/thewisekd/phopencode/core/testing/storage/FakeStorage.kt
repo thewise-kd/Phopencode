@@ -315,6 +315,21 @@ class FakeSettingsRepository(
         settings.update { it.copy(fileSizeLimitBytes = bytes) }
     }
 
+    override suspend fun setAppLock(enabled: Boolean, graceSeconds: Int) {
+        failIf(unavailable)
+        settings.update { it.withNewAppLock(enabled, graceSeconds) }
+    }
+
+    override suspend fun compareAndSetAppLock(expected: AppSettings, enabled: Boolean, graceSeconds: Int): Boolean {
+        failIf(unavailable)
+        require(graceSeconds in AppSettings.APP_LOCK_GRACE_OPTIONS)
+        settings.update {
+            if (!it.sameAppLockAs(expected)) return false
+            it.withNewAppLock(enabled, graceSeconds)
+        }
+        return true
+    }
+
     override suspend fun markGuideSeen() {
         failIf(unavailable)
         settings.update { it.copy(guideSeen = true) }
@@ -334,7 +349,7 @@ class FakeSettingsRepository(
             { recentFolders.clear() },
             {
                 failIf(unavailable)
-                settings.value = AppSettings()
+                settings.update { it.cleared() }
             },
         )
         var failure: IOException? = null

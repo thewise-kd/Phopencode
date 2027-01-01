@@ -8,6 +8,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -44,6 +46,38 @@ class PreferencesBehaviorTest {
 
     private val radio = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)
     private val selectableGroup = SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup)
+
+    @Test
+    fun `app lock is a single labeled switch and delay choices are full sized grouped radio buttons`() {
+        val sent = compose.showPreferences(loadedState.copy(appLockEnabled = true, appLockGraceSeconds = 60))
+        compose.onNodeWithTag(APP_LOCK_TAG).performScrollTo()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch))
+            .assertIsOn().assertTouchSizeIsAtLeast().performClick()
+        compose.onNodeWithTag(GRACE_GROUP_TAG).assert(selectableGroup)
+        for (seconds in listOf(0, 60, 300)) {
+            val row = compose.onNodeWithTag(graceOptionTag(seconds)).performScrollTo()
+                .assert(radio).assertIsEnabled().assertTouchSizeIsAtLeast()
+            if (seconds == 60) row.assertIsSelected() else row.assertIsNotSelected()
+            row.performClick()
+        }
+        assertEquals(listOf<PreferencesIntent>(PreferencesIntent.SetAppLock(false),
+            PreferencesIntent.SetAppLockGrace(0), PreferencesIntent.SetAppLockGrace(300)), sent)
+    }
+
+    @Test
+    fun `an off switch requests enabling without offering stale grace edits`() {
+        val sent = compose.showPreferences(loadedState)
+        compose.onNodeWithTag(APP_LOCK_TAG).performScrollTo().assertIsOff().performClick()
+        compose.onNodeWithTag(GRACE_GROUP_TAG).assertDoesNotExist()
+        assertEquals(listOf<PreferencesIntent>(PreferencesIntent.SetAppLock(true)), sent)
+    }
+
+    @Test
+    fun `pending authentication disables both controls`() {
+        compose.showPreferences(loadedState.copy(appLockEnabled = true, appLockBusy = true))
+        compose.onNodeWithTag(APP_LOCK_TAG).performScrollTo().assertIsOn().assertIsNotEnabled()
+        compose.onNodeWithTag(graceOptionTag(300)).performScrollTo().assertIsNotEnabled()
+    }
 
     @Test
     fun `the current language and theme are selected`() {

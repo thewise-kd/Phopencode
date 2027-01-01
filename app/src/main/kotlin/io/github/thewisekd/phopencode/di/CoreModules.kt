@@ -1,8 +1,10 @@
 package io.github.thewisekd.phopencode.di
 
 import android.content.pm.ApplicationInfo
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffStore
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionManager
 import io.github.thewisekd.phopencode.core.remote.connection.ConnectionOptions
+import io.github.thewisekd.phopencode.core.remote.connection.ConnectionState
 import io.github.thewisekd.phopencode.core.remote.connection.Diagnostics
 import io.github.thewisekd.phopencode.core.remote.connection.OpencodeClientFactory
 import io.github.thewisekd.phopencode.core.remote.connection.ServerResolver
@@ -21,6 +23,7 @@ import io.github.thewisekd.phopencode.navigation.GuideReset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.Module
 import org.koin.dsl.module
@@ -56,7 +59,10 @@ val storageModule: Module = module {
         val koin = getKoin()
         val context = androidContext()
         // Resolve feature singletons only at wipe time, never while building the storage graph.
-        WipingSettingsRepository(get<StorageRepositories>().settings, get()) { cleared -> koin.clearAppData(context, cleared) }
+        WipingSettingsRepository(get<StorageRepositories>().settings, get()) { cleared ->
+            koin.get<ChatHandoffStore>().clear()
+            koin.clearAppData(context, cleared)
+        }
     }
     single<SshKeyIndex> { get<StorageRepositories>().keyIndex }
     single<RecentFoldersStore> { get<StorageRepositories>().recentFolders }
@@ -79,6 +85,13 @@ internal fun diagnosticsOf(info: ApplicationInfo): Diagnostics =
  * `phopencode`.
  */
 val connectionModule: Module = module {
+    single {
+        val connection = get<ConnectionManager>().state
+        val store = ChatHandoffStore { (connection.value as? ConnectionState.Connected)?.generation }
+        // Discard pending bytes even if no screen accesses the store after a disconnect or switch.
+        get<AppScope>().scope.launch { connection.collect { store.scope() } }
+        store
+    }
     single<SshConnector> { SshjConnector() }
     single { ServerResolver(get<SecretStore>()) }
     single<OpencodeClientFactory> { OpencodeClientFactory.Default }

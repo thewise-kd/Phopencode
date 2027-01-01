@@ -295,7 +295,10 @@ private fun FollowLatest(listState: LazyListState, followLatest: Boolean, tracke
         }
         while (true) {
             snapshotFlow {
-                listState.canScrollForward && !listState.isScrollInProgress && !tracker.userTookOver
+                // A tall IME or the palette can temporarily leave no viewport. Wait for
+                // layout rather than scrolling the hidden history a pixel at a time.
+                listState.canScrollForward && !listState.isScrollInProgress &&
+                    !tracker.userTookOver && listState.layoutInfo.viewportSize.height > 0
             }.first { it }
             scrollToEnd(listState, tracker, maxSteps)
             withFrameNanos {}
@@ -316,8 +319,8 @@ private suspend fun scrollToEnd(listState: LazyListState, tracker: FollowTracker
         listState.scroll(MutatePriority.Default) {
             var steps = 0
             while (listState.canScrollForward && steps < maxSteps) {
-                val step = listState.layoutInfo.viewportSize.height.coerceAtLeast(1).toFloat()
-                if (scrollBy(step) == 0f) break
+                val step = listState.layoutInfo.viewportSize.height
+                if (step == 0 || scrollBy(step.toFloat()) == 0f) break
                 steps++
             }
             tracker.ownPosition = listState.position

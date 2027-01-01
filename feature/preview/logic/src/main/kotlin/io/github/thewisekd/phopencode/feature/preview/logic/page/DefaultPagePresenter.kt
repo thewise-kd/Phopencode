@@ -23,6 +23,7 @@ import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewOrig
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewTunnel
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.PreviewTunnelSource
 import io.github.thewisekd.phopencode.feature.preview.logic.contract.ViewportMode
+import io.github.thewisekd.phopencode.feature.preview.logic.transport.BridgeSecret
 import io.github.thewisekd.phopencode.feature.preview.logic.viewport.ViewportChange
 import io.github.thewisekd.phopencode.feature.preview.logic.viewport.ViewportSwitch
 import kotlin.coroutines.cancellation.CancellationException
@@ -347,7 +348,16 @@ class DefaultPagePresenter(
 
     /** Records [entry] on the open bridge, unless its source names an earlier bridge's origin. */
     private fun report(entry: ConsoleEntry) = liveEdit { state ->
-        if (fromOtherBridge(entry, live!!.origin)) state else state.copy(console = state.console.recorded(entry))
+        val bridge = live!!
+        if (fromOtherBridge(entry, bridge.origin)) return@liveEdit state
+        // A script can print the token on its own, without the parameter name that the console
+        // normally strips. Remove it while this bridge is still known, even across later reloads.
+        val secret = bridge.entry.url.substringAfter("${BridgeSecret.PARAM}=", "").substringBefore('&')
+        val safe = if (secret.isEmpty()) entry else entry.copy(
+            text = entry.text.replace(secret, ""),
+            source = entry.source?.replace(secret, ""),
+        )
+        state.copy(console = state.console.recorded(safe))
     }
 
     /**

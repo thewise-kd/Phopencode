@@ -42,8 +42,10 @@ class StorageRepositories(
 
     val recentFolders: RecentFoldersStore = recentFoldersStore
 
+    private val preferences = settingsDataStore(scope) { app.preferencesDataStoreFile(SETTINGS_NAME) }
     val settings: SettingsRepository = DataStoreSettingsRepository(
-        settingsDataStore(scope) { app.preferencesDataStoreFile(SETTINGS_NAME) },
+        preferences,
+        appLockDataStore(scope, preferences) { app.dataStoreFile(APP_LOCK_FILE) },
         secrets,
         profileRepository,
         knownHostsStore,
@@ -57,5 +59,6 @@ class StorageRepositories(
         const val KEY_INDEX_FILE = "ssh_keys.json"
         const val RECENT_FOLDERS_FILE = "recent_folders.json"
         const val SETTINGS_NAME = "settings"
+        const val APP_LOCK_FILE = "app_lock.json"
     }
 }

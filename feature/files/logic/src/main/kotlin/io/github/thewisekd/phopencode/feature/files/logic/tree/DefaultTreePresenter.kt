@@ -32,7 +32,7 @@ import kotlinx.coroutines.yield
  * The folder tree of one project folder (P8.4); the rules are on [TreeState].
  *
  * - A listing is [FileListing.list] of [TreeState.folder], with [GitChanges.changes] of the
- *   project's folder asked beside it. Only the latest listing lands: moving to another folder or
+ *   project's folder asked beside it only inside the project. Only the latest listing lands: moving or
  *   refreshing drops the one in flight. A listing that fails shows [TreeState.error] without rows;
  *   a git status that fails only leaves the badges out.
  * - The rows are kept as listed, so [TreeIntent.SortBy] and [TreeIntent.SetShowHidden] rearrange
@@ -45,9 +45,8 @@ import kotlinx.coroutines.yield
  *   loads), never with another folder's.
  * - Intents, results and events are handled under one lock, and an event is sent in the same
  *   locked step that decides it, so nothing can come between a check and its event.
- * - [TreeIntent.OpenFolder] takes a path inside the project's folder, absolute or relative; any
- *   other path is ignored. At the root, [TreeState.folder] is exactly [directory], so
- *   [TreeState.isAtRoot] holds however the path was written.
+ * - Only [TreeIntent.BrowseParent] can widen [TreeState.browseRoot]. All other navigation stays
+ *   within it; re-entering the project restores the original boundary before listing.
  * - [TreeIntent.Refresh] keeps the rows shown ([TreeState.refreshing]); after an error it loads
  *   again, as [TreeIntent.Retry] does.
  *
@@ -69,7 +68,10 @@ class DefaultTreePresenter(
     private val git: GitChanges,
     private val scope: CoroutineScope,
 ) : TreePresenter {
-    private val paths = TreePaths(directory)
+    private val project = TreePaths(directory)
+
+    private val paths: TreePaths
+        get() = if (ui.outsideProject) TreePaths(ui.browseRoot) else project
 
     private val lock = Any()
 
@@ -98,25 +100,36 @@ class DefaultTreePresenter(
     override val events: Flow<TreeEvent> = channel.receiveAsFlow()
 
     init {
-        synchronized(lock) { list(directory) }
+        synchronized(lock) { list() }
     }
 
     override fun onIntent(intent: TreeIntent) {
-        synchronized(lock) {
+        synchronized<Unit>(lock) {
             // Anything but the view options means the user moved on: a probe in flight is dropped.
             if (intent !is TreeIntent.SetShowHidden && intent !is TreeIntent.SortBy) dropProbe()
             when (intent) {
-                is TreeIntent.Open -> open(intent.entry)
-                is TreeIntent.OpenFolder -> paths.resolve(intent.path)?.let(::navigate)
-                TreeIntent.Up -> paths.parent(ui.folder)?.let(::navigate)
+                is TreeIntent.Open -> if (currentChild(intent.entry)) open(intent.entry)
+                is TreeIntent.OpenFolder -> {
+                    // Only in-project search paths may need `..` worked out. Never re-enter via traversal.
+                    if (!ui.outsideProject || ".." !in intent.path.split('/')) {
+                        paths.resolve(intent.path)?.let { navigate(it) }
+                    }
+                }
+                TreeIntent.Up -> paths.parent(ui.folder)?.let { navigate(it) }
+                TreeIntent.BrowseParent -> if (ui.isAtRoot) {
+                    TreePaths.browseParent(ui.browseRoot)?.let { navigate(it, browseRoot = it) }
+                }
+                TreeIntent.ReturnToProject -> if (ui.outsideProject) navigate(project.root)
                 TreeIntent.Refresh -> reload(onlyAfterError = false)
                 TreeIntent.Retry -> reload(onlyAfterError = true)
                 is TreeIntent.SetShowHidden -> change(ui.copy(showHidden = intent.show))
                 is TreeIntent.SortBy -> change(ui.copy(sort = intent.sort))
-                is TreeIntent.ShowActions -> send(TreeEvent.OpenActions(FileOpsRequest.Actions(intent.entry.entry, ui.folder)))
-                TreeIntent.NewFolder -> send(TreeEvent.OpenActions(FileOpsRequest.NewFolder(ui.folder)))
-                TreeIntent.OpenSearch -> send(TreeEvent.OpenSearch)
-                TreeIntent.OpenTransfer -> send(TreeEvent.OpenTransfer(ui.folder))
+                is TreeIntent.ShowActions -> if (!ui.outsideProject && currentChild(intent.entry)) {
+                    send(TreeEvent.OpenActions(FileOpsRequest.Actions(intent.entry.entry, ui.folder)))
+                }
+                TreeIntent.NewFolder -> if (!ui.outsideProject) send(TreeEvent.OpenActions(FileOpsRequest.NewFolder(ui.folder)))
+                TreeIntent.OpenSearch -> if (!ui.outsideProject) send(TreeEvent.OpenSearch)
+                TreeIntent.OpenTransfer -> if (!ui.outsideProject) send(TreeEvent.OpenTransfer(ui.folder))
                 TreeIntent.Close -> send(TreeEvent.Close)
             }
         }
@@ -124,24 +137,37 @@ class DefaultTreePresenter(
 
     // Moving; every function from here to the state section holds [lock].
 
+    /** Neither a stale tap nor a malformed listing can supply a path for an action or probe. */
+    private fun currentChild(row: TreeEntry): Boolean {
+        if (ui.entries.none { it.entry == row.entry }) return false
+        val boundary = paths
+        val folder = boundary.resolve(ui.folder) ?: return false
+        val path = row.entry.path
+        return boundary.resolve(path) == path && boundary.parent(path) == folder
+    }
+
     private fun open(row: TreeEntry) {
+        val path = row.entry.path
         when {
-            row.isFolder -> paths.resolve(row.entry.path)?.let(::navigate)
-            row.entry.type == FileEntryType.Symlink -> probe(row.entry)
-            else -> send(TreeEvent.OpenFile(row.entry.path))
+            // The project itself may appear as a symlink in its parent. Re-root before listing it.
+            row.isFolder || path == project.root -> navigate(path)
+            row.entry.type == FileEntryType.Symlink -> probe(row)
+            else -> openFile(path)
         }
     }
 
-    /** Shows [target], a normalized path inside the project's folder, loading from empty. */
-    private fun navigate(target: String) {
-        val folder = shownAs(target)
-        rows = emptyList()
-        publish(ui.copy(folder = folder, loading = true, refreshing = false, entries = emptyList(), error = null))
-        list(folder)
+    private fun openFile(path: String) {
+        send(TreeEvent.OpenFile(path, browseRoot = ui.browseRoot.takeIf { ui.outsideProject }))
     }
 
-    /** [TreeState.folder] for [target]: exactly [directory] at the root. */
-    private fun shownAs(target: String): String = if (target == paths.root) directory else target
+    /** Shows a validated absolute path, preserving the route's spelling of the project root. */
+    private fun navigate(target: String, browseRoot: String = ui.browseRoot) {
+        val root = if (project.resolve(target) != null) directory else browseRoot
+        val folder = if (target == project.root) directory else target
+        rows = emptyList()
+        publish(ui.copy(browseRoot = root, folder = folder, loading = true, refreshing = false, entries = emptyList(), error = null))
+        list()
+    }
 
     private fun reload(onlyAfterError: Boolean) {
         val current = ui
@@ -151,19 +177,21 @@ class DefaultTreePresenter(
             current.loading -> Unit
             else -> publish(current.copy(refreshing = true))
         }
-        list(current.folder)
+        list()
     }
 
     // Listing
 
-    /** Starts listing [folder], dropping any listing or probe in flight. */
-    private fun list(folder: String) {
+    /** Capture the folder and its SFTP root together before leaving the lock. */
+    private fun list() {
+        val folder = ui.folder
+        val root = ui.browseRoot
         val mine = ++generation
         dropProbe()
         listing?.cancel()
         listing = scope.launch {
             yield()
-            val result = fetch(folder)
+            val result = fetch(root, folder)
             synchronized(lock) {
                 if (generation != mine || !isActive) return@launch
                 land(folder, result)
@@ -182,24 +210,28 @@ class DefaultTreePresenter(
      * Tries the symlink [link] as a folder. The tree stays as it is meanwhile; any later intent
      * but the view options, or any listing, drops it.
      */
-    private fun probe(link: FileEntry) {
+    private fun probe(link: TreeEntry) {
         dropProbe()
+        val root = ui.browseRoot
+        val path = link.entry.path
         val mine = probeToken
         val listed = generation
         probe = scope.launch {
             yield()
-            val result = fetch(link.path)
+            val result = fetch(root, path)
             synchronized(lock) {
                 if (probeToken != mine || generation != listed || !isActive) return@launch
                 probe = null
+                // A refresh may change only the Git badge, leaving the tapped entry intact.
+                if (rows.none { it.entry == link.entry }) return@launch
                 when (result) {
                     is Fetched.Listed -> {
                         ++generation
                         listing?.cancel()
-                        land(paths.resolve(link.path)?.let(::shownAs) ?: link.path, result)
+                        land(path, result)
                     }
                     // Decided and sent in this one locked step.
-                    is Fetched.Failed -> send(TreeEvent.OpenFile(link.path))
+                    is Fetched.Failed -> openFile(path)
                 }
             }
         }
@@ -209,7 +241,11 @@ class DefaultTreePresenter(
     private fun land(folder: String, result: Fetched) {
         when (result) {
             is Fetched.Listed -> {
-                rows = badged(result.entries, GitBadges(result.changes, paths))
+                rows = if (ui.outsideProject) {
+                    result.entries.map { TreeEntry(it) }
+                } else {
+                    badged(result.entries, GitBadges(result.changes, project))
+                }
                 publish(
                     ui.copy(
                         folder = folder,
@@ -237,11 +273,13 @@ class DefaultTreePresenter(
         data class Failed(val failure: FilesFailure) : Fetched
     }
 
-    /** Lists [folder] with the git changes asked beside it. */
-    private suspend fun fetch(folder: String): Fetched = try {
-        coroutineScope {
+    /** Only the project root is ever passed to git, never an ancestor. */
+    private suspend fun fetch(root: String, folder: String): Fetched = try {
+        if (root != directory) {
+            Fetched.Listed(files.list(root, folder), emptyList())
+        } else coroutineScope {
             val changes = async { changes() }
-            val entries = files.list(directory, folder)
+            val entries = files.list(root, folder)
             Fetched.Listed(entries, changes.await())
         }
     } catch (e: CancellationException) {

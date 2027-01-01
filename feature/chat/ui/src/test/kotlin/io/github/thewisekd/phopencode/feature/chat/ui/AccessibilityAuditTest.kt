@@ -22,7 +22,6 @@ import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.Pe
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.RevertState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SubagentState
 import io.github.thewisekd.phopencode.feature.chat.logic.interaction.contract.SwitcherState
-import io.github.thewisekd.phopencode.feature.chat.ui.actions.ActionsTags
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.MessageActions
 import io.github.thewisekd.phopencode.feature.chat.ui.actions.PROMPT
 import io.github.thewisekd.phopencode.feature.chat.ui.form.FormHarness
@@ -71,21 +70,9 @@ class AccessibilityAuditTest {
 
     private val failure = ChatFailure.Unreachable
 
-    /**
-     * The top bar's icon buttons are narrower than 48 dp in the layout so that the session's title
-     * keeps most of the bar; each still takes taps over 48 dp, as `ChatTopBarTest` checks.
-     */
-    private val narrowTopBar = setOf(
-        ChatSlotTags.BACK,
-        ChatSlotTags.SUBAGENTS,
-        ChatSlotTags.OPEN_FILES,
-        ChatSlotTags.OPEN_GIT,
-        ActionsTags.MENU_BUTTON,
-    )
-
-    private fun audit(narrowByDesign: Set<String> = emptySet(), content: @Composable () -> Unit) {
+    private fun audit(content: @Composable () -> Unit) {
         compose.setThemedAt { Surface(content = content) }
-        compose.assertAccessible(narrowByDesign)
+        compose.assertAccessible()
     }
 
     private fun chat(
@@ -94,7 +81,7 @@ class AccessibilityAuditTest {
         composer: ComposerState = ComposerState(enabled = true),
         forms: FormsState = FormsState(),
         permissions: PermissionsState = PermissionsState(),
-    ) = audit(narrowTopBar) {
+    ) = audit {
         ChatScreen(
             route = ChatRoute.Chat(sessionId = "ses_1"),
             status = status,

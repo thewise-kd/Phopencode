@@ -2,6 +2,8 @@
 <resources>
     <string name="files_tree_title">Files</string>
     <string name="files_tree_up">Up to the parent folder</string>
+    <string name="files_tree_read_only">Read-only</string>
+    <string name="files_tree_return_to_project">Return to session folder</string>
     <string name="files_tree_open">Open</string>
     <string name="files_tree_search">Search files</string>
     <string name="files_tree_transfers">Transfers</string>
@@ -50,7 +52,7 @@
     <string name="files_tree_error_unauthorized">The server refused the login. Go back and connect again.</string>
     <string name="files_tree_error_not_found">This folder no longer exists.</string>
     <string name="files_tree_error_permission_denied">Permission denied: this folder cannot be opened with your account.</string>
-    <string name="files_tree_error_path_rejected">This folder is outside the project folder.</string>
+    <string name="files_tree_error_path_rejected">This folder path is not allowed.</string>
     <string name="files_tree_error_server_failed">The server failed to list this folder.</string>
     <string name="files_tree_error_unsupported">Browsing files is not available on this connection.</string>
     <string name="files_tree_error_unknown">The folder could not be listed.</string>

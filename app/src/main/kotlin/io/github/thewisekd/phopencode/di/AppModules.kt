@@ -56,7 +56,7 @@ val featureModules: List<Module> = listOf(
     gitModule,
     notifyModule,
     previewModule,
-    settingsModule,
+    org.koin.dsl.module { includes(settingsModule, appLockModule) },
 )
 
 /** The Koin modules the app starts with: the core objects, then the features that use them. */

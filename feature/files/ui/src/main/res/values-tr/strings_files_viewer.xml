@@ -2,6 +2,7 @@
 <resources>
     <string name="files_viewer_loading">Dosya açılıyor…</string>
     <string name="files_viewer_edit">Düzenle</string>
+    <string name="files_viewer_send_to_chat">Sohbete gönder</string>
     <string name="files_viewer_mode_rendered">Biçimli</string>
     <string name="files_viewer_mode_raw">Ham</string>
     <string name="files_viewer_malformed">Bazı baytlar geçerli UTF-8 değil ve � olarak görünüyor. Bu dosya düzenlenemez.</string>

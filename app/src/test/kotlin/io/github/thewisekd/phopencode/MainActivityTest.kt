@@ -1,9 +1,11 @@
 package io.github.thewisekd.phopencode
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.view.WindowManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -41,6 +43,10 @@ import org.koin.core.context.loadKoinModules
 import org.koin.dsl.module
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowActivity
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -92,6 +98,21 @@ class MainActivityTest {
     @Test
     fun `the merged manifest declares API 26 as the minimum`() {
         assertEquals(26, context.applicationInfo.minSdkVersion)
+    }
+
+    @Test
+    @Suppress("DEPRECATION") // The manifest's adjustResize flag is needed for insets on pre-R too.
+    fun `the edge to edge window delivers IME insets instead of panning on first focus`() {
+        storeGuide(seen = true)
+        launch { scenario ->
+            scenario.onActivity { activity ->
+                val mode = activity.window.attributes.softInputMode
+                assertEquals(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+                    mode and WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST,
+                )
+            }
+        }
     }
 
     private fun storeTheme(theme: ThemePreference): ThemeSettingsFake {
@@ -176,14 +197,30 @@ class MainActivityTest {
         }
     }
 
+    // Robolectric 4.17 does not track this per-activity setting.
+    @Implements(Activity::class)
+    class RecentsShadow : ShadowActivity() {
+        var recentsEnabled = true
+            private set
+
+        @Implementation(minSdk = 33)
+        protected fun setRecentsScreenshotEnabled(enabled: Boolean) {
+            recentsEnabled = enabled
+        }
+    }
+
     @Test
-    fun `the window protects all screens against capture including after recreation`() {
+    @Config(shadows = [RecentsShadow::class])
+    fun `the window allows system screenshots but hides supported Recents previews after launch and recreation`() {
         storeGuide(seen = true)
         launch { scenario ->
             repeat(2) { index ->
                 if (index == 1) scenario.recreate()
                 scenario.onActivity { activity ->
-                    assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                    assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        assertFalse(Shadow.extract<RecentsShadow>(activity).recentsEnabled)
+                    }
                 }
             }
         }
@@ -301,7 +338,11 @@ class MainActivityTest {
     fun `a wipe reset bypasses a stalled guide read and a late value cannot reopen the guide`() {
         val reset = GlobalContext.get().get<GuideReset>()
         val settings = ThemeSettingsFake(null)
-        loadKoinModules(module { single<SettingsRepository> { settings } })
+        // Stall only the guide read: an unknown app-lock policy must cover even the guide.
+        val stalledGuide = object : SettingsRepository by settings {
+            override fun observeForAppLock() = kotlinx.coroutines.flow.flowOf(AppSettings())
+        }
+        loadKoinModules(module { single<SettingsRepository> { stalledGuide } })
         launch { scenario ->
             reset.pending.value = true
             compose.onNodeWithTag(placeholderTag(SettingsRoute.Guide)).assertIsDisplayed()

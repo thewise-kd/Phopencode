@@ -2,6 +2,7 @@
 <resources>
     <string name="files_viewer_loading">Opening the file…</string>
     <string name="files_viewer_edit">Edit</string>
+    <string name="files_viewer_send_to_chat">Send to chat</string>
     <string name="files_viewer_mode_rendered">Rendered</string>
     <string name="files_viewer_mode_raw">Raw</string>
     <string name="files_viewer_malformed">Some bytes are not valid UTF-8 and show as �. This file cannot be edited.</string>

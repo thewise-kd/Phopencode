@@ -3,6 +3,7 @@ package io.github.thewisekd.phopencode.feature.preview.ui.page
 /** Test tags of the preview page; its root keeps the `placeholder:<route>` tag instead. */
 internal object PageTags {
     const val RELOAD = "preview_page_reload"
+    const val SCREENSHOT = "preview_page_screenshot"
     const val CONTENT = "preview_page_content"
     const val WEB_VIEW = "preview_page_web_view"
     const val OPENING = "preview_page_opening"

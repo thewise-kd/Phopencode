@@ -29,6 +29,23 @@ class TurkishPreferencesScreenTest {
     private fun shown(text: String) = compose.onNodeWithText(text).performScrollTo().assertIsDisplayed()
 
     @Test
+    fun `lock and authentication messages are in Turkish`() {
+        compose.showPreferences(loadedState.copy(appLockEnabled = true, error = PreferencesError.AuthenticationFailed))
+        shown("Uygulama kilidi")
+        shown("Kimlik doğrulama başarısız oldu veya iptal edildi. Uygulama kilidi hâlâ açık.")
+        shown("Uygulamadan ayrıldıktan sonra kilitle")
+        shown("Hemen")
+        shown("1 dakika sonra")
+        shown("5 dakika sonra")
+    }
+
+    @Test
+    fun `unavailable authentication explains enrollment in Turkish`() {
+        compose.showPreferences(loadedState.copy(error = PreferencesError.AuthenticationUnavailable))
+        shown("Cihazda kimlik doğrulama kullanılamıyor. Ekran kilidi ayarlayıp tekrar deneyin.")
+    }
+
+    @Test
     fun `every section is in Turkish`() {
         compose.showPreferences(loadedState)
 

@@ -1,6 +1,7 @@
 package io.github.thewisekd.phopencode.feature.git.logic.contract
 
 import io.github.thewisekd.phopencode.core.navigation.GitRoute
+import io.github.thewisekd.phopencode.core.navigation.projectRelativePath
 
 /**
  * Which diff of one file a diff screen shows. `GitRoute.FileDiff` and `GitRoute.CommitFileDiff`
@@ -42,13 +43,28 @@ sealed interface DiffTarget {
  * @property target From the route; never changes.
  * @property diff Null until loaded.
  * @property error The diff could not be read.
+ * @property workTreeRoot Absolute root reported by git for the displayed diff.
  */
 data class DiffState(
     val target: DiffTarget,
     val loading: Boolean = true,
     val diff: GitFileDiff? = null,
     val error: GitFailure? = null,
-)
+    val workTreeRoot: String? = null,
+) {
+    /** Git names files from the work tree, while chat attaches them from [directory]. */
+    fun projectPath(directory: String): String? {
+        val path = diff?.path ?: return null
+        val absolute = if (path.startsWith('/')) path else {
+            val root = workTreeRoot?.takeIf { it.startsWith('/') } ?: return null
+            "${root.trimEnd('/')}/$path"
+        }
+        return projectRelativePath(directory, absolute)
+    }
+
+    override fun toString(): String =
+        "DiffState(target=$target, loading=$loading, diff=$diff, error=$error, workTreeRoot=***)"
+}
 
 /**
  * @property path Relative to the repository; after a rename, the new path.

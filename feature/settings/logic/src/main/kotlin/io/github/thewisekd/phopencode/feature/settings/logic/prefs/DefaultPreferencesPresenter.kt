@@ -5,6 +5,7 @@ import io.github.thewisekd.phopencode.core.storage_api.AppSettings
 import io.github.thewisekd.phopencode.core.storage_api.SettingsRepository
 import io.github.thewisekd.phopencode.core.storage_api.SettingsClearedException
 import io.github.thewisekd.phopencode.core.storage_api.ThemePreference
+import io.github.thewisekd.phopencode.feature.settings.logic.contract.AppLockAuthentication
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.DataDeletion
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.Disconnector
 import io.github.thewisekd.phopencode.feature.settings.logic.contract.FileSizeProblem
@@ -34,9 +35,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 
 /**
- * The preferences (P10.8): language, theme, file size limit, and deleting the app's data.
+ * The preferences: language, theme, app lock, file size limit, and deleting the app's data.
  *
- * - The state follows [SettingsRepository.observe], collected in [scope] after a `yield()`. Until
+ * - The state follows [SettingsRepository.observeForAppLock], collected in [scope] after a `yield()`. Until
  *   its first value the screen is loading and every change is ignored; a store that cannot be read
  *   leaves it loading rather than showing defaults that a change would then overwrite.
  * - Every write, and the deletion, runs in one worker in [scope], one at a time, in the order the
@@ -77,8 +78,9 @@ import kotlinx.coroutines.yield
  * worker. The state and the applied locale are correct under that assumption. Interleavings with
  * another concurrent writer of the settings are out of scope (accepted for P10.8).
  *
- * The three ports are the only things this class reaches: nothing is sent to a server, and no
- * process is stopped. The state holds preferences only; nothing here logs.
+ * App lock is also changed by other destinations. Its fields and generation follow live reads and are
+ * compared again in storage after authentication. No prompt result is saved or reused.
+ * Nothing is sent to a server, and no process is stopped. The state holds preferences only.
  *
  * @param settings The stored preferences.
  * @param locales Puts a stored language on screen at once.
@@ -90,6 +92,7 @@ class DefaultPreferencesPresenter(
     private val locales: LocaleApplier,
     private val disconnector: Disconnector,
     private val scope: CoroutineScope,
+    private val authentication: AppLockAuthentication? = null,
 ) : PreferencesPresenter {
     private val mutableState = MutableStateFlow(PreferencesState())
 
@@ -112,10 +115,12 @@ class DefaultPreferencesPresenter(
     /**
      * Guarded by [lock]: the settings as this presenter, the single writer, knows them to be stored:
      * the first observed value, then each successful write or deletion on top, in order. Later
-     * observed values never change it, since they may be late copies of older writes. Null until
-     * observing delivers its first value.
+     * observed values only update app lock (which may change externally). Null until the first read.
      */
     private var known: AppSettings? = null
+
+    /** Guarded by [lock]. Even changing away and back invalidates an outstanding prompt. */
+    private var lockRevision = 0L
 
     private val work = Channel<Work>(Channel.UNLIMITED)
 
@@ -134,6 +139,8 @@ class DefaultPreferencesPresenter(
         when (intent) {
             is PreferencesIntent.SetLanguage -> enqueue(Work.Language(intent.language))
             is PreferencesIntent.SetTheme -> enqueue(Work.Theme(intent.theme))
+            is PreferencesIntent.SetAppLock -> changeLock(enabled = intent.enabled)
+            is PreferencesIntent.SetAppLockGrace -> changeLock(grace = intent.seconds)
             is PreferencesIntent.EditFileSizeLimit -> editLimit(intent.text)
             PreferencesIntent.RequestDelete -> synchronized(lock) {
                 mutableState.update {
@@ -160,7 +167,24 @@ class DefaultPreferencesPresenter(
     }
 
     private fun navigate(event: PreferencesEvent) = synchronized(lock) {
+        if (mutableState.value.appLockBusy) lockRevision++
         if (state.value.deletion != DataDeletion.Deleting) eventChannel.trySend(event)
+    }
+
+    private fun changeLock(enabled: Boolean? = null, grace: Int? = null): Unit = synchronized(lock) {
+        val current = mutableState.value
+        if (!current.canEdit || current.deletion != DataDeletion.Idle) return
+        if (grace != null && (!current.appLockEnabled || grace !in AppSettings.APP_LOCK_GRACE_OPTIONS)) return
+        val expected = known ?: return
+        // A completed write can still be on its way to the screen. Never turn a grace tap into a toggle.
+        if (expected.appLockEnabled != current.appLockEnabled || expected.appLockGraceSeconds != current.appLockGraceSeconds) return
+        val target = expected.copy(
+            appLockEnabled = enabled ?: current.appLockEnabled,
+            appLockGraceSeconds = grace ?: current.appLockGraceSeconds,
+        )
+        if (expected.sameAppLockAs(target)) return
+        mutableState.value = current.copy(appLockBusy = true, error = null)
+        work.trySend(Work.AppLock(expected, target, lockRevision))
     }
 
     private fun enqueue(item: Work) {
@@ -181,10 +205,13 @@ class DefaultPreferencesPresenter(
 
     private suspend fun read() {
         try {
-            settings.observe().collect { stored ->
+            settings.observeForAppLock().collect { stored ->
                 synchronized(lock) {
-                    // Only the first value: after it, the store holds exactly this presenter's writes.
-                    if (known == null) known = stored
+                    val previous = known
+                    if (previous == null || !previous.sameAppLockAs(stored)) {
+                        lockRevision++
+                        known = previous?.withLockFrom(stored) ?: stored
+                    }
                     mutableState.update { show(it.copy(loading = false), stored) }
                 }
             }
@@ -201,11 +228,19 @@ class DefaultPreferencesPresenter(
         }
     }
 
+    private fun AppSettings.withLockFrom(stored: AppSettings) = copy(
+        appLockEnabled = stored.appLockEnabled,
+        appLockGraceSeconds = stored.appLockGraceSeconds,
+        appLockGeneration = stored.appLockGeneration,
+    )
+
     /** Under [lock]: [state] showing [stored]; the limit field follows it unless the user typed. */
     private fun show(state: PreferencesState, stored: AppSettings): PreferencesState =
         state.copy(
             language = stored.language,
             theme = stored.theme,
+            appLockEnabled = stored.appLockEnabled,
+            appLockGraceSeconds = stored.appLockGraceSeconds,
             fileSizeLimitBytes = stored.fileSizeLimitBytes,
             fileSizeLimitText = if (edited) state.fileSizeLimitText else mibText(stored.fileSizeLimitBytes),
         )
@@ -222,9 +257,50 @@ class DefaultPreferencesPresenter(
                 }
             }
             is Work.Theme -> save({ settings.setTheme(item.theme) }) { it.copy(theme = item.theme) }
+            is Work.AppLock -> updateLock(item)
             is Work.Limit -> save({ settings.setFileSizeLimit(item.bytes) }) { it.copy(fileSizeLimitBytes = item.bytes) }
             // Once started, a confirmed wipe must finish even if its screen leaves the stack.
             is Work.DeleteAll -> withContext(NonCancellable) { localeWrites.withLock { deleteAll(item.order) } }
+        }
+    }
+
+    private suspend fun updateLock(item: Work.AppLock) {
+        val target = item.target
+        try {
+            if (synchronized(lock) { item.revision != lockRevision }) return
+            if (item.expected.appLockEnabled != target.appLockEnabled) {
+                var available = false
+                var authorized = false
+                val failed = failsWith {
+                    available = authentication?.canAuthenticate() == true
+                    authorized = available && (target.appLockEnabled ||
+                        authentication?.authenticateToDisable(item.expected) { saveLock(item) } == true)
+                }
+                if (failed || !authorized) {
+                    val error = if (available) PreferencesError.AuthenticationFailed
+                        else PreferencesError.AuthenticationUnavailable
+                    synchronized(lock) {
+                        if (item.revision == lockRevision) mutableState.update { it.copy(error = error) }
+                    }
+                    return
+                }
+            }
+            // Disabling runs the save inside the authenticated request above.
+            if (target.appLockEnabled) saveLock(item)
+        } finally {
+            synchronized(lock) { mutableState.update { it.copy(appLockBusy = false) } }
+        }
+    }
+
+    private suspend fun saveLock(item: Work.AppLock): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (synchronized(lock) { item.revision != lockRevision }) return false
+        val target = item.target
+        return save({
+            check(settings.compareAndSetAppLock(item.expected, target.appLockEnabled, target.appLockGraceSeconds))
+        }) {
+            // A live observation may already have delivered a newer lock while saving.
+            if (item.revision != lockRevision) it else it.withNewAppLock(target.appLockEnabled, target.appLockGraceSeconds)
         }
     }
 
@@ -251,15 +327,19 @@ class DefaultPreferencesPresenter(
     }
 
     private suspend fun deleteAll(order: Long) {
+        val before = synchronized(lock) { checkNotNull(known) }
         var cleared = false
+        var appLockCleared = false
         val failed = failsWith {
             disconnector.disconnect()
             try {
                 settings.deleteAllData()
                 cleared = true
+                appLockCleared = true
             } catch (partial: SettingsClearedException) {
                 // An observer's defaults could be a read failure. Only the write confirms erasure.
                 cleared = true
+                appLockCleared = partial.appLockCleared
                 throw partial
             }
         }
@@ -270,13 +350,17 @@ class DefaultPreferencesPresenter(
             return
         }
         appliedOrder = maxOf(order, appliedOrder)
-        val defaults = AppSettings()
+        // A failed policy write leaves the old lock and generation valid for the next edit.
+        val defaults = if (appLockCleared) before.cleared() else AppSettings().withLockFrom(before)
         synchronized(lock) {
             edited = false
-            known = defaults
+            // The reset (or a subsequent lock change) may already have reached the collector.
+            val latest = known
+            val reset = if (latest != null && !latest.sameAppLockAs(before)) defaults.withLockFrom(latest) else defaults
+            known = reset
             mutableState.update {
                 // While observing works, the stored settings come from it alone; see the class comment.
-                val shown = if (observationEnded) show(it, defaults) else it
+                val shown = if (observationEnded) show(it, reset) else it
                 shown.copy(
                     fileSizeLimitText = mibText(shown.fileSizeLimitBytes),
                     fileSizeProblem = null,
@@ -311,6 +395,8 @@ class DefaultPreferencesPresenter(
         class Language(val language: AppLanguage, val order: Long = submissions.incrementAndGet()) : Work
 
         data class Theme(val theme: ThemePreference) : Work
+
+        class AppLock(val expected: AppSettings, val target: AppSettings, val revision: Long) : Work
 
         data class Limit(val bytes: Long) : Work
 

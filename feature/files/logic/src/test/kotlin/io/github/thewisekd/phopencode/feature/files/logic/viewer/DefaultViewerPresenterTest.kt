@@ -368,6 +368,21 @@ class DefaultViewerPresenterTest {
     }
 
     @Test
+    fun `external viewer never reads a FIFO directly or through a symlink`() = runTest {
+        for (path in listOf("/tmp/pipe", "/tmp/link-to-pipe")) {
+            val local = FakeFile().apply {
+                statPath = path
+                type = FileEntryType.Unknown("fifo") // stat follows the link and reports its target type.
+            }
+            val viewer = DefaultViewerPresenter("/", path, null, local, backgroundScope, requireRegularFile = true)
+            runCurrent()
+
+            assertEquals(listOf("stat / $path"), local.calls)
+            assertEquals(FilesFailure.Unsupported, viewer.state.value.error)
+        }
+    }
+
+    @Test
     fun `retry does nothing without an error`() = runTest {
         val presenter = presenter()
         runCurrent()

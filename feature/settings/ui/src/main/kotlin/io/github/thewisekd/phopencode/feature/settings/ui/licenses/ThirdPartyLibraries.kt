@@ -26,6 +26,7 @@ internal val LIBRARIES: List<Library> = listOf(
     Library("androidx.arch.core", "core-common", "2.2.0", LicenseText.APACHE_2_0),
     Library("androidx.arch.core", "core-runtime", "2.2.0", LicenseText.APACHE_2_0),
     Library("androidx.autofill", "autofill", "1.0.0", LicenseText.APACHE_2_0),
+    Library("androidx.biometric", "biometric", "1.4.0", LicenseText.APACHE_2_0),
     Library("androidx.collection", "collection-jvm", "1.6.0", LicenseText.APACHE_2_0),
     Library("androidx.collection", "collection-ktx", "1.6.0", LicenseText.APACHE_2_0),
     Library("androidx.compose.animation", "animation-android", "1.12.1", LicenseText.APACHE_2_0),

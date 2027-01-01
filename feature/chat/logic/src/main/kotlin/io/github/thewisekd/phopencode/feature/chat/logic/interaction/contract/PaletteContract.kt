@@ -113,7 +113,7 @@ data class PaletteError(val action: PaletteAction, val reason: ChatFailure)
 
 sealed interface PaletteIntent {
     /** The composer's draft changed; the chat sends every change. */
-    data class QueryChanged(val draft: String) : PaletteIntent {
+    data class QueryChanged(val draft: String, val revision: Long = 0) : PaletteIntent {
         override fun toString(): String = "QueryChanged(***)"
     }
 
@@ -129,9 +129,9 @@ sealed interface PaletteIntent {
 
     /**
      * The user sent [draft], which starts with a slash word: the chat hands it here instead of to
-     * the composer. See [PaletteState] for what it becomes.
+     * the composer. Return the same composer [revision] even when resolution waits for the catalog.
      */
-    data class Submit(val draft: String) : PaletteIntent {
+    data class Submit(val draft: String, val revision: Long = 0) : PaletteIntent {
         override fun toString(): String = "Submit(***)"
     }
 
@@ -156,7 +156,7 @@ sealed interface PaletteEvent {
      * newer than the palette knew, is never overwritten; and brings the timeline back to the newest
      * item.
      */
-    data class CommandSent(val from: String) : PaletteEvent {
+    data class CommandSent(val from: String, val revision: Long = 0) : PaletteEvent {
         override fun toString(): String = "CommandSent(***)"
     }
 
@@ -165,7 +165,7 @@ sealed interface PaletteEvent {
      * [from], the chat sends [draft] to the composer as `ComposerIntent.DraftChanged`: the draft
      * without the slash word.
      */
-    data class RunBuiltIn(val command: BuiltInCommand, val from: String, val draft: String) : PaletteEvent {
+    data class RunBuiltIn(val command: BuiltInCommand, val from: String, val draft: String, val revision: Long = 0) : PaletteEvent {
         override fun toString(): String = "RunBuiltIn(command=$command, from=***, draft=***)"
     }
 
@@ -175,12 +175,12 @@ sealed interface PaletteEvent {
      * a prompt with [skill] and the attachments the composer holds, only if the composer still
      * holds [from].
      */
-    data class SendSkill(val skill: PromptAttachment.Skill, val from: String, val text: String) : PaletteEvent {
+    data class SendSkill(val skill: PromptAttachment.Skill, val from: String, val text: String, val revision: Long = 0) : PaletteEvent {
         override fun toString(): String = "SendSkill(skill=$skill, from=***, text=***)"
     }
 
     /** [draft] holds no command: the chat sends it as a prompt, if the composer still holds it. */
-    data class SendPrompt(val draft: String) : PaletteEvent {
+    data class SendPrompt(val draft: String, val revision: Long = 0) : PaletteEvent {
         override fun toString(): String = "SendPrompt(***)"
     }
 }

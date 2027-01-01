@@ -1,5 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="chat_composer_attach_image">Görsel ekle</string>
+    <string name="chat_composer_show_images">Ekli görselleri göster</string>
+    <string name="chat_composer_image_count">Ekli görsel sayısı: %1$d</string>
+    <string name="chat_composer_remove_image">%1$d. görseli kaldır</string>
+    <string name="chat_composer_reading_image">Görsel hazırlanıyor…</string>
+    <string name="chat_composer_images_removed">%1$s Yeniden denemeden önce görselleri tekrar ekleyin.</string>
+    <string name="chat_composer_http_error">Sunucu HTTP %1$d yanıtı verdi.</string>
+    <string name="chat_composer_message_too_large">Mesaj çok büyük (HTTP %1$d).</string>
+    <string name="chat_composer_images_too_large">Mesaj çok büyük (HTTP %1$d). Daha küçük görseller kullanın.</string>
+    <string name="chat_composer_network_error">Ağ hatası. İki kez göndermemek için sohbet geçmişini kontrol edin.</string>
+    <string name="chat_composer_timeout">İstek zaman aşımına uğradı. İki kez göndermemek için sohbet geçmişini kontrol edin.</string>
+    <string name="chat_composer_unreadable_reply">Sunucu yanıtı okunamadı. İki kez göndermemek için sohbet geçmişini kontrol edin.</string>
+    <string name="chat_composer_server_too_old">Sunucu sürümü çok eski.</string>
+    <string name="chat_composer_image_unavailable">Eklenen görsele artık erişilemiyor.</string>
+    <string name="chat_composer_image_rejected">Bu görsel eklenemedi. Daha küçük bir PNG, JPEG veya WebP görseli seçin.</string>
+    <string name="chat_composer_image_limit">Her mesaja en fazla %1$d görsel ekleyebilirsiniz.</string>
+    <string name="chat_composer_file_rejected">Bu dosya eklenemedi. Projeden bir dosya seçin.</string>
     <!-- Placeholder of the empty message field: what to type, and the "/" and "@" shortcuts. -->
     <string name="chat_composer_field_hint">Mesaj yaz… komutlar için /, dosyalar için @</string>
     <string name="chat_composer_send">Gönder</string>

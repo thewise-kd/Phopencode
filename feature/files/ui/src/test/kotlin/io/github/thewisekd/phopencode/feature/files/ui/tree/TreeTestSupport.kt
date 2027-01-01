@@ -16,7 +16,8 @@ import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeState
 
 /** Made-up paths: no real server layout or user name. */
-internal const val ROOT = "/work/demo proje"
+internal const val PARENT = "/work"
+internal const val ROOT = "$PARENT/demo proje"
 internal const val ROOT_NAME = "demo proje"
 internal const val SRC = "$ROOT/src"
 internal const val MAIN = "$SRC/main"
@@ -34,6 +35,16 @@ internal val listing = TreeState(
     directory = ROOT,
     loading = false,
     entries = listOf(docsFolder, buildFolder, readme, newFile, link, socket),
+)
+
+internal val sibling = TreeEntry(FileEntry(path = "$PARENT/other", type = FileEntryType.Directory))
+internal val parentFile = TreeEntry(FileEntry(path = "$PARENT/notes.txt", type = FileEntryType.File))
+internal val parentListing = TreeState(
+    directory = ROOT,
+    browseRoot = PARENT,
+    folder = PARENT,
+    loading = false,
+    entries = listOf(sibling, parentFile),
 )
 
 internal fun file(index: Int): TreeEntry =

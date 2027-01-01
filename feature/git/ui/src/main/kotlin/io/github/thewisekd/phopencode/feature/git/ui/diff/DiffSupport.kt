@@ -14,14 +14,51 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
+import io.github.thewisekd.phopencode.core.navigation.ChatHandoffPayload
+import io.github.thewisekd.phopencode.core.navigation.ChatSnippets
 import io.github.thewisekd.phopencode.core.ui.theme.PhopencodeTheme
 import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffHunk
+import io.github.thewisekd.phopencode.feature.git.logic.contract.DiffLineKind
 import io.github.thewisekd.phopencode.feature.git.logic.contract.GitChangeKind
 import io.github.thewisekd.phopencode.feature.git.logic.contract.GitFailure
 import io.github.thewisekd.phopencode.feature.git.logic.contract.GitFileDiff
 import io.github.thewisekd.phopencode.feature.git.ui.R
 import java.text.NumberFormat
 import java.util.Locale
+
+internal fun DiffHunk.header(): String = buildString {
+    append("@@ -").append(oldStart).append(',').append(oldCount)
+    append(" +").append(newStart).append(',').append(newCount).append(" @@")
+    section?.let { append(' ').append(it) }
+}
+
+internal fun DiffLineKind.marker(): String = when (this) {
+    DiffLineKind.Added -> "+"
+    DiffLineKind.Deleted -> "-"
+    DiffLineKind.Context -> " "
+    DiffLineKind.NoNewline -> "\\"
+}
+
+/** Build only the prefix that can fit, then let ChatSnippets enforce the UTF-8 and fence limits. */
+internal fun diffPayload(path: String, hunks: List<DiffHunk>): ChatHandoffPayload {
+    val limit = ChatHandoffPayload.MAX_TEXT_BYTES
+    val excerpt = buildString {
+        for ((index, hunk) in hunks.withIndex()) {
+            if (index > 0) appendLine(hunk.header())
+            for (line in hunk.lines) {
+                if (length >= limit) return@buildString
+                // Git already included the backslash in the no-newline marker.
+                if (line.kind != DiffLineKind.NoNewline) append(line.kind.marker())
+                append(line.text, 0, minOf(line.text.length, limit - length))
+                appendLine()
+            }
+        }
+    }
+    return ChatHandoffPayload(
+        filePath = path,
+        text = ChatSnippets.diff(path, excerpt.trimEnd('\n'), hunkHeader = hunks.first().header()),
+    )
+}
 
 /**
  * One sideways offset shared by every line row, so that all lines scroll together.
