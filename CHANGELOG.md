@@ -41,6 +41,19 @@ its release page, where the signed APK and its SHA-256 hash are published.
   Sessions top bars.
 - **Türkçe:** Açık ve koyu temalar yenilendi. Sohbet ve Oturumlar ekranlarının üst çubuklarında
   metin ve simgelerin kontrastı artırıldı.
+- In **Files**, each tap on **Up** lets you browse one level higher, up to `/` if your SSH
+  permissions allow. Outside the project you can only browse folders and view files. Returning
+  restores the project tools. The session stays rooted in the project.
+- **Türkçe:** **Dosyalar** ekranında **Üst klasöre çık** düğmesine her dokunduğunda bir üst
+  klasöre, SSH izinlerin elverirse `/` dizinine kadar çıkabilirsin. Proje dışında yalnızca
+  klasörleri gezebilir ve dosyaları görüntüleyebilirsin. Projeye dönünce araçlar yeniden
+  kullanılabilir. Oturumun kök klasörü değişmez.
+
+### Fixed
+
+- Fixed a gap between the chat composer and the keyboard when the composer first gained focus.
+- **Türkçe:** Sohbette mesaj alanına ilk kez odaklanıldığında alan ile klavye arasında oluşan
+  boşluk giderildi.
 
 ## [0.2.0] - 2026-11-30
 

@@ -269,6 +269,16 @@ each variable part shell-quoted. Git commands never force-push, never run `git r
 `git clean`, and pull fast-forward only. The full list is in
 [INSTALL.md](INSTALL.md#what-the-app-does-on-your-server).
 
+### Browsing outside the project (P18)
+
+**Files** starts at the session's project folder. At the current browsing limit, each tap on
+**Up** extends that limit by one parent folder, up to `/` if your SSH permissions allow. The
+session stays rooted in the project.
+
+Outside the project you can only browse folders and view files. You cannot edit files or make
+other changes. Transfers, search, Git badges and **Send to chat** are unavailable until you
+return to the project.
+
 ## Live preview
 
 The live preview shows, in a WebView on the phone, a web app that a dev server runs on your

@@ -280,6 +280,16 @@ tırnaklanır. Git komutları asla zorla push yapmaz, `git reset --hard` ya da `
 çalıştırmaz ve pull yalnızca fast-forward yapar. Listenin tamamı
 [INSTALL.tr.md](INSTALL.tr.md#uygulamanın-sunucunda-yaptıkları) dosyasındadır.
 
+### Proje dışında gezinme (P18)
+
+**Dosyalar** ekranı oturumun proje klasöründe açılır. Gezinebildiğin en üst klasörde
+**Üst klasöre çık** düğmesine her dokunduğunda bu sınır bir klasör yukarı taşınır. SSH
+izinlerin elverirse `/` dizinine kadar çıkabilirsin. Oturumun kök klasörü değişmez.
+
+Proje dışında yalnızca klasörleri gezebilir ve dosyaları görüntüleyebilirsin. Dosyaları
+düzenleyemez veya başka değişiklik yapamazsın. Aktarım, arama, Git rozetleri ve **Sohbete
+gönder** seçeneği projeye dönünce yeniden kullanılabilir.
+
 ## Canlı önizleme
 
 Canlı önizleme, sunucunun loopback'inde bir geliştirme sunucusunun çalıştırdığı web uygulamasını
