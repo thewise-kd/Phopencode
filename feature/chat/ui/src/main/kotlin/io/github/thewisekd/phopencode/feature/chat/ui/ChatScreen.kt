@@ -495,8 +495,8 @@ private val TIMELINE_MIN_HEIGHT: Dp = 120.dp
  * The chat's column: [top], [timeline], [interactions] and [bottom], stacked in that order, each
  * child of [top] and [bottom] at its own height and the timeline filling what is left.
  *
- * Measure the composer first. With pending cards, leave space for the bar, [timelineMinHeight]
- * and a row to scroll the cards. If a banner or additional controls eat into that space, share
+ * Measure the composer first. Leave space for the bar, [timelineMinHeight] and, with pending
+ * cards, a row to scroll them. If a banner or additional controls eat into that space, share
  * what remains between the timeline and cards. On a tall window the cards get up to half.
  */
 @Composable
@@ -520,8 +520,9 @@ private fun ChatColumn(
         val bottomPlaced = arrayOfNulls<Placeable>(bottoms.size)
         for (i in bottoms.indices.reversed()) {
             // Even in a very short window keep a scrollable row above the composer's actions.
-            val budget = if (i == bottoms.lastIndex && cards.isNotEmpty()) {
-                (height - TOP_BAR_HEIGHT.roundToPx() - timelineFloor - target).coerceAtLeast(2 * target)
+            val budget = if (i == bottoms.lastIndex) {
+                val pending = if (cards.isEmpty()) 0 else target
+                (height - TOP_BAR_HEIGHT.roundToPx() - timelineFloor - pending).coerceAtLeast(2 * target)
             } else left
             bottomPlaced[i] = bottoms[i].measure(upTo(minOf(left, budget))).also { left -= it.height }
         }

@@ -98,11 +98,10 @@ private const val DISABLED_ALPHA = 0.38f
  * ActivityScenario tests would never come to rest. A dismissible error scrolls with the draft
  * when the composer has a height limit; otherwise it sits above the card.
  *
- * The field grows with the draft up to [COMPOSER_MAX_LINES] lines, then scrolls inside, so the
- * timeline keeps its room. When that does not fit, everything above the action row can scroll.
- * The chat places the composer under the timeline inside the screen's
- * insets, keyboard included (`ChatScreen` applies `safeDrawingPadding`), so the composer applies no
- * insets of its own: it would pad twice.
+ * The field grows with the draft up to [COMPOSER_MAX_LINES] lines or its viewport, then scrolls
+ * inside. On a short window scroll up for the delivery choice and images; new errors show first.
+ * The host handles the IME and `ChatScreen` applies the remaining `safeDrawingPadding`.
+ * The composer only needs the space it is given.
  *
  * The draft is user data: it is drawn, never logged.
  */
@@ -129,27 +128,7 @@ fun Composer(
             ) {
                 Column(Modifier.padding(vertical = if (compact) 0.dp else spacing.xs)) {
                     // Measure Send first. An unbounded parent already handles scrolling.
-                    val content = if (bounded) {
-                        // Show new inline errors even if the user scrolled down to the field.
-                        val scroll = key(state.attachmentError, state.error) { rememberScrollState() }
-                        Modifier.weight(1f, fill = false).verticalScroll(scroll)
-                    } else Modifier
-                    Column(content) {
-                        // A wrapped error can fill even a tall viewport. Keep it above the fixed actions.
-                        if (bounded) ComposerError(state, onIntent)
-                        if (state.running) DeliveryChoice(state, onIntent)
-                        when {
-                            state.sending -> StillProgress(stringResource(R.string.chat_composer_sending))
-                            state.stopping -> StillProgress(stringResource(R.string.chat_composer_stopping))
-                            state.readingImage -> StillProgress(stringResource(R.string.chat_composer_reading_image))
-                        }
-                        if (state.images.isNotEmpty()) ImageChips(state, onIntent)
-                        // TextField may save internal editing state. Drafts, including handoff text,
-                        // belong only to the back stack entry's in-memory presenter.
-                        CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-                            Field(state, onIntent)
-                        }
-                    }
+                    DraftContent(state, onIntent, if (bounded) Modifier.weight(1f, fill = false) else Modifier)
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(start = spacing.sm, end = spacing.xs),
                         verticalAlignment = Alignment.CenterVertically,
@@ -166,6 +145,35 @@ fun Composer(
                         SendOrStop(state, onIntent)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DraftContent(state: ComposerState, onIntent: (ComposerIntent) -> Unit, modifier: Modifier) {
+    BoxWithConstraints(modifier) {
+        val bounded = constraints.hasBoundedHeight
+        val fieldLimit = if (bounded) Modifier.heightIn(max = maxHeight) else Modifier
+        val content = if (bounded) {
+            // Anchor the field as the IME shrinks the viewport, without fighting a user's
+            // scroll. A new inline error instead starts at the top so it can be dismissed.
+            val scroll = key(state.attachmentError, state.error) { rememberScrollState() }
+            Modifier.verticalScroll(scroll, reverseScrolling = state.attachmentError == null && state.error == null)
+        } else Modifier
+        Column(content) {
+            if (bounded) ComposerError(state, onIntent)
+            if (state.running) DeliveryChoice(state, onIntent)
+            when {
+                state.sending -> StillProgress(stringResource(R.string.chat_composer_sending))
+                state.stopping -> StillProgress(stringResource(R.string.chat_composer_stopping))
+                state.readingImage -> StillProgress(stringResource(R.string.chat_composer_reading_image))
+            }
+            if (state.images.isNotEmpty()) ImageChips(state, onIntent)
+            // Keep the caret in the field's own viewport even when its parent scrolls.
+            // Never save internal editing state: drafts belong to the in-memory presenter.
+            CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                Field(state, onIntent, fieldLimit)
             }
         }
     }
@@ -261,12 +269,12 @@ private fun thumbnail(image: PendingImage): ImageBitmap? {
 
 /** The field: filled, on the card's color, with no label and a hint while empty. */
 @Composable
-private fun Field(state: ComposerState, onIntent: (ComposerIntent) -> Unit) {
+private fun Field(state: ComposerState, onIntent: (ComposerIntent) -> Unit, modifier: Modifier) {
     val clear = Color.Transparent
     TextField(
         value = state.draft,
         onValueChange = { onIntent(ComposerIntent.DraftChanged(it)) },
-        modifier = Modifier.fillMaxWidth().testTag(COMPOSER_FIELD_TAG),
+        modifier = modifier.fillMaxWidth().testTag(COMPOSER_FIELD_TAG),
         enabled = state.enabled && !state.sending,
         placeholder = { Text(stringResource(R.string.chat_composer_field_hint)) },
         minLines = 1,

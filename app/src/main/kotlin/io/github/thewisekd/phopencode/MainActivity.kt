@@ -13,6 +13,7 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -176,8 +177,11 @@ class MainActivity : ComponentActivity() {
                     } else {
                         state.SaveableStateProvider("screens") {
                             AskForKeepAliveNotifications(keepAliveConnection, notificationAsks)
+                            // Edge-to-edge leaves resizing to Compose. Protect screens that relied
+                            // on window panning too; descendants' inset modifiers (including chat's
+                            // safeDrawingPadding) see only the remainder. The lock covers the window.
                             AppNavHost(
-                                modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                                modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).imePadding(),
                                 navController = navController,
                             )
                         }

@@ -2,7 +2,10 @@ package io.github.thewisekd.phopencode.lock
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Insets
 import android.net.Uri
+import android.view.View
+import android.view.WindowInsets
 import androidx.activity.ComponentActivity
 import androidx.biometric.BiometricManager.Authenticators
 import androidx.compose.ui.semantics.Role
@@ -107,6 +110,32 @@ class MainActivityLockTest {
             compose.onAllNodesWithTag(tag).fetchSemanticsNodes().size == 1
         }
         return compose.onNodeWithTag(tag)
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "en-w411dp-h891dp")
+    fun `IME insets resize ordinary destinations but never shrink the lock cover`() {
+        install()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            checkLock("Unlock")
+            val keyboard = with(compose.density) { 300.dp.roundToPx() }
+            fun showKeyboard() {
+                scenario.onActivity { activity ->
+                    activity.findViewById<View>(android.R.id.content).dispatchApplyWindowInsets(
+                        WindowInsets.Builder().setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, keyboard))
+                            .setVisible(WindowInsets.Type.ime(), true).build(),
+                    )
+                }
+            }
+            val cover = compose.onNodeWithTag(LockTags.COVER)
+            val screen = cover.fetchSemanticsNode().boundsInRoot
+            showKeyboard()
+            assertEquals(screen, cover.fetchSemanticsNode().boundsInRoot)
+            unlockToServerList(scenario)
+            showKeyboard()
+            val list = compose.onNodeWithTag(placeholderTag(ConnectRoute.ServerList))
+            assertEquals(screen.bottom - keyboard, list.fetchSemanticsNode().boundsInRoot.bottom, 1f)
+        }
     }
 
     @Test

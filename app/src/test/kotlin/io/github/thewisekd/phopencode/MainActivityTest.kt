@@ -100,6 +100,21 @@ class MainActivityTest {
         assertEquals(26, context.applicationInfo.minSdkVersion)
     }
 
+    @Test
+    @Suppress("DEPRECATION") // The manifest's adjustResize flag is needed for insets on pre-R too.
+    fun `the edge to edge window delivers IME insets instead of panning on first focus`() {
+        storeGuide(seen = true)
+        launch { scenario ->
+            scenario.onActivity { activity ->
+                val mode = activity.window.attributes.softInputMode
+                assertEquals(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+                    mode and WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST,
+                )
+            }
+        }
+    }
+
     private fun storeTheme(theme: ThemePreference): ThemeSettingsFake {
         val settings = ThemeSettingsFake.storing(theme)
         loadKoinModules(module { single<SettingsRepository> { settings } })
