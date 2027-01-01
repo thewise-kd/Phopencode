@@ -7,6 +7,7 @@ import android.view.WindowInsets
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +17,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
@@ -27,6 +29,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -188,6 +191,49 @@ class ChatShortWindowTest {
         )
     }
 
+    /** The field can be fully on screen but leave less than a line inside its decoration. */
+    private fun assertEditableLineFits() {
+        val node = compose.onNodeWithTag(COMPOSER_FIELD_TAG).fetchSemanticsNode()
+        val layouts = mutableListOf<TextLayoutResult>()
+        checkNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts)
+        val layout = layouts.single()
+        val padding = TextFieldDefaults.contentPaddingWithoutLabel()
+        val viewport = with(node.layoutInfo.density) {
+            node.boundsInRoot.height - padding.calculateTopPadding().roundToPx() - padding.calculateBottomPadding().roundToPx()
+        }
+        // Use an interior line of the multi-line draft, without first/last line trimming.
+        val line = layout.getLineBottom(1) - layout.getLineTop(1)
+        val caret = layout.getCursorRect(layout.getLineStart(1)).height
+        assertTrue(viewport + 1f >= maxOf(line, caret), "Editable viewport $viewport px clips a $line px line or $caret px caret")
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "en-w360dp-h720dp")
+    fun `double size text keeps a whole editable line above the IME and Send`() {
+        chatModifier.value = Modifier.imePadding()
+        setChat(
+            FormsState(),
+            composer = ComposerState(enabled = true, draft = "Draft\n".repeat(12)),
+            largeText = true,
+            permissions = PermissionsState(),
+        )
+        val field = compose.onNodeWithTag(COMPOSER_FIELD_TAG)
+        field.performTouchInput { click() }
+        for (room in listOf(240.dp, 272.dp, 320.dp)) {
+            compose.runOnIdle {
+                val keyboard = view.height - px(room).toInt()
+                view.dispatchApplyWindowInsets(
+                    WindowInsets.Builder().setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, keyboard))
+                        .setVisible(WindowInsets.Type.ime(), true).build(),
+                )
+            }
+            field.assertIsFocused().assertIsDisplayed()
+            assertNear(px(room), bounds(ChatSlotTags.COMPOSER).bottom, "composer with $room above the IME")
+            assertEditableLineFits()
+            compose.onNodeWithTag(COMPOSER_ACTION_TAG).assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp)
+        }
+    }
+
     @Test
     @Config(sdk = [36], qualifiers = "en-w411dp-h891dp")
     fun `first tap and reopen put the action row immediately above the IME without stacking the navigation bar`() {
@@ -247,13 +293,14 @@ class ChatShortWindowTest {
         val field = compose.onNodeWithTag(COMPOSER_FIELD_TAG)
         field.performTouchInput { click() }
         val initialHeight = bounds(COMPOSER_FIELD_TAG).height
-        for (height in listOf(320.dp, 240.dp, 640.dp)) {
+        for (height in listOf(320.dp, 264.dp, 240.dp, 640.dp)) {
             chatModifier.value = Modifier.height(height)
             field.assertIsFocused().assertIsDisplayed()
             val window = bounds("placeholder:$route")
             val card = bounds(ChatSlotTags.COMPOSER)
             assertNear(window.bottom, card.bottom, "composer with $height available")
             assertFullyInside(COMPOSER_FIELD_TAG, card)
+            assertEditableLineFits()
             compose.onNodeWithTag(COMPOSER_ACTION_TAG).assertIsDisplayed().assertTouchSizeIsAtLeast(48.dp)
             if (height <= 320.dp) assertTrue(bounds(COMPOSER_FIELD_TAG).height < initialHeight)
             assertTrue(bounds(ChatSlotTags.TIMELINE).height > 0f)

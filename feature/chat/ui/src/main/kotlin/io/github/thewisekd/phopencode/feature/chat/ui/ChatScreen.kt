@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
@@ -87,6 +88,7 @@ import io.github.thewisekd.phopencode.feature.chat.ui.timeline.Timeline
 import io.github.thewisekd.phopencode.feature.chat.ui.timeline.UserActionsSlot
 import io.github.thewisekd.phopencode.feature.chat.ui.tool.ToolCard
 import io.github.thewisekd.phopencode.feature.chat.ui.usage.UsageBar
+import kotlin.math.ceil
 
 /** The tags of the chat's slots, for tests: each part's root carries its slot's tag. */
 object ChatSlotTags {
@@ -495,7 +497,8 @@ private val TIMELINE_MIN_HEIGHT: Dp = 120.dp
  * The chat's column: [top], [timeline], [interactions] and [bottom], stacked in that order, each
  * child of [top] and [bottom] at its own height and the timeline filling what is left.
  *
- * Measure the composer first. Leave space for the bar, [timelineMinHeight] and, with pending
+ * Measure the composer first, keeping one scaled draft line above the actions even when the
+ * timeline has to shrink. Leave space for the bar, [timelineMinHeight] and, with pending
  * cards, a row to scroll them. If a banner or additional controls eat into that space, share
  * what remains between the timeline and cards. On a tall window the cards get up to half.
  */
@@ -506,23 +509,32 @@ private fun ChatColumn(
     interactions: @Composable () -> Unit,
     bottom: @Composable () -> Unit,
 ) {
-    val touchTarget = PhopencodeTheme.spacing.touchTarget
+    val spacing = PhopencodeTheme.spacing
+    val lineHeight = MaterialTheme.typography.bodyLarge.lineHeight
+    val fieldPadding = TextFieldDefaults.contentPaddingWithoutLabel()
     Layout(
         contents = listOf(top, timeline, interactions, bottom),
         modifier = Modifier.fillMaxSize(),
     ) { (tops, timelines, cards, bottoms), constraints ->
         val width = constraints.maxWidth
         val height = constraints.maxHeight
-        val target = touchTarget.roundToPx()
+        val target = spacing.touchTarget.roundToPx()
         val timelineFloor = timelineMinHeight(height.toDp()).roundToPx()
         fun upTo(max: Int) = Constraints(maxWidth = width, maxHeight = max.coerceAtLeast(0))
         var left = height
         val bottomPlaced = arrayOfNulls<Placeable>(bottoms.size)
         for (i in bottoms.indices.reversed()) {
-            // Even in a very short window keep a scrollable row above the composer's actions.
             val budget = if (i == bottoms.lastIndex) {
                 val pending = if (cards.isEmpty()) 0 else target
-                (height - TOP_BAR_HEIGHT.roundToPx() - timelineFloor - pending).coerceAtLeast(2 * target)
+                val preferred = height - TOP_BAR_HEIGHT.roundToPx() - timelineFloor - pending
+                val field = ceil(lineHeight.toPx()).toInt() + fieldPadding.calculateTopPadding().roundToPx() +
+                    fieldPadding.calculateBottomPadding().roundToPx()
+                val controls = target + maxOf(TextFieldDefaults.MinHeight.roundToPx(), field)
+                // Match Composer: once it leaves compact mode, its two padding layers also
+                // have to fit. Otherwise crossing the threshold takes space from the caret.
+                val compact = maxOf(controls, preferred).toDp() < (spacing.touchTarget + spacing.sm + spacing.xs) * 2
+                val padding = if (compact) 0 else 2 * (spacing.sm.roundToPx() + spacing.xs.roundToPx())
+                maxOf(preferred, controls + padding)
             } else left
             bottomPlaced[i] = bottoms[i].measure(upTo(minOf(left, budget))).also { left -= it.height }
         }
