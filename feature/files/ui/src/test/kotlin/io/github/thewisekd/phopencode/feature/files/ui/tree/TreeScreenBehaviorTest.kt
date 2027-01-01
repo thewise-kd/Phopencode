@@ -3,7 +3,9 @@ package io.github.thewisekd.phopencode.feature.files.ui.tree
 import android.text.format.Formatter
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
@@ -25,13 +27,16 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.unit.dp
 import io.github.thewisekd.phopencode.core.navigation.FilesRoute
 import io.github.thewisekd.phopencode.feature.files.logic.contract.FilesFailure
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeIntent
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeSort
 import io.github.thewisekd.phopencode.feature.files.logic.contract.TreeState
+import io.github.thewisekd.phopencode.feature.files.ui.setThemedAt
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -219,6 +224,18 @@ class TreeScreenBehaviorTest {
         compose.onNodeWithContentDescription("Go back").performClick()
 
         assertEquals(listOf(TreeIntent.Open(sibling), TreeIntent.Open(parentFile), TreeIntent.Close), intents)
+    }
+
+    @Test
+    fun `a parent file can be reached and opened in a short window with large text`() {
+        compose.setThemedAt {
+            TreeScreen(route, parentListing, { intents += it }, Modifier.requiredHeight(154.dp))
+        }
+
+        compose.onNodeWithTag(TreeTags.LIST).performScrollToKey(parentFile.entry.path)
+        compose.onNodeWithText(parentFile.entry.name).assertIsDisplayed().performClick()
+
+        assertEquals(listOf<TreeIntent>(TreeIntent.Open(parentFile)), intents)
     }
 
     @Test

@@ -11,6 +11,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,7 +49,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -92,8 +96,8 @@ private const val PATH_SEPARATOR = "/"
  * - **Path bar:** Up can explicitly move the browse root to its parent. The path scrolls sideways
  *   from that root down to the folder shown. Outside the project a read-only notice offers a return
  *   to the session folder.
- * - **Status:** a still line while a folder loads or reloads, and the error banner, above the list
- *   so they stay in view however far the list is scrolled.
+ * - **Status:** a still line while a folder loads or reloads, and the error banner. Outside the
+ *   project the header scrolls with the list if pinning it would leave too little room to tap a row.
  * - **List:** a [LazyColumn] keyed by path, so only the rows on screen are composed, and a reload
  *   keeps the rows in view where they are. A row shows the kind of entry, its name, size and date,
  *   its git badge and its `.gitignore` marker; a tap opens it, a long press or its action button
@@ -127,32 +131,53 @@ fun TreeScreen(
             TopAction(TreeIcons.More, R.string.files_tree_more) { optionsOpen = true }
         },
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            if (state.outsideProject) {
-                ReadOnlyNotice(onReturn = { onIntent(TreeIntent.ReturnToProject) })
+        BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(padding)) {
+            // Measure the whole header: both the notice and an error can wrap at large font sizes.
+            val minListHeight = with(LocalDensity.current) { PhopencodeTheme.spacing.touchTarget.roundToPx() }
+            var headerHeight by remember(state.outsideProject) { mutableIntStateOf(2 * minListHeight) }
+            val scrollHeader = state.outsideProject && constraints.maxHeight - headerHeight < minListHeight
+            val header: @Composable () -> Unit = {
+                TreeHeader(state, onIntent, Modifier.onSizeChanged { headerHeight = it.height })
             }
-            PathBar(state = state, onIntent = onIntent)
-            HorizontalDivider()
-            when {
-                state.loading -> StillProgress(R.string.files_tree_loading, TreeTags.LOADING)
-                state.refreshing -> StillProgress(R.string.files_tree_refreshing, TreeTags.REFRESHING)
-            }
-            state.error?.let { failure ->
-                ErrorBanner(
-                    modifier = Modifier
-                        .padding(horizontal = PhopencodeTheme.spacing.lg, vertical = PhopencodeTheme.spacing.sm)
-                        .testTag(TreeTags.ERROR),
-                    message = stringResource(failure.messageRes),
-                    onRetry = if (failure.canRetry) ({ onIntent(TreeIntent.Retry) }) else null,
-                )
-            }
-            key(state.folder) {
-                EntryList(state = state, onIntent = onIntent, modifier = Modifier.fillMaxWidth().weight(1f))
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (!scrollHeader) header()
+                key(state.folder) {
+                    EntryList(
+                        state = state,
+                        onIntent = onIntent,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        header = if (scrollHeader) header else null,
+                    )
+                }
             }
         }
     }
     if (optionsOpen) {
         OptionsDialog(state = state, onIntent = onIntent, onDismiss = { optionsOpen = false })
+    }
+}
+
+@Composable
+private fun TreeHeader(state: TreeState, onIntent: (TreeIntent) -> Unit, modifier: Modifier) {
+    Column(modifier) {
+        if (state.outsideProject) {
+            ReadOnlyNotice(onReturn = { onIntent(TreeIntent.ReturnToProject) })
+        }
+        PathBar(state = state, onIntent = onIntent)
+        HorizontalDivider()
+        when {
+            state.loading -> StillProgress(R.string.files_tree_loading, TreeTags.LOADING)
+            state.refreshing -> StillProgress(R.string.files_tree_refreshing, TreeTags.REFRESHING)
+        }
+        state.error?.let { failure ->
+            ErrorBanner(
+                modifier = Modifier
+                    .padding(horizontal = PhopencodeTheme.spacing.lg, vertical = PhopencodeTheme.spacing.sm)
+                    .testTag(TreeTags.ERROR),
+                message = stringResource(failure.messageRes),
+                onRetry = if (failure.canRetry) ({ onIntent(TreeIntent.Retry) }) else null,
+            )
+        }
     }
 }
 
@@ -307,9 +332,17 @@ private fun StillProgress(@StringRes text: Int, tag: String) {
 
 /** The rows, or what an empty folder says. Keyed by path: thousands of rows scroll smoothly. */
 @Composable
-private fun EntryList(state: TreeState, onIntent: (TreeIntent) -> Unit, modifier: Modifier) {
+private fun EntryList(
+    state: TreeState,
+    onIntent: (TreeIntent) -> Unit,
+    modifier: Modifier,
+    header: (@Composable () -> Unit)?,
+) {
     val listState = rememberLazyListState()
     LazyColumn(state = listState, modifier = modifier.testTag(TreeTags.LIST)) {
+        if (header != null) {
+            item(key = "header", contentType = "header") { header() }
+        }
         if (state.isEmpty) {
             item(key = "empty", contentType = "empty") {
                 val hint = !state.showHidden
